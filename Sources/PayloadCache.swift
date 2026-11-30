@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 rrzip contributors
 //
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -23,9 +24,13 @@ final class PayloadCache {
 
     /// 创建 provider 时磁盘上那个文件的身份。
     ///
-    /// 三项（文件系统标识 / 大小 / 修改时间）必须**全部相等**才算同一个来源：
-    /// - 同路径换包（新 inode、同大小同 mtime）靠标识认出来；
-    /// - 同 inode 原地覆盖（内容、大小或 mtime 变了）靠大小与时间认出来。
+    /// 五项必须**全部相等**才算同一个来源：
+    /// - 同路径换包（新 inode、同大小同 mtime）靠设备号 + inode 认出来；
+    /// - 同 inode 原地覆盖（内容、大小或 mtime 变了）靠大小与修改时间认出来；
+    /// - 覆盖后把 mtime 拨回原值的，靠状态变更时间（ctime）认出来：
+    ///   原地写入和 `utimensat` 都会刷新 ctime，普通用户拨不回去；
+    /// - 个别文件系统写入不一定刷新 ctime，再叠一道采样内容指纹
+    ///   （首尾各 64 KiB 的 SHA-256）兜底，多大的归档都不整份读。
     ///
     /// 任一项取不到就干脆不构造身份——没法证明是同一个文件，按「不可比」处理：
     /// 不命中缓存、不共享结果、必要时直接失败。宁可多解压一次，也不能把内容
@@ -38,23 +43,53 @@ final class PayloadCache {
         let inode: UInt64
         let size: Int64
         let modified: Date
+        /// 状态变更时间（ctime）：任何写入都刷新它，包括只为把 mtime 拨回去的
+        /// `utimensat`。只比 mtime 的话，「原地覆盖 + 恢复时间戳」就伪装成
+        /// 同一个文件，旧 provider 会把新内容当旧来源交付。
+        let changed: Date
+        /// 首尾各 64 KiB 采样内容的 SHA-256 摘要：ctime 之外的内容防线。
+        /// 读取量封顶 128 KiB，指纹只存 32 字节，复核就是重读采样再比一次。
+        /// 读不到（权限、I/O 错误）时为 nil，比对退回其余字段；一边读得到一边
+        /// 读不到视为不同——宁可错杀，不能把换过的内容当同一个来源交出去。
+        let fingerprint: Data?
 
         static func capture(_ url: URL) -> SourceIdentity? {
             var info = stat()
             guard stat(url.path, &info) == 0 else { return nil }
             let seconds = TimeInterval(info.st_mtimespec.tv_sec)
                 + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+            let changedSeconds = TimeInterval(info.st_ctimespec.tv_sec)
+                + TimeInterval(info.st_ctimespec.tv_nsec) / 1_000_000_000
             return SourceIdentity(
                 device: UInt64(bitPattern: Int64(info.st_dev)),
                 inode: UInt64(info.st_ino),
                 size: Int64(info.st_size),
-                modified: Date(timeIntervalSince1970: seconds)
+                modified: Date(timeIntervalSince1970: seconds),
+                changed: Date(timeIntervalSince1970: changedSeconds),
+                fingerprint: Self.sampledFingerprint(url, size: Int64(info.st_size))
             )
         }
 
-        /// 这个路径上还是不是当初那个文件：三项全等才算
+        /// 这个路径上还是不是当初那个文件：五项全等才算
         func matches(_ url: URL) -> Bool {
             Self.capture(url) == self
+        }
+
+        /// 首 64 KiB + 末 64 KiB 的采样指纹。大文件只读这两个窗口，
+        /// 读取量封顶 128 KiB；比文件小的只读一份（头尾重叠）。
+        private static func sampledFingerprint(_ url: URL, size: Int64) -> Data? {
+            let sample = 64 * 1024
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            guard let head = try? handle.read(upToCount: sample) else { return nil }
+            var bytes = head
+            if size > Int64(sample) {
+                do { try handle.seek(toOffset: UInt64(size) - UInt64(sample)) }
+                catch { return nil }
+                guard let tail = try? handle.read(upToCount: sample) else { return nil }
+                bytes.append(tail)
+            }
+            return Data(SHA256.hash(data: bytes))
         }
     }
 
@@ -78,9 +113,11 @@ final class PayloadCache {
     }
 
     /// 一个在排队的请求。失败原因跟着请求走：同一组等待者可能来自不同归档
-    ///（硬链接 / 软链接共享同一份文件身份），被作废的原因不一定一样。
+    ///（硬链接 / 软链接共享同一份文件身份），路径各是各的、被作废的原因也不
+    /// 一定一样，所以各自记着自己的来源路径——交付前逐个复核，谁失效谁
+    /// 以自己的原因失败，不能拿生产方的路径替所有人校验。
     private struct Waiter {
-        let archive: String
+        let file: URL
         let completion: (URL?, Failure?) -> Void
     }
 
@@ -179,8 +216,8 @@ final class PayloadCache {
         //（硬链接 / 软链接），它们没被锁，提取结果还能用。
         for key in Array(payloadWaiters.keys) {
             guard var waiters = payloadWaiters[key],
-                  waiters.contains(where: { $0.archive == path }) else { continue }
-            let pivot = waiters.partition { $0.archive == path }
+                  waiters.contains(where: { $0.file.path == path }) else { continue }
+            let pivot = waiters.partition { $0.file.path == path }
             payloadWaiters[key] = pivot == 0 ? nil : Array(waiters[..<pivot])
             for waiter in waiters[pivot...] { waiter.completion(nil, .locked) }
         }
@@ -198,7 +235,7 @@ final class PayloadCache {
     /// 放走这一组等待者：每条按自己的状态给原因，状态看着正常的也用产出方的
     /// 原因明确失败——宁可让用户重拖一次，也不把可能已经变了的字节交出去，
     /// 更不能让回调永久挂着。
-    private func failWaiters(_ key: PendingKey, producing reason: Failure, file: URL) {
+    private func failWaiters(_ key: PendingKey, producing reason: Failure) {
         guard let waiters = payloadWaiters.removeValue(forKey: key) else { return }
         let identity: SourceIdentity?
         if case .identified(let sourceKey) = key.slot {
@@ -207,8 +244,12 @@ final class PayloadCache {
             identity = nil
         }
         for waiter in waiters {
-            let own = invalidation(archive: waiter.archive, generation: key.generation,
-                                   identity: identity, file: file)
+            // 逐个用等待者自己的路径复核：同组里的硬链接可能一个换包一个没动，
+            // 各自的失效原因不一样。状态看着正常的等待者用产出方的原因明确
+            // 失败——宁可让用户重拖一次，也不把可能已经变了的字节交出去，
+            // 更不能让回调永久挂着。
+            let own = invalidation(archive: waiter.file.path, generation: key.generation,
+                                   identity: identity, file: waiter.file)
             waiter.completion(nil, own ?? reason)
         }
     }
@@ -311,7 +352,7 @@ final class PayloadCache {
         }
 
         let pendingKey = PendingKey(slot: slot, generation: generation)
-        let waiter = Waiter(archive: archive, completion: completion)
+        let waiter = Waiter(file: frame.archive, completion: completion)
         // 详情栏、缩略图、悬停预览常常同时要同一份文件。第一份还在解的时候
         // 后来的人只排队等结果，不再各自起一次 7zz / tar。
         if payloadWaiters[pendingKey] != nil {
@@ -338,7 +379,7 @@ final class PayloadCache {
             // 第一道闸：排队期间被锁定 / 换包 / 关窗就根本不解压
             if let failure = invalidation(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
-                failWaiters(pendingKey, producing: failure, file: frame.archive)
+                failWaiters(pendingKey, producing: failure)
                 retireDirectory(destination)
                 return
             }
@@ -365,7 +406,7 @@ final class PayloadCache {
             // 第二道闸：解压途中被锁定 / 换包 / 关窗：这份明文一律不许发布
             if let failure = invalidation(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
-                failWaiters(pendingKey, producing: failure, file: frame.archive)
+                failWaiters(pendingKey, producing: failure)
                 retireDirectory(destination)
                 return
             }
@@ -384,9 +425,21 @@ final class PayloadCache {
             }
             let delivered = closed ? nil : url
             let failure: Failure? = closed ? .closed : (url == nil ? .extractionFailed : nil)
-            // 失败的路径也要把等待者全部放走：留一个就永久挂着
+            // 交付前逐个复核：同键合并的等待者路径各是各的（硬链接共享身份），
+            // 生产方校验的只是自己的路径。失效的等待者以自己的原因失败，
+            // 其余照常交付——不能因为一个等待者的路径被换掉，整组跟着陪葬；
+            // 失败路径同样每条回调都放走，留一个就永久挂着。
+            let waiterIdentity: SourceIdentity?
+            if case .identified(let sourceKey) = slot { waiterIdentity = sourceKey.identity }
+            else { waiterIdentity = nil }
             for waiter in waiters {
-                waiter.completion(delivered, failure)
+                let own = invalidation(archive: waiter.file.path, generation: pendingKey.generation,
+                                       identity: waiterIdentity, file: waiter.file)
+                if let own {
+                    waiter.completion(nil, own)
+                } else {
+                    waiter.completion(delivered, failure)
+                }
             }
             // 没发布出去的明文（失败、关窗）当场退休，别留在缓存目录里
             if delivered == nil { retireDirectory(destination) }

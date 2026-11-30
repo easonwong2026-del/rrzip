@@ -22,6 +22,9 @@ func runDragTests() {
     testLockRetiresDiscardedPayload()
     testPayloadCacheKeyedBySourceIdentity()
     testInPlaceOverwriteInvalidatesSource()
+    testStaleFrameProviderDoesNotDeliverReplacedArchive()
+    testInPlaceOverwriteKeepingTimestampsInvalidatesSource()
+    testWaiterPathReplacedFailsOnItsOwn()
     testCollidingSourcesStaySeparate()
     testSamePathVersionsDoNotShareWaiters()
     testPayloadOwnersAreBounded()
@@ -898,6 +901,288 @@ private func testInPlaceOverwriteInvalidatesSource() {
     }
 }
 
+/// 打开 A 后在外部把同路径替换成 B，窗口还显示 A 的旧列表：
+/// 从旧列表**第一次**创建的 provider 不得交付 B 的字节。
+///
+/// 这是「列表与来源身份错配」的回归：期望版本必须钉在产生列表的那一帧上，
+/// 不能在创建 provider 时重新 stat——重新 stat 会把 B 的身份发给 A 的请求，
+/// 交付就名正言顺地变成 B 的内容。
+private func testStaleFrameProviderDoesNotDeliverReplacedArchive() {
+    print("拖拽 · 旧列表创建的 provider 不交付换包后的字节")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-stale-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "同大小同 mtime 的一对归档生成成功")
+            return
+        }
+
+        let model = ArchiveModel()
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+
+        // 外部直接替换同路径归档为 B：新 inode、同大小、同 mtime；窗口不动，
+        // 列表仍然是 A 解出来的那份
+        try? fm.removeItem(at: twins.a)
+        guard (try? fm.copyItem(at: twins.b, to: twins.a)) != nil else {
+            expect(false, "把 B 替换到同一路径")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
+
+        // 第一次从这份旧列表创建 provider 并让访达来要文件：必须明确失败
+        let provider = EntryDrag.provider(for: entry, model: model)
+        let box = ResultBox()
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
+                    error: error)
+        }
+        expect(waitUntil(20, { box.isFinished }), "换包后旧列表 provider 的回调来了")
+        expect(box.value == nil, "旧列表的 provider 不交付文件", box.value?.path ?? "nil")
+        expect(box.contents == nil, "旧列表的 provider 不写任何字节（尤其不是 B 的）")
+        expect(box.error != nil, "旧列表的 provider 明确报错")
+        expect(model.status.contains("更换"), "应用内状态说明了原因", model.status)
+        expect(model.notice?.contains("重新打开") == true, "提示给出重新打开的出路",
+               model.notice ?? "nil")
+    }
+}
+
+/// 同 inode 原地覆盖且把 mtime 拨回原值：只比设备号 / inode / 大小 / mtime
+/// 认不出来，覆盖前创建的 provider 不得交付覆盖后的内容；重新打开后的
+/// 新 provider 必须交付新字节。
+private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
+    print("拖拽 · 同 inode 覆盖并拨回 mtime 后旧 provider 失效")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-keepmtime-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "原地覆盖用例的归档生成成功")
+            return
+        }
+
+        let model = ArchiveModel()
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+        let before = PayloadCache.SourceIdentity.capture(twins.a)
+        expect(before != nil, "取到覆盖前 A 的身份")
+        expect(model.makePayloadSource()?.identity == before,
+               "provider 的期望版本就是帧上记录的那份（打开时的文件）")
+        let provider = EntryDrag.provider(for: entry, model: model)
+
+        // 原地覆盖：inode 不变、字节数不变，写完把 mtime 拨回原值
+        guard let replacement = try? Data(contentsOf: twins.b) else {
+            expect(false, "读到 B 的字节")
+            return
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: twins.a)
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: replacement)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            expect(false, "原地覆盖归档 A", "\(error)")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
+
+        let after = PayloadCache.SourceIdentity.capture(twins.a)
+        expect(before?.device == after?.device && before?.inode == after?.inode,
+               "覆盖后设备号与 inode 都没变（同 inode 覆盖）")
+        expect(before?.size == after?.size, "覆盖后字节数也没变")
+        var sameMtime = false
+        if let a = before?.modified, let b = after?.modified {
+            sameMtime = abs(b.timeIntervalSince(a)) < 0.01
+        }
+        expect(sameMtime, "mtime 拨回了原值（旧的比对字段全同）")
+        expect(before?.changed != after?.changed, "ctime 已经变了（写入拨不回去）")
+        expect(before?.fingerprint != after?.fingerprint, "采样指纹也变了")
+
+        let box = ResultBox()
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
+                    error: error)
+        }
+        expect(waitUntil(20, { box.isFinished }), "覆盖后旧 provider 的回调来了")
+        expect(box.value == nil, "覆盖后旧 provider 不交付文件", box.value?.path ?? "nil")
+        expect(box.contents == nil, "覆盖后旧 provider 不写任何字节")
+        expect(box.error != nil, "覆盖后旧 provider 明确报错")
+        expect(model.status.contains("更换"), "应用内状态说明了原因", model.status)
+        expect(model.notice?.contains("重新打开") == true, "提示给出重新打开的出路",
+               model.notice ?? "nil")
+
+        // 重新打开后的新 provider 交付的是覆盖后的新字节（内容级断言）
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
+              let reopened = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "重开后归档没打开")
+            return
+        }
+        let fresh = EntryDrag.provider(for: reopened, model: model)
+        let freshBox = ResultBox()
+        fresh.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            freshBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
+                         error: error)
+        }
+        expect(waitUntil(30, { freshBox.isFinished }), "重开后新 provider 的回调来了")
+        expect(freshBox.value != nil, "重开后新 provider 能交付文件",
+               freshBox.error.map { "\($0)" } ?? "")
+        expect(freshBox.contents == Data("B".utf8), "重开后交付的是覆盖后的新内容",
+               freshBox.contents.map { "\($0.count) 字节" } ?? "nil")
+    }
+}
+
+/// 同键合并的等待者：交付前逐个复核各自的路径。
+///
+/// A 和它符号链接到同一路径的另一个名字是同一份文件身份（stat 跟随链接，
+/// 设备号 / inode / ctime / 指纹全同），两个请求排进同一条等待队列；
+/// 只把等待方的链接路径换成 B：生产方照常交付 A，失效的等待者以自己的
+/// `.sourceChanged` 失败，不拿别人的字节。
+///
+/// 刻意用符号链接而不是硬链接：硬链接换名要 unlink，会刷共享 inode 的
+/// ctime，把生产方一起判失效（见本函数后半段的对照）。符号链接替换
+/// 只动链接那一层，才能单独钉住「失效者自己失败、别人照常交付」。
+private func testWaiterPathReplacedFailsOnItsOwn() {
+    print("拖拽 · 等待者路径换包只让失效者自己失败")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-waiter-path-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "同键等待者用例的归档生成成功")
+            return
+        }
+        let link = work.appendingPathComponent("link.zip")
+        guard (try? fm.createSymbolicLink(at: link, withDestinationURL: twins.a)) != nil else {
+            expect(false, "建出指向 A 的符号链接")
+            return
+        }
+
+        let model = ArchiveModel()
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
+              let entryA = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let sourceA = model.makePayloadSource() else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+        model.open(url: link)
+        guard waitUntil(20, { model.current?.archive == link }),
+              let entryLink = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let sourceLink = model.makePayloadSource() else {
+            expect(false, "符号链接归档没打开")
+            return
+        }
+        expect(sourceA.identity == sourceLink.identity,
+               "符号链接与原路径是同一份文件身份（同键合并的前提）")
+
+        // 同步把两条请求都排进同一条队列，再替换等待方的路径：
+        // 解压任务要到主线程让出后才开跑，替换一定发生在交付之前
+        var aURL: URL?
+        var aDone = false
+        model.payloadURL(for: entryA, source: sourceA) { url, _ in
+            aURL = url
+            aDone = true
+        }
+        var linkURL: URL?
+        var linkFailure: PayloadCache.Failure?
+        var linkDone = false
+        model.payloadURL(for: entryLink, source: sourceLink) { url, failure in
+            linkURL = url
+            linkFailure = failure
+            linkDone = true
+        }
+        // 只换等待方的链接路径（生产方的文件一个字节都没动）
+        try? fm.removeItem(at: link)
+        guard (try? fm.copyItem(at: twins.b, to: link)) != nil else {
+            expect(false, "把等待方的链接路径换成 B")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: link.path)
+
+        expect(waitUntil(30, { aDone && linkDone }), "同键的两个等待者都有结果")
+        expect(aURL != nil, "生产方的路径没动，照常交付")
+        expect(dataAt(aURL) == Data("A".utf8), "生产方交付的是 A 的字节",
+               textAt(aURL) ?? "nil")
+        expect(linkURL == nil, "被换掉的等待者路径不交付", linkURL?.path ?? "nil")
+        expect(linkFailure == .sourceChanged, "失效等待者以自己的 .sourceChanged 失败",
+               "实际 \(linkFailure.map { "\($0)" } ?? "nil")")
+        expect(model.cachedPayloadCount == 1, "结果只发布一份缓存",
+               "实际 \(model.cachedPayloadCount)")
+
+        // 对照：硬链接版的「只换一边」做不到——unlink 会刷共享 inode 的 ctime，
+        // 生产方的身份也一并对不上，整组一起失效。谁的字节都不许出去，
+        // 这是比「照常交付」更保守的安全侧。
+        let hard = work.appendingPathComponent("hard.zip")
+        guard (try? fm.linkItem(at: twins.a, to: hard)) != nil else {
+            expect(false, "建出 A 的硬链接")
+            return
+        }
+        let second = ArchiveModel()
+        second.open(url: twins.a)
+        guard waitUntil(20, { second.current?.archive == twins.a }),
+              let entryHardA = second.current?.entries.first(where: { $0.path == "same.txt" }),
+              let sourceHardA = second.makePayloadSource() else {
+            expect(false, "硬链接对照组的 A 没打开")
+            return
+        }
+        second.open(url: hard)
+        guard waitUntil(20, { second.current?.archive == hard }),
+              let entryHard = second.current?.entries.first(where: { $0.path == "same.txt" }),
+              let sourceHard = second.makePayloadSource() else {
+            expect(false, "硬链接对照组的链接归档没打开")
+            return
+        }
+        expect(sourceHardA.identity == sourceHard.identity,
+               "硬链接与原路径也是同一份文件身份")
+        var hardAURL: URL?
+        var hardADone = false
+        second.payloadURL(for: entryHardA, source: sourceHardA) { url, _ in
+            hardAURL = url
+            hardADone = true
+        }
+        var hardURL: URL?
+        var hardFailure: PayloadCache.Failure?
+        var hardDone = false
+        second.payloadURL(for: entryHard, source: sourceHard) { url, failure in
+            hardURL = url
+            hardFailure = failure
+            hardDone = true
+        }
+        try? fm.removeItem(at: hard)
+        guard (try? fm.copyItem(at: twins.b, to: hard)) != nil else {
+            expect(false, "把硬链接路径换成 B")
+            return
+        }
+        expect(waitUntil(30, { hardADone && hardDone }), "硬链接对照的两个等待者都有结果")
+        expect(hardAURL == nil && hardURL == nil,
+               "硬链接换名刷了共享 inode 的 ctime，整组一起失效（谁都不交付）",
+               "A \(hardAURL?.path ?? "nil") / 链接 \(hardURL?.path ?? "nil")")
+        expect(hardFailure == .sourceChanged,
+               "硬链接对照的失效等待者同样是自己的 .sourceChanged",
+               "实际 \(hardFailure.map { "\($0)" } ?? "nil")")
+    }
+}
+
 /// 不同来源不能共用缓存键或等待队列。
 ///
 /// 这里刻意造一对在旧的「路径|时间|大小|条目」字符串键下**完全碰撞**的归档：
@@ -1021,8 +1306,9 @@ private func testCollidingSourcesStaySeparate() {
 
 /// 同一路径、同一份元数据、不同文件版本：两个请求各自排队，不共用等待者。
 ///
-/// 旧的「路径|时间|大小|条目」字符串键下它们是同一组：先排的 A 在换包后
-/// 以 .sourceChanged 收尾时，会把后排队、其实能正常导出的 B 一起放走。
+/// 旧帧上的请求（期望版本 = A）换包后必须失败；换成 B 后重新打开取到新帧，
+/// 新请求按 B 的身份另起一条队列，不被前面那个失败连坐。旧的「路径|时间|
+/// 大小|条目」字符串键下它们是同一组：先排的 A 失败时会把后来的人一起放走。
 private func testSamePathVersionsDoNotShareWaiters() {
     print("拖拽 · 同路径不同版本不共用等待者")
     MainActor.assumeIsolated {
@@ -1045,37 +1331,59 @@ private func testSamePathVersionsDoNotShareWaiters() {
             return
         }
 
-        // 1. 冷缓存：先排 A 的请求，等解压真的开始（此时 A 的等待队列已建立）
+        // 1. 冷缓存排 A 的请求，紧接着（同步、还没开跑解压）把同路径换成 B：
+        //    请求时的身份是 A 的，交付前对不上就是 A 自己失败
         var aURL: URL?
         var aDone = false
         model.payloadURL(for: entry) { url in
             aURL = url
             aDone = true
         }
-        expect(waitUntil(10, interval: 0.001) { model.extractingPayloadCount == 1 },
-               "A 的解压已经开始")
-
-        // 2. 同大小同 mtime 的 B 覆盖同一路径：帧里的元数据仍然对得上，
-        //    只有文件身份变了。新请求按当前文件取身份排队。
         try? fm.removeItem(at: twins.a)
-        guard (try? fm.copyItem(at: twins.b, to: twins.a)) != nil,
-              let sourceB = model.makePayloadSource() else {
-            expect(false, "用 B 覆盖同一路径并取到新来源")
+        guard (try? fm.copyItem(at: twins.b, to: twins.a)) != nil else {
+            expect(false, "用 B 覆盖同一路径")
             return
         }
         try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
+
+        // 2. 旧列表上的新请求（期望版本仍然是帧上的 A）：立即失败，不得交付 B
+        guard let stale = model.makePayloadSource() else {
+            expect(false, "从旧列表取到固定来源")
+            return
+        }
+        var staleURL: URL?
+        var staleFailure: PayloadCache.Failure?
+        var staleDone = false
+        model.payloadURL(for: entry, source: stale) { url, failure in
+            staleURL = url
+            staleFailure = failure
+            staleDone = true
+        }
+        expect(staleDone, "旧列表的新请求立即有结果")
+        expect(staleURL == nil, "旧列表的新请求不交付")
+        expect(staleFailure == .sourceChanged, "旧列表的新请求以 .sourceChanged 失败",
+               "实际 \(staleFailure.map { "\($0)" } ?? "nil")")
+
+        // 3. A 的请求也必须失败：换包后不得交付 B 的字节
+        expect(waitUntil(20, { aDone }), "A 的请求有结果")
+        expect(aURL == nil, "换包后 A 明确失败，不交付 B 的字节")
+
+        // 4. 重新打开取到 B 的帧：新请求按 B 的身份排队，不被 A 的失败连坐
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
+              let entryB = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "重开后 B 没打开")
+            return
+        }
         var bURL: URL?
         var bDone = false
-        model.payloadURL(for: entry, source: sourceB) { url, _ in
+        model.payloadURL(for: entryB) { url in
             bURL = url
             bDone = true
         }
-
-        // 3. A 必须明确失败，B 必须照常拿到自己的字节
-        expect(waitUntil(20, { aDone }), "A 的请求有结果")
-        expect(aURL == nil, "换包后 A 明确失败，不交付 B 的字节")
-        expect(waitUntil(20, { bDone }), "B 的请求照常完成，没有被 A 的失败连坐")
-        expect(dataAt(bURL) == Data("B".utf8), "B 拿到自己的字节")
+        expect(waitUntil(20, { bDone }), "重开后 B 的请求照常完成，没有被 A 的失败连坐")
+        expect(dataAt(bURL) == Data("B".utf8), "重开后 B 拿到自己的字节",
+               textAt(bURL) ?? "nil")
     }
 }
 

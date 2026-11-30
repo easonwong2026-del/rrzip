@@ -93,6 +93,10 @@ final class ArchiveModel {
         /// 打开时记下的大小与修改时间，避免每次渲染都读磁盘
         var archiveSize: Int64?
         var archiveModified: Date?
+        /// 列表产生那一刻的文件身份：拖拽来源的「期望版本」。
+        /// 这份列表是当时那个文件版本解出来的，交付也只能仍然从它来；
+        /// 同路径换成另一个包之后，旧列表创建的 provider 靠它认出「来源已更换」。
+        var expectedIdentity: PayloadCache.SourceIdentity?
         /// 当前所在目录在包内的前缀，根目录是空串
         var prefix: String = ""
         /// 面包屑显示的名字：根是包名，进入子目录后是目录名
@@ -355,6 +359,7 @@ final class ArchiveModel {
                                engine: root.engine, detection: root.detection,
                                archiveSize: root.archiveSize,
                                archiveModified: root.archiveModified,
+                               expectedIdentity: root.expectedIdentity,
                                prefix: accumulated))
         }
         trail = stack
@@ -367,6 +372,7 @@ final class ArchiveModel {
                          detection: frame.detection,
                          archiveSize: frame.archiveSize,
                          archiveModified: frame.archiveModified,
+                         expectedIdentity: frame.expectedIdentity,
                          prefix: entry.path)
         trail.append(next)
         selection = []
@@ -673,16 +679,19 @@ final class ArchiveModel {
             // 重新拿到密钥，之前因锁定被作废的请求可以再解压了
             payloads.unlock(url)
         }
-        let attrs = await Task.detached {
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            return (values?.fileSize.map(Int64.init), values?.contentModificationDate)
+        // 列表产生时的文件身份在这里一次取全（设备号 / inode / 大小 / mtime /
+        // ctime / 采样指纹）：它就是拖拽来源的「期望版本」。列表解出来之后
+        // 同路径换包或原地覆盖，靠它对得出来；顺便把大小与修改时间带给详情栏
+        let identity = await Task.detached {
+            PayloadCache.SourceIdentity.capture(url)
         }.value
         guard generation == loadGeneration, !Task.isCancelled else { return }
         let frame = Frame(
             archive: url, entries: entries, engine: engine, detection: detection,
             isNested: !resetTrail,
-            archiveSize: attrs.0,
-            archiveModified: attrs.1
+            archiveSize: identity?.size,
+            archiveModified: identity?.modified,
+            expectedIdentity: identity
         )
         // 换包就是换浏览上下文：旧关键词留在输入框里，新包会被旧条件筛成
         // 「没有匹配的文件」，看起来像空包。打开另一个包、进嵌套包都按这个语义走。
@@ -1157,11 +1166,15 @@ final class ArchiveModel {
         let password: String?
         /// 创建时的锁定代次：之后锁定过（哪怕又解锁）就不能再用了
         let lockGeneration: UInt64
-        /// 创建时磁盘文件的身份；取不到就说明连「还是同一个文件」都没法证明
+        /// 期望版本 = **产生列表那一帧**的文件身份（打开时记录），不是创建
+        /// provider 时重新 stat 出来的磁盘状态。窗口还显示 A 的列表而同路径
+        /// 已经换成 B 时，重新 stat 会把 B 的身份发给 A 的请求，交付的就是
+        /// B 的字节；期望版本钉在帧上，交付前对不上就 `.sourceChanged`，
+        /// 提示用户重新打开归档。取不到就说明连「还是同一个文件」都没法证明。
         let identity: PayloadCache.SourceIdentity?
     }
 
-    /// 取当前的来源帧、密码、锁定代次与文件身份，给拖拽创建载荷用。
+    /// 取当前的来源帧、密码、锁定代次与期望版本，给拖拽创建载荷用。
     /// 没有打开的归档返回 nil。
     func makePayloadSource() -> PayloadSource? {
         guard let frame = current else { return nil }
@@ -1169,7 +1182,10 @@ final class ArchiveModel {
             frame: frame,
             password: passwords[frame.archive.path],
             lockGeneration: payloads.generation(for: frame.archive),
-            identity: PayloadCache.SourceIdentity.capture(frame.archive)
+            // 期望版本取帧上打开时记录的那份：列表是谁解出来的，交付就只能
+            // 是谁。在这里重新 stat 的话，「旧列表 + 新文件」会拼出一个身份
+            // 合法的来源，换包后的字节就名正言顺地交出去了
+            identity: frame.expectedIdentity
         )
     }
 
@@ -1199,7 +1215,7 @@ final class ArchiveModel {
             notice = "「\(entry.name)」所在的加密存档在拖出期间被锁定过，请从列表里重新拖出"
         case .sourceChanged:
             status = "来源已更换 · 未导出 \(entry.name)"
-            notice = "「\(entry.name)」所在的压缩包已被替换或移动，请从列表里重新拖出"
+            notice = "「\(entry.name)」所在的压缩包已被替换或移动，请重新打开该压缩包后再拖出"
         case .closed:
             status = "窗口已关闭 · 未导出 \(entry.name)"
         case .extractionFailed:
