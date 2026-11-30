@@ -265,7 +265,6 @@ struct HomeView: View {
             )
             .onDrop(of: [.fileURL], isTargeted: $quickTargeted) { providers in
                 handleQuickDrop(providers)
-                return true
             }
 
             Text("要设密码或 7Z？用「新建压缩包」。")
@@ -274,10 +273,12 @@ struct HomeView: View {
         }
     }
 
-    private func handleQuickDrop(_ providers: [NSItemProvider]) {
-        Task { @MainActor in
-            // 列表里拖出来的条目不算外部文件（别拿副本去压一层）：按令牌识别并忽略
-            let urls = await EntryDrag.externalFileURLs(from: providers)
+    /// `performDrop` 的执行体。读取 provider 必须在返回**之前**发起（理由见
+    /// `EntryDrag.startExternalFileURLs`），这里只决定接不接、以及拿到 URL 后做什么。
+    /// 全是内部条目 / 没有文件 URL 时返回 `false`：接受状态与实际行为一致。
+    private func handleQuickDrop(_ providers: [NSItemProvider]) -> Bool {
+        EntryDrag.startExternalFileURLs(from: providers) { urls in
+            // 列表里拖出来的条目不算外部文件（别拿副本去压一层）：已按令牌剔除
             guard !urls.isEmpty else { return }
             // 拖进来的是压缩包就打开它，别把 zip 再压一层
             if urls.count == 1, case .open = OpenGate.decide(urls[0]) {

@@ -118,15 +118,27 @@ enum EntryDrag {
     /// 只读令牌那一项数据，不解压、不兑现承诺——所以拿它来剔除内部拖拽
     /// 绝不会触发解压。没有令牌类型（外部文件、别的应用的 provider）直接 nil。
     @MainActor static func draggedEntry(for provider: NSItemProvider) async -> DraggedEntry? {
-        let type = tokenPasteboardType.rawValue
-        guard provider.hasItemConformingToTypeIdentifier(type) else { return nil }
-        let data: Data? = await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
-                continuation.resume(returning: data)
-            }
+        await withCheckedContinuation { continuation in
+            startTokenRead(provider) { continuation.resume(returning: $0) }
         }
-        guard let data, let token = String(data: data, encoding: .utf8) else { return nil }
-        return draggedEntry(forToken: token)
+    }
+
+    /// `draggedEntry(for:)` 的回调版：令牌读取在调用这一刻**同步发起**。
+    ///
+    /// `performDrop` 的闭包一返回，AppKit 就可能已经释放拖拽会话，之后再对
+    /// provider 调 `load*` 偶发拿不到数据。所以 drop 侧的读取不能推迟到
+    /// `Task` 里，必须在这里、调用方返回之前就发起。回调切回主线程：
+    /// `NSItemProvider` 的完成回调来自后台队列。
+    @MainActor
+    static func startTokenRead(_ provider: NSItemProvider,
+                               completion: @escaping @MainActor @Sendable (DraggedEntry?) -> Void) {
+        let type = tokenPasteboardType.rawValue
+        guard provider.hasItemConformingToTypeIdentifier(type) else { return completion(nil) }
+        // provider 不是 Sendable，完成块是 @Sendable 的：块里只碰 data 与 completion
+        _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+            let token = data.flatMap { String(data: $0, encoding: .utf8) }
+            Task { @MainActor in completion(token.flatMap(draggedEntry(forToken:))) }
+        }
     }
 
     // MARK: - 暂存条（应用内的拖入目标）
@@ -147,6 +159,25 @@ enum EntryDrag {
             guard let item = await draggedEntry(for: provider) else { continue }
             model.addToStash(archive: item.archive, path: item.path, size: item.size)
         }
+    }
+
+    /// 暂存条 `performDrop` 闭包里的同步启动：令牌读取在返回**之前**发起
+    /// （理由同 `startTokenRead`），回调在主线程登记进暂存。
+    ///
+    /// 返回值就是 `performDrop` 该返回的值：一个带令牌类型的 provider 都没有
+    /// 时返回 `false`，与 `stashAccepts` 的同步判定一致。
+    @MainActor
+    @discardableResult
+    static func startStashDrop(_ providers: [NSItemProvider], model: ArchiveModel) -> Bool {
+        let tokenProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(tokenPasteboardType.rawValue) }
+        guard !tokenProviders.isEmpty else { return false }
+        for provider in tokenProviders {
+            startTokenRead(provider) { item in
+                guard let item else { return }
+                model.addToStash(archive: item.archive, path: item.path, size: item.size)
+            }
+        }
+        return true
     }
 
     /// 把令牌写到拖拽暂存板的第一项上（`draggingSession(_:willBeginAt:)` 里调用）。
@@ -172,22 +203,79 @@ enum EntryDrag {
         return urls
     }
 
-    /// 外部 provider 的文件 URL：`loadObject` 失败时退回直接读 `public.file-url`
-    /// 的数据表示，两种桥接方式都认。
+    /// `performDrop` 闭包里的同步启动：对 `providers` 的读取在**返回之前**发起。
+    ///
+    /// SwiftUI 的 `onDrop` 闭包一返回，AppKit 就可能已经释放拖拽会话；之后
+    /// 再对 provider 调 `loadObject` / `loadDataRepresentation`，偶发拿不到数据——
+    /// 用户看到的是「拖进来了却没反应」。以前的做法是先 `return true`，再在
+    /// `Task { @MainActor in … }` 里读 provider，正踩在这个窗口上。现在每个
+    /// provider 的读取都在这个函数返回前发起，回调只负责在主线程汇总、派发。
+    ///
+    /// 返回值就是 `performDrop` 该返回的值：
+    /// - 有 provider 声明了 `public.file-url` → `true`，读到的 URL 按原顺序交给回调；
+    /// - 一个都没有（全是内部条目，或根本不是文件）→ `false`，且不发起任何读取：
+    ///   接受状态与实际行为一致，系统按「没放下」收场，而不是报告成功却什么都不做。
+    ///
+    /// 令牌类型不等于内部拖拽（令牌可能过期、被伪造），所以带令牌的 provider 仍
+    /// 同步读令牌去确认；确认是内部条目就到此为止，不碰 URL——顺序同上，不能反。
+    @MainActor
+    @discardableResult
+    static func startExternalFileURLs(
+        from providers: [NSItemProvider],
+        completion: @escaping @MainActor @Sendable ([URL]) -> Void
+    ) -> Bool {
+        let fileURLType = UTType.fileURL.identifier
+        let tokenType = tokenPasteboardType.rawValue
+        // 同步分类：按类型声明挑出要读的 provider。只有声明了文件 URL 的 drop 才算接下
+        guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(fileURLType) }) else {
+            return false
+        }
+        let candidates: [(index: Int, provider: NSItemProvider, hasToken: Bool)] = providers.enumerated()
+            .compactMap { index, provider in
+                let hasURL = provider.hasItemConformingToTypeIdentifier(fileURLType)
+                let hasToken = provider.hasItemConformingToTypeIdentifier(tokenType)
+                return hasURL || hasToken ? (index, provider, hasToken) : nil
+            }
+        let collector = ExternalURLCollector(count: candidates.count, completion: completion)
+        for candidate in candidates {
+            // 完成块都是 @Sendable 的：块里只带位次、汇总器和装进盒子的 provider
+            let index = candidate.index
+            let boxed = ProviderBox(candidate.provider)
+            guard candidate.hasToken else {
+                startFileURLRead(boxed.provider) { collector.resolve(index, with: $0) }
+                continue
+            }
+            startTokenRead(boxed.provider) { entry in
+                guard entry == nil else { return collector.resolve(index, with: nil) }
+                startFileURLRead(boxed.provider) { collector.resolve(index, with: $0) }
+            }
+        }
+        return true
+    }
+
+    /// 外部 provider 的文件 URL：先读 `public.file-url` 的数据表示，读不到再退回
+    /// `loadObject`，两种桥接方式都认。
     @MainActor static func fileURL(from provider: NSItemProvider) async -> URL? {
-        let loaded: URL? = await withCheckedContinuation { continuation in
-            _ = provider.loadObject(ofClass: URL.self) { value, _ in
-                continuation.resume(returning: value)
-            }
+        await withCheckedContinuation { continuation in
+            startFileURLRead(provider) { continuation.resume(returning: $0) }
         }
-        if let loaded { return loaded }
-        guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { return nil }
-        let data: Data? = await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                continuation.resume(returning: data)
+    }
+
+    /// `fileURL(from:)` 的回调版：读取在调用这一刻**同步发起**（理由见
+    /// `startTokenRead`），回调来自后台队列。先读 `public.file-url` 的数据表示，
+    /// 读不到再退回 `loadObject`——`loadObject` 的完成块是 `@Sendable` 的，
+    /// provider 本身不是 Sendable，要带进去得装进盒子。
+    nonisolated static func startFileURLRead(_ provider: NSItemProvider,
+                                             completion: @escaping @Sendable (URL?) -> Void) {
+        let type = UTType.fileURL.identifier
+        guard provider.hasItemConformingToTypeIdentifier(type) else { return completion(nil) }
+        let boxed = ProviderBox(provider)
+        _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+            if let url = data.flatMap({ URL(dataRepresentation: $0, relativeTo: nil) }) {
+                return completion(url)
             }
+            _ = boxed.provider.loadObject(ofClass: URL.self) { value, _ in completion(value) }
         }
-        return data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
     }
 
     // MARK: - 文件承诺
@@ -324,4 +412,38 @@ enum EntryDrag {
 private final class CompletionBox: @unchecked Sendable {
     let body: (Error?) -> Void
     init(_ body: @escaping (Error?) -> Void) { self.body = body }
+}
+
+/// `NSItemProvider` 不是 `Sendable`，而 `load*` 的完成块都是 `@Sendable` 的：
+/// 要在完成块里再用同一个 provider（退回另一条桥接、或令牌确认后再读 URL），
+/// 得先装进盒子。盒子里就是调用方手里那一个，只是把它原样带过一道编译器检查。
+private final class ProviderBox: @unchecked Sendable {
+    let provider: NSItemProvider
+    init(_ provider: NSItemProvider) { self.provider = provider }
+}
+
+/// `startExternalFileURLs` 的汇总器。`NSItemProvider` 的完成回调来自后台队列，
+/// 所以按位次记结果、加锁合并；最后一个回来才切回主线程派发。
+private final class ExternalURLCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var slots: [Int: URL] = [:]
+    private var pending: Int
+    private let completion: @MainActor @Sendable ([URL]) -> Void
+
+    init(count: Int, completion: @escaping @MainActor @Sendable ([URL]) -> Void) {
+        pending = count
+        self.completion = completion
+    }
+
+    /// 第 `index` 个 provider 的结果（nil = 没有文件 URL，跳过它）
+    func resolve(_ index: Int, with url: URL?) {
+        let finished: Bool = lock.withLock {
+            if let url { slots[index] = url }
+            pending -= 1
+            return pending == 0
+        }
+        guard finished else { return }
+        let urls = lock.withLock { slots.keys.sorted().compactMap { slots[$0] } }
+        Task { @MainActor in completion(urls) }
+    }
 }

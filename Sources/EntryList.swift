@@ -511,12 +511,9 @@ extension ContentView {
         // 不读文件 URL、不兑现文件承诺——所以进暂存永远不解压。
         // 外部文件（访达拖进来的）不匹配这个类型，落到窗口整体的拖入处理上。
         .onDrop(of: EntryDrag.stashDropTypes, isTargeted: $stashTargeted) { providers in
-            // 没有令牌的 provider（外部文件）不接：别像上一版那样 return true 把它吞掉
-            guard EntryDrag.stashAccepts(providers) else { return false }
-            Task { @MainActor in
-                await EntryDrag.receiveStashDrop(providers, model: model)
-            }
-            return true
+            // 没有令牌的 provider（外部文件）不接：别像上一版那样 return true 把它吞掉。
+            // 令牌读取在返回之前同步发起：闭包返回后会话可能已释放，推迟读会静默落空
+            EntryDrag.startStashDrop(providers, model: model)
         }
     }
 

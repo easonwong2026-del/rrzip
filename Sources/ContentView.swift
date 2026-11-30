@@ -225,19 +225,17 @@ struct ContentView: View {
         }
     }
 
+    /// `performDrop` 的执行体。读取 provider 必须在返回**之前**发起（理由见
+    /// `EntryDrag.startExternalFileURLs`），这里只决定接不接、以及拿到 URL 后做什么。
+    /// 全是内部条目 / 没有文件 URL 时返回 `false`：接受状态与实际行为一致。
     func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard !providers.isEmpty else { return false }
-        Task { @MainActor in
-            // 从列表往自己窗口里拖条目是应用内拖拽：按令牌识别并忽略，不当成外部
-            // 文件打开。先剔除再解析 URL——顺序反了会先把文件承诺兑现成临时副本
-            let urls = await EntryDrag.externalFileURLs(from: providers)
+        EntryDrag.startExternalFileURLs(from: providers) { urls in
             if urls.count > 1 {
                 model.batchRequest = BatchRequest(urls: urls, mode: .extract)
             } else if let first = urls.first {
                 model.open(url: first)
             }
         }
-        return true
     }
 
     func layoutWindowOnAppear() {
