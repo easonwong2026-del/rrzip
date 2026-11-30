@@ -507,16 +507,14 @@ extension ContentView {
                     .frame(height: 2)
             }
         }
-        .onDrop(of: [.fileURL], isTargeted: $stashTargeted) { providers in
-            for provider in providers {
-                // 载荷不再挂在 provider 上：从 URL 反查进程内的拖拽登记表。
-                // 内部拖拽的 URL 一定指向自己的暂存载荷；外部文件对不上号。
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in
-                        guard let item = EntryDrag.draggedEntry(forPayloadAt: url) else { return }
-                        model.addToStash(archive: item.archive, path: item.path, size: item.size)
-                    }
+        // 暂存条只收自己的条目拖拽：按拖拽暂存板上的一次性令牌识别，
+        // 不读文件 URL、不兑现文件承诺——所以进暂存永远不解压。
+        // 外部文件（访达拖进来的）不匹配这个类型，落到窗口整体的拖入处理上。
+        .onDrop(of: [EntryDrag.tokenType], isTargeted: $stashTargeted) { providers in
+            Task { @MainActor in
+                for provider in providers {
+                    guard let item = await EntryDrag.draggedEntry(for: provider) else { continue }
+                    model.addToStash(archive: item.archive, path: item.path, size: item.size)
                 }
             }
             return true
@@ -744,7 +742,8 @@ struct EntryRow: View {
             model.select(entry, modifiers: SelectionModifiers.tap())
             takeKeyboardFocus(model)
         }
-        .onDrag { EntryDrag.provider(for: entry, model: model) }
+        // 拖出改成文件承诺（EntryDragSource + 监视器）：SwiftUI 的 .onDrag 给不了承诺语义
+        .overlay { EntryDragSource(entry: entry, model: model) }
         .onHover { inside in
             hovering = inside
             if inside { hover.begin(entry, model: model) } else { hover.end() }
@@ -846,7 +845,8 @@ struct ColumnRow: View {
         )
         .padding(.horizontal, 5)
         .contentShape(Rectangle())
-        .onDrag { EntryDrag.provider(for: entry, model: model) }
+        // 拖出改成文件承诺（EntryDragSource + 监视器）：SwiftUI 的 .onDrag 给不了承诺语义
+        .overlay { EntryDragSource(entry: entry, model: model) }
         .onHover { inside in
             hovering = inside
             if inside { hover.begin(entry, model: model) } else { hover.end() }
@@ -910,7 +910,8 @@ struct IconTile: View {
             model.select(entry, modifiers: SelectionModifiers.tap())
             takeKeyboardFocus(model)
         }
-        .onDrag { EntryDrag.provider(for: entry, model: model) }
+        // 拖出改成文件承诺（EntryDragSource + 监视器）：SwiftUI 的 .onDrag 给不了承诺语义
+        .overlay { EntryDragSource(entry: entry, model: model) }
         .onHover { inside in
             hovering = inside
             if inside { hover.begin(entry, model: model) } else { hover.end() }

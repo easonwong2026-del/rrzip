@@ -135,35 +135,6 @@ final class PayloadCache {
         let generation: UInt64
     }
 
-    /// 来源键的稳定目录名：同一（来源身份、条目、是否目录）的解压永远落在
-    /// scratch 下同一个目录。
-    ///
-    /// 拖拽 provider 在创建那一刻（解压还没开始）就要把最终 URL 同步交给
-    /// 访达，能给的只有这个「将来一定落在」的地址；请求真正发起时
-    /// `url(for:)` 会用同一个名字开目录，两边的路径才对得上。
-    /// 用 SHA-256 显式编码而不是 `Hashable`：后者带进程随机种子，
-    /// 虽然临时目录每次启动都会清，也犯不着依赖这个性质。
-    nonisolated static func stableDirectoryName(for key: SourceKey) -> String {
-        var input = Data()
-        func mix(_ value: some FixedWidthInteger) {
-            withUnsafeBytes(of: value.littleEndian) { input.append(contentsOf: $0) }
-        }
-        func mix(_ date: Date) {
-            withUnsafeBytes(of: date.timeIntervalSince1970.bitPattern.littleEndian) {
-                input.append(contentsOf: $0)
-            }
-        }
-        mix(key.identity.device)
-        mix(key.identity.inode)
-        mix(key.identity.size)
-        mix(key.identity.modified)
-        mix(key.identity.changed)
-        input.append(key.identity.fingerprint ?? Data())
-        input.append(Data(key.entry.utf8))
-        input.append(key.isDirectory ? 1 : 0)
-        return SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
-    }
-
     /// 预览/导出缓存：结构化来源键，不再拼字符串
     private var payloadCache: [SourceKey: Cached] = [:]
     /// 同一来源、同一代次正在解压：后来的调用者只排队等结果
@@ -277,7 +248,7 @@ final class PayloadCache {
             // 各自的失效原因不一样。状态看着正常的等待者用产出方的原因明确
             // 失败——宁可让用户重拖一次，也不把可能已经变了的字节交出去，
             // 更不能让回调永久挂着。
-            let own = invalidation(archive: waiter.file.path, generation: key.generation,
+            let own = validate(archive: waiter.file.path, generation: key.generation,
                                    identity: identity, file: waiter.file)
             waiter.completion(nil, own ?? reason)
         }
@@ -291,8 +262,10 @@ final class PayloadCache {
 
     /// 这次请求还能不能继续 / 结果能不能发布。nil = 可以，否则是失败原因。
     /// 锁定、锁后解锁（代次变了）、换包、关窗都算不行。
-    private func invalidation(archive: String, generation: UInt64,
-                              identity: SourceIdentity?, file: URL) -> Failure? {
+    /// 文件承诺兑现完拷贝之后还要再问一次（`ArchiveModel.validatePayloadSource`）：
+    /// 拷贝期间被锁定就得把刚写出去的撤回来。
+    func validate(archive: String, generation: UInt64,
+                  identity: SourceIdentity?, file: URL) -> Failure? {
         if closed { return .closed }
         if lockedArchives.contains(archive) { return .locked }
         if (lockGenerations[archive] ?? 0) != generation { return .lockChanged }
@@ -304,18 +277,6 @@ final class PayloadCache {
         let url = scratch.appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
-
-    /// 预测一次载荷请求最终交付的位置：纯计算，不做 I/O、不解压。
-    /// 与 `url(for:)` 用同一个稳定目录名，请求发起后解出来的就是这个地址。
-    /// 来源身份缺失（没法证明「还是同一个文件」）时返回 nil——那种来源
-    /// 连交付都不被允许，更不该提前给出落点。
-    func predictedURL(entry: ArchiveEntry, identity: SourceIdentity?) -> URL? {
-        guard let identity else { return nil }
-        let key = SourceKey(identity: identity, entry: entry.path, isDirectory: entry.isDirectory)
-        return scratch
-            .appendingPathComponent(Self.stableDirectoryName(for: key), isDirectory: true)
-            .appendingPathComponent(entry.path)
     }
 
     /// 缓存与临时目录占用，设置页显示
@@ -373,7 +334,7 @@ final class PayloadCache {
         // 绑定来源用创建 provider 时那份身份；预览/缩略图这条路径现取一份。
         // 取不到就退化成一次性请求：不查缓存、不共享队列。
         let identity = sourceIdentity ?? SourceIdentity.capture(frame.archive)
-        if let failure = invalidation(archive: archive, generation: generation,
+        if let failure = validate(archive: archive, generation: generation,
                                       identity: identity, file: frame.archive) {
             return completion(nil, failure)
         }
@@ -402,22 +363,11 @@ final class PayloadCache {
         }
         payloadWaiters[pendingKey] = [waiter]
 
-        let destination: URL
-        if case .identified(let sourceKey) = slot {
-            // 稳定目录名：provider 在请求发起前就把这个地址交给了访达。
-            // 但目录里若有人还攥着文件（丢弃走延迟回收、快速查看还开着），
-            // 就换一个新目录——覆写人家手里的文件会撕裂读到的内容，
-            // 这也是「丢弃后重新请求不得返回旧路径」那条不变式
-            let stable = scratch
-                .appendingPathComponent(Self.stableDirectoryName(for: sourceKey), isDirectory: true)
-            if ScratchUsage.shared.isHeld(stable.path) {
-                destination = freshScratch()
-            } else {
-                destination = freshScratch(stable.lastPathComponent)
-            }
-        } else {
-            destination = freshScratch()
-        }
+        // 每次解压都开一个随机目录。以前按来源键算「稳定目录名」，好让 provider
+        // 在请求发起前就把落点公布给访达——那条路已经撤掉：副本在承诺兑现时由
+        // 持有者拷进访达给的目录，没有任何公布出去的地址，自然也就没有
+        // 「释放后公布的 URL 消失、实际路径却可读」那种对不上的生命周期。
+        let destination = freshScratch()
         // 记下这次解压的目录属于哪个归档：discardPayload 之后索引里看不到它了，
         // 锁定时仍然要能把这份明文退休
         payloadOwners[ScratchUsage.canonical(destination.path)] = archive
@@ -433,7 +383,7 @@ final class PayloadCache {
 
             var url: URL?
             // 第一道闸：排队期间被锁定 / 换包 / 关窗就根本不解压
-            if let failure = invalidation(archive: archive, generation: generation,
+            if let failure = validate(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
                 failWaiters(pendingKey, producing: failure)
                 retireDirectory(destination)
@@ -460,7 +410,7 @@ final class PayloadCache {
             extractingPayloadCount -= 1
 
             // 第二道闸：解压途中被锁定 / 换包 / 关窗：这份明文一律不许发布
-            if let failure = invalidation(archive: archive, generation: generation,
+            if let failure = validate(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
                 failWaiters(pendingKey, producing: failure)
                 retireDirectory(destination)
@@ -489,7 +439,7 @@ final class PayloadCache {
             if case .identified(let sourceKey) = slot { waiterIdentity = sourceKey.identity }
             else { waiterIdentity = nil }
             for waiter in waiters {
-                let own = invalidation(archive: waiter.file.path, generation: pendingKey.generation,
+                let own = validate(archive: waiter.file.path, generation: pendingKey.generation,
                                        identity: waiterIdentity, file: waiter.file)
                 if let own {
                     waiter.completion(nil, own)

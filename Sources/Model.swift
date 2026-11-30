@@ -1231,12 +1231,6 @@ final class ArchiveModel {
         )
     }
 
-    /// 预测拖拽载荷的落点（纯计算，不解压）。provider 创建那一刻要把这个
-    /// URL 同步交给访达，而解压要到请求真正发起才开始。
-    func predictedPayloadURL(for entry: ArchiveEntry, source: PayloadSource) -> URL? {
-        payloads.predictedURL(entry: entry, identity: source.identity)
-    }
-
     /// 按固定来源导出：切包、同路径换包、锁过又解锁都会明确失败。
     func payloadURL(for entry: ArchiveEntry, source: PayloadSource,
                     completion: @escaping (URL?, PayloadCache.Failure?) -> Void) {
@@ -1249,6 +1243,31 @@ final class ArchiveModel {
                      identity: identity, lockGeneration: source.lockGeneration,
                      retaining: { self.retainedArchives(plus: source.frame.archive) },
                      completion: completion)
+    }
+
+    /// 文件承诺兑现用的版本：与上面同一套校验，但拿到的副本**已经被持有**，
+    /// 由调用方在用完后 `ScratchUsage.shared.release`。
+    ///
+    /// 交接期先兜住：回调返回后解压目录的登记就撤了，而等待者要等到下一轮
+    /// MainActor 才继续跑；承诺兑现随后还要把这个副本拷进访达的目录，中间不能
+    /// 被清理缓存 / 淘汰 / 锁定退休删掉。
+    func heldPayloadURL(for entry: ArchiveEntry, source: PayloadSource) async -> (url: URL?, failure: PayloadCache.Failure?) {
+        await withCheckedContinuation { continuation in
+            payloadURL(for: entry, source: source) { url, failure in
+                if let url { ScratchUsage.shared.hold(url) }
+                continuation.resume(returning: (url, failure))
+            }
+        }
+    }
+
+    /// 来源此刻是否仍然有效：身份、锁定代次、窗口状态再核一遍。
+    /// 承诺把文件拷进访达之后用得上——拷贝期间被锁定就得撤回。
+    func validatePayloadSource(_ source: PayloadSource) -> PayloadCache.Failure? {
+        guard !windowClosed else { return .closed }
+        guard let identity = source.identity else { return .sourceChanged }
+        return payloads.validate(archive: source.frame.archive.path,
+                                 generation: source.lockGeneration,
+                                 identity: identity, file: source.frame.archive)
     }
 
     /// 拖出失败必须在应用内说一声：访达那边只会静默失败，

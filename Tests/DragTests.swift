@@ -5,23 +5,27 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-/// 拖出到访达的载荷。
+/// 条目拖出：对外是文件承诺，对内是一次性令牌。
 ///
-/// 这里守的是一个很隐蔽的坑：访达向拖拽源要 `public.file-url`，
-/// 如果只注册 `public.data`，它连「可以放」都不认，松手什么都不发生——
-/// 用户看到的就是「拖出去没反应，也没解压」。
+/// 访达在**落盘时**才向源应用要文件：`EntryDrag.Promise.fulfill` 就是那个
+/// 「访达来了」的时刻，所有交付类测试都从它进入，与真机上
+/// `NSFilePromiseReceiver` 的调用是同一个入口。
 func runDragTests() {
-    testDragOutProvider()
-    testProviderExposesOnlyFileRepresentations()
-    testDragBackIntoOwnWindow()
+    testFilePromiseProvider()
+    testPromiseItemExposesNoPayload()
+    testTokenIdentifiesInternalDrops()
+    testExternalFilesStillResolve()
     testDirectoryExport()
-    testFinderURLDataPointsAtExtractedPayload()
-    testDirectoryFileRepresentationKeepsDescendants()
+    testPromiseDeliversIndependentCopy()
+    testPromiseWritesDirectoryTree()
     testDragSourceStaysBound()
     testDragSourceRejectsReplacedFile()
-    testLockedArchiveDoesNotDeliverCachedPayload()
+    testLockedArchiveDoesNotDeliverHeldCopy()
     testLockedArchiveNeverPublishesDecryptedPayload()
     testLockedArchiveStaysLockedUntilPasswordVerified()
+    testCacheClearDuringDeliveryKeepsDeliveredCopy()
+    testLockDuringDeliveryWithdrawsCopy()
+    testInternalDragAndCancelDoNotExtract()
     testLockRetiresDiscardedPayload()
     testPayloadCacheKeyedBySourceIdentity()
     testInPlaceOverwriteInvalidatesSource()
@@ -37,166 +41,239 @@ func runDragTests() {
     testLockBeforeFirstAwaitKeepsArchiveLocked()
 }
 
-private func testDragOutProvider() {
-    print("拖拽 · 条目拖出到访达")
-    let work = FileManager.default.temporaryDirectory
-        .appendingPathComponent("rrzip-drag-\(UUID().uuidString)", isDirectory: true)
-    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: work) }
+// MARK: - 测试脚手架
 
-    let source = work.appendingPathComponent("说明.txt")
-    try? Data("hello\n".utf8).write(to: source)
-
-    // 1. 知道落点的 provider：两种文件表示都在（访达读 URL 数据，
-    //    loadFileRepresentation 的消费方读 public.item 的文件表示）
-    let withURL = EntryDrag.makeProvider(name: "说明.txt", payloadURL: source) { done in
-        done(source, nil)
+/// 像访达落盘时那样向承诺要文件：同步等结果。
+/// 返回目标目录与结果盒；`directory` 给了就像拖进同一个文件夹。
+private func fulfill(_ promise: EntryDrag.Promise, into directory: URL? = nil) -> (URL, DeliveryBox) {
+    let directory = directory ?? dropDirectory()
+    let box = DeliveryBox()
+    Task { @MainActor in
+        let error = await promise.fulfill(into: directory)
+        box.set(error)
     }
-    expect(withURL.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-           "访达请求的 public.file-url 必须能被满足")
-    expect(withURL.hasItemConformingToTypeIdentifier(UTType.item.identifier),
-           "loadFileRepresentation 的 public.item 文件表示也在")
-    expect(withURL.suggestedName == "说明.txt", "建议名与列表一致",
-           "实际 \(withURL.suggestedName ?? "nil")")
-
-    // 2. 没有落点（来源身份缺失）：只剩文件表示，拖到访达那边不会给错误地址
-    let noURL = EntryDrag.makeProvider(name: "照片", payloadURL: nil) { done in
-        done(nil, ArchiveError.tool("失败"))
-    }
-    expect(!noURL.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-           "取不到预测落点时不注册 URL 数据")
-    expect(noURL.hasItemConformingToTypeIdentifier(UTType.item.identifier),
-           "文件表示仍然在")
-
-    // 3. 真正走一次加载：能拿到文件，名字取自 suggestedName。
-    //    注意：loadFileRepresentation 给的临时副本只在回调期间有效，
-    //    出了回调就被系统删掉——内容和名字都必须在闭包里取。
-    let box = ResultBox()
-    withURL.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _ in
-        box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) })
-    }
-    expect(waitUntil(5, { box.value != nil }), "拖拽承诺能解析出文件")
-    expect(box.value?.lastPathComponent == "说明.txt", "落盘名字用建议名",
-           "实际 \(box.value?.lastPathComponent ?? "nil")")
-    expect(box.contents == Data("hello\n".utf8), "内容与源文件一致",
-           "实际 \(box.contents.map { "\($0.count) 字节" } ?? "nil")")
+    return (directory, box)
 }
 
-/// provider 里不得有任何内部载荷：以前那份「包\u{1F}条目\u{1F}大小」
-/// 以 `com.rrzip.entry`（conforms to `public.data`）挂在 provider 上，
-/// 真机上访达把它当成文件内容直接落盘（55 字节的路径串）。
-/// 现在断言：注册的类型只有两份文件表示，谁也读不出那串载荷。
-private func testProviderExposesOnlyFileRepresentations() {
-    print("拖拽 · provider 不再对外暴露内部载荷")
-    let work = FileManager.default.temporaryDirectory
-        .appendingPathComponent("rrzip-drag-types-\(UUID().uuidString)", isDirectory: true)
-    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: work) }
+/// 访达给承诺的目标目录
+private func dropDirectory() -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("rrzip-drop-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
 
-    let payload = Data("/tmp/某归档.zip\u{1F}说明.txt\u{1F}6".utf8)
-    let source = work.appendingPathComponent("说明.txt")
-    try? Data("hello\n".utf8).write(to: source)
+/// 目录下的直接子项名（排序）
+private func children(of directory: URL) -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
+}
 
-    let provider = EntryDrag.makeProvider(name: "说明.txt", payloadURL: source) { done in
-        done(source, nil)
+private final class DeliveryBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedError: Error?
+    private var finished = false
+    var error: Error? {
+        lock.lock(); defer { lock.unlock() }
+        return storedError
     }
-    expect(provider.registeredTypeIdentifiers == [UTType.fileURL.identifier, UTType.item.identifier],
-           "对外注册的类型只有两份文件表示",
-           "实际 \(provider.registeredTypeIdentifiers)")
-    expect(!provider.hasItemConformingToTypeIdentifier("com.rrzip.entry"),
-           "暂存条的内部类型不在 provider 上")
-    expect(!provider.hasItemConformingToTypeIdentifier("com.rrzip.entry-drag"),
-           "来源标记不在 provider 上")
-
-    // 旧的那条泄漏路径：以 public.data 兼容的类型读——现在读到的只能是 URL，
-    // 不可能是内部载荷
-    let box = ResultBox()
-    provider.loadDataRepresentation(forTypeIdentifier: "public.data") { data, error in
-        box.set(nil, contents: data, error: error)
+    var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
     }
-    expect(waitUntil(5, { box.isFinished }), "public.data 请求有结果")
-    let text = box.contents.flatMap { String(data: $0, encoding: .utf8) }
-    expect(text == nil || text != String(data: payload, encoding: .utf8),
-           "public.data 读不出内部载荷", text ?? "nil")
-    if let data = box.contents, let url = URL(dataRepresentation: data, relativeTo: nil) {
-        expect(url.path == source.path, "能读到的只有载荷的 URL", url.path)
+    func set(_ error: Error?) {
+        lock.lock(); defer { lock.unlock() }
+        storedError = error
+        finished = true
     }
 }
 
-/// 拖回自己窗口：文件与目录都不能被当成「外部文件」再打开一次。
-/// 识别改用进程内登记表：URL 反查——provider 上不再有内部标记。
-private func testDragBackIntoOwnWindow() {
-    print("拖拽 · 拖回自身窗口不触发打开")
-
-    let work = FileManager.default.temporaryDirectory
-        .appendingPathComponent("rrzip-drag-self-\(UUID().uuidString)", isDirectory: true)
-    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: work) }
-
-    let fileURL = work.appendingPathComponent("a.txt")
-    try? Data("a".utf8).write(to: fileURL)
-
-    let provider = EntryDrag.makeProvider(name: "a.txt", payloadURL: fileURL) { done in
-        done(nil, nil)
+/// 只带一个令牌数据表示的 provider（drop 侧从暂存板项建出来的那种）
+private func tokenProvider(_ token: String) -> NSItemProvider {
+    let provider = NSItemProvider()
+    provider.registerDataRepresentation(
+        forTypeIdentifier: EntryDrag.tokenPasteboardType.rawValue, visibility: .all
+    ) { completion in
+        completion(Data(token.utf8), nil)
+        return nil
     }
-    // 模拟 onDrag 侧的登记与 drop 侧的反查
-    MainActor.assumeIsolated {
-        EntryDrag.beginDrag(EntryDrag.DraggedEntry(archive: URL(fileURLWithPath: "/tmp/a.zip"),
-                                                    path: "a.txt", size: 6),
-                            payloadURL: fileURL)
-    }
-    let dropped = dropSideURL(of: provider)
-    expect(waitUntil(5, { dropped.isFinished }), "drop 侧能从 provider 读回 URL")
-    expect(dropped.value?.path == fileURL.path, "读回的就是载荷 URL",
-           dropped.value?.path ?? "nil")
-    MainActor.assumeIsolated {
-        expect(EntryDrag.draggedEntry(forPayloadAt: dropped.value ?? fileURL)?.path == "a.txt",
-               "普通文件被识别为应用内拖拽")
-    }
-
-    let folderURL = work.appendingPathComponent("照片", isDirectory: true)
-    try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-    let folder = EntryDrag.makeProvider(name: "照片", payloadURL: folderURL) { done in
-        done(nil, nil)
-    }
-    MainActor.assumeIsolated {
-        EntryDrag.beginDrag(EntryDrag.DraggedEntry(archive: URL(fileURLWithPath: "/tmp/b.zip"),
-                                                    path: "照片/", size: 0),
-                            payloadURL: folderURL)
-    }
-    let droppedFolder = dropSideURL(of: folder)
-    expect(waitUntil(5, { droppedFolder.isFinished }), "目录 provider 也能读回 URL")
-    MainActor.assumeIsolated {
-        expect(EntryDrag.draggedEntry(forPayloadAt: droppedFolder.value ?? folderURL)?.path == "照片/",
-               "目录被识别为应用内拖拽（目录没有载荷，也只能靠登记表）")
-    }
-
-    // 新一轮拖拽开始：旧账作废（同一时刻只有一条拖拽会话）
-    MainActor.assumeIsolated {
-        EntryDrag.beginDrag(EntryDrag.DraggedEntry(archive: URL(fileURLWithPath: "/tmp/c.zip"),
-                                                    path: "c.txt", size: 1),
-                            payloadURL: work.appendingPathComponent("c.txt"))
-        expect(EntryDrag.draggedEntry(forPayloadAt: fileURL) == nil,
-               "上一轮会话的登记已被新会话清掉")
-    }
-
-    // 外部文件（访达拖进来的）不能被误判成内部拖拽
-    let external = NSItemProvider(contentsOf: URL(fileURLWithPath: "/tmp")) ?? NSItemProvider()
-    let externalURL = dropSideURL(of: external)
-    expect(waitUntil(5, { externalURL.isFinished }), "外部 provider 也能读出 URL")
-    MainActor.assumeIsolated {
-        expect(EntryDrag.draggedEntry(forPayloadAt: externalURL.value ?? URL(fileURLWithPath: "/tmp")) == nil,
-               "外部拖入不被误判")
-    }
+    return provider
 }
 
-/// 从 provider 读出 URL（drop 侧的识别路径）。回调线程不定，用盒子接。
-private func dropSideURL(of provider: NSItemProvider) -> ResultBox {
-    let box = ResultBox()
-    _ = provider.loadObject(ofClass: URL.self) { value, _ in
-        box.set(value, contents: nil)
+/// 只带 `public.file-url` 数据表示的 provider（访达拖文件进来的另一种桥接）
+private func fileURLProvider(_ url: URL) -> NSItemProvider {
+    let provider = NSItemProvider()
+    provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { completion in
+        completion(url.dataRepresentation, nil)
+        return nil
     }
-    return box
+    return provider
+}
+
+/// drop 侧识别：同步等结果
+@MainActor
+private func lookup(_ provider: NSItemProvider) -> EntryDrag.DraggedEntry? {
+    var result: EntryDrag.DraggedEntry?
+    var done = false
+    Task { @MainActor in
+        result = await EntryDrag.draggedEntry(for: provider)
+        done = true
+    }
+    _ = waitUntil(5) { done }
+    return result
+}
+
+/// 外部文件 URL 的解析：同步等结果
+@MainActor
+private func externalURLs(_ providers: [NSItemProvider]) -> [URL] {
+    var result: [URL] = []
+    var done = false
+    Task { @MainActor in
+        result = await EntryDrag.externalFileURLs(from: providers)
+        done = true
+    }
+    _ = waitUntil(5) { done }
+    return result
+}
+
+/// 把一次拖拽写进一个独立的暂存板：源端写了什么，drop 侧就读到什么
+/// （SwiftUI `onDrop` 给的 provider 正是由暂存板项建出来的）。
+private func dropSideProvider(for drag: EntryDrag.Drag) -> (NSItemProvider, [String])? {
+    let pasteboard = NSPasteboard(name: NSPasteboard.Name("rrzip-test-drag-\(UUID().uuidString)"))
+    guard pasteboard.writeObjects([drag.provider]),
+          EntryDrag.writeToken(drag.token, to: pasteboard),
+          let item = pasteboard.pasteboardItems?.first else { return nil }
+    // SwiftUI `onDrop` 给的 provider 由暂存板项建出来。公开 API 没有这条桥，这里按
+    // 同样的方式手工桥接：只桥接**立即写入**的类型（承诺那几项是延迟提供的，
+    // 直接读会触发兑现流程，和 drop 侧识别无关）
+    let provider = NSItemProvider()
+    let immediate: Set<String> = [EntryDrag.tokenPasteboardType.rawValue,
+                                  "com.apple.pasteboard.promised-file-content-type",
+                                  "com.apple.NSFilePromiseItemMetaData"]
+    for type in item.types where immediate.contains(type.rawValue) {
+        guard let data = item.data(forType: type) else { continue }
+        provider.registerDataRepresentation(forTypeIdentifier: type.rawValue, visibility: .all) { completion in
+            completion(data, nil)
+            return nil
+        }
+    }
+    return (provider, item.types.map(\.rawValue))
+}
+
+/// 造一个含 `说明.txt`（hello）与目录 `照片/`（a.jpg）的 zip 并打开
+@MainActor
+private func openHelloZip(label: String) -> (model: ArchiveModel, zip: URL, entry: ArchiveEntry,
+                                            photos: ArchiveEntry)? {
+    let fm = FileManager.default
+    let work = fm.temporaryDirectory
+        .appendingPathComponent("rrzip-drag-hello-\(UUID().uuidString)", isDirectory: true)
+    let src = work.appendingPathComponent("src", isDirectory: true)
+    try? fm.createDirectory(at: src.appendingPathComponent("照片"), withIntermediateDirectories: true)
+    try? Data("hello\n".utf8).write(to: src.appendingPathComponent("说明.txt"))
+    try? Data("A".utf8).write(to: src.appendingPathComponent("照片/a.jpg"))
+    let zip = work.appendingPathComponent("文件.zip")
+    guard runTool("/usr/bin/zip", ["-X", "-q", "-r", zip.path, "说明.txt", "照片"], cwd: src) == 0 else {
+        expect(false, "\(label) 测试归档生成成功")
+        return nil
+    }
+    let model = ArchiveModel()
+    model.open(url: zip)
+    guard waitUntil(20, { model.current?.archive == zip }),
+          let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+          let photos = model.current?.entries.first(where: { $0.name == "照片" && $0.isDirectory }) else {
+        expect(false, "\(label) 归档没打开")
+        return nil
+    }
+    return (model, zip, entry, photos)
+}
+
+// MARK: - 文件承诺 provider
+
+/// 文件承诺 provider：对外只有一份「将来落盘的文件」的类型信息，没有 URL、没有载荷。
+/// 承诺兑现之前一个字节都不解压；兑现发生在拖拽结束之后也照常成立。
+private func testFilePromiseProvider() {
+    print("拖拽 · 文件承诺 provider")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        guard let (model, _, entry, photos) = openHelloZip(label: "承诺会话") else { return }
+
+        // 1. 装配：是文件承诺，类型按扩展名，名字与列表一致
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "条目能装配承诺")
+            return
+        }
+        expect((NSDraggingItem(pasteboardWriter: drag.provider).item as AnyObject) === drag.provider,
+               "拖拽项就是文件承诺 provider（NSPasteboardWriting）")
+        expect((drag.provider.delegate as? NSObject) === drag.promise, "兑现者是承诺对象")
+        expect((drag.provider.userInfo as? NSObject) === drag.promise,
+               "兑现者由 provider 持有：delegate 是 weak 的，而兑现发生在拖拽结束之后")
+        let fileType = UTType(drag.provider.fileType)
+        expect(fileType?.conforms(to: .data) == true, "文件类型 conform 到 public.data（NSFilePromiseProvider 的硬性要求）",
+               drag.provider.fileType)
+        expect(fileType == UTType.plainText, "文本条目的承诺类型按扩展名识别", drag.provider.fileType)
+        expect(drag.promise.filePromiseProvider(drag.provider, fileNameForType: drag.provider.fileType) == "说明.txt",
+               "承诺的文件名与列表一致")
+        guard let dirDrag = EntryDrag.makeDrag(for: photos, model: model) else {
+            expect(false, "目录条目能装配承诺")
+            return
+        }
+        expect(dirDrag.provider.fileType == UTType.folder.identifier, "目录条目的承诺类型是 public.folder",
+               dirDrag.provider.fileType)
+        let unknown = ArchiveEntry(path: "x.no-such-ext", size: 1, modified: "", mode: "-")
+        expect(EntryDrag.promisedFileType(for: unknown).conforms(to: .data), "认不出扩展名的条目也 conform 到 public.data")
+        expect(EntryDrag.promisedFileType(for: ArchiveEntry(path: "x.app", size: 0, modified: "", mode: "d")) == .folder,
+               "目录的承诺类型是文件夹")
+
+        // 2. 暂存板上没有 URL、没有内部载荷：只有文件承诺那几项
+        let types = drag.provider.writableTypes(for: NSPasteboard(name: .drag)).map(\.rawValue)
+        expect(types.contains("com.apple.NSFilePromiseItemMetaData"), "写的是文件承诺项", "\(types)")
+        expect(!types.contains(UTType.fileURL.identifier), "没有 public.file-url：没有任何公布出去的地址")
+        expect(!types.contains(UTType.data.identifier), "没有把任何东西当 public.data 写出去")
+        expect(!types.contains("com.rrzip.entry") && !types.contains("com.rrzip.entry-drag"),
+               "内部载荷类型不再对外暴露")
+
+        // 3. 承诺兑现之前：不解压、不建目录（以前 provider 一创建就预热解压）
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        expect(model.extractingPayloadCount == 0 && model.cachedPayloadCount == 0
+               && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
+               "创建承诺不解压")
+
+        // 4. 兑现：访达落盘时才来要文件，字节逐一致
+        let fm = FileManager.default
+        let (dest, box) = fulfill(drag.promise)
+        expect(waitUntil(30) { box.isFinished }, "承诺兑现完成")
+        expect(box.error == nil, "兑现没有报错", box.error.map { "\($0)" } ?? "")
+        expect(fm.contents(atPath: dest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+               "落盘字节与归档一致")
+        expect(children(of: dest) == ["说明.txt"], "目标目录里只有承诺的那一个文件", "\(children(of: dest))")
+        expect(model.cachedPayloadCount == 1, "兑现后副本进了缓存索引（下次直接命中）", "\(model.cachedPayloadCount)")
+
+        // 5. 目标里已有同名文件：不覆盖，另起「说明 2.txt」
+        try? Data("别人的".utf8).write(to: dest.appendingPathComponent("说明.txt"))
+        let (again, againBox) = fulfill(drag.promise, into: dest)
+        expect(waitUntil(30) { againBox.isFinished } && againBox.error == nil, "重名时也能兑现",
+               againBox.error.map { "\($0)" } ?? "")
+        expect(fm.contents(atPath: again.appendingPathComponent("说明.txt").path) == Data("别人的".utf8),
+               "不覆盖已有文件")
+        expect(fm.contents(atPath: again.appendingPathComponent("说明 2.txt").path) == Data("hello\n".utf8),
+               "重名按序号另存", "\(children(of: again))")
+
+        // 6. 没有打开的归档：装配不出承诺（这次拖不出去，而不是拖一个交付不了的东西）
+        let empty = ArchiveModel()
+        expect(EntryDrag.makeDrag(for: entry, model: empty) == nil, "没有打开的归档时不装配承诺")
+
+        // 7. 兑现可能发生在拖拽结束之后：令牌作废不影响兑现
+        guard let late = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "再次装配承诺")
+            return
+        }
+        EntryDrag.endDrag(late.token)
+        expect(EntryDrag.activeTokenCount == 0, "拖拽结束后令牌作废")
+        let (lateDest, lateBox) = fulfill(late.promise)
+        expect(waitUntil(30) { lateBox.isFinished } && lateBox.error == nil, "会话结束后承诺仍能兑现",
+               lateBox.error.map { "\($0)" } ?? "")
+        expect(fm.contents(atPath: lateDest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+               "会话结束后兑现的字节一致")
+    }
 }
 
 /// 跨线程交接用的小盒子：loadFileRepresentation 的回调不一定在主线程
@@ -228,6 +305,193 @@ private final class ResultBox: @unchecked Sendable {
         storedContents = contents
         storedError = error
         finished = true
+    }
+}
+
+
+/// 承诺项写进暂存板之后，谁也读不出内部载荷，也没有任何文件 URL。
+/// 以前的泄漏路径：`com.rrzip.entry`（conforms to `public.data`）那串
+/// 「包\x1F条目\x1F大小」被访达当文件内容落盘成 55 字节。
+private func testPromiseItemExposesNoPayload() {
+    print("拖拽 · 承诺项上读不出内部载荷")
+    MainActor.assumeIsolated {
+        guard let (model, _, entry, _) = openHelloZip(label: "暂存板会话"),
+              let drag = EntryDrag.makeDrag(for: entry, model: model),
+              let (dropSide, types) = dropSideProvider(for: drag) else {
+            expect(false, "承诺项写进暂存板")
+            return
+        }
+        expect(types.contains("com.apple.NSFilePromiseItemMetaData"), "暂存板项是文件承诺", "\(types)")
+        expect(types.contains(EntryDrag.tokenPasteboardType.rawValue), "令牌追加在同一项上")
+        expect(!types.contains(UTType.fileURL.identifier), "没有 public.file-url 数据项",
+               "\(types)")
+        expect(!types.contains(UTType.data.identifier), "没有 public.data 数据项")
+        expect(!types.contains("com.rrzip.entry") && !types.contains("com.rrzip.entry-drag"),
+               "内部载荷类型不再对外暴露")
+        expect(!dropSide.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+               "drop 侧 provider 没有文件 URL")
+        expect(!dropSide.hasItemConformingToTypeIdentifier("com.rrzip.entry"),
+               "暂存条的内部类型不在 provider 上")
+        expect(!dropSide.hasItemConformingToTypeIdentifier("com.rrzip.entry-drag"),
+               "来源标记不在 provider 上")
+
+        // 旧的那条泄漏路径：以 public.data 兼容的类型去读——什么都读不到
+        let box = ResultBox()
+        dropSide.loadDataRepresentation(forTypeIdentifier: UTType.data.identifier) { data, error in
+            box.set(nil, contents: data, error: error)
+        }
+        expect(waitUntil(5) { box.isFinished }, "public.data 请求有结果")
+
+        let text = box.contents.flatMap { String(data: $0, encoding: .utf8) }
+        expect(text == nil, "public.data 读不出任何载荷（尤其不是「包\\u{1F}条目\\u{1F}大小」）", text ?? "nil")
+
+        // 兑现之后：缓存里有了副本，但暂存板上仍然没有公布任何地址
+        expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现")
+        expect(model.cachedPayloadCount == 1, "副本在缓存里")
+    }
+}
+
+/// 复审用例 5：内部识别靠一次性令牌。
+///
+/// - 每次拖拽一个随机令牌，写在拖拽暂存板的第一项上；drop 侧（SwiftUI `onDrop`
+///   给的 provider 由暂存板项建出来）读令牌反查登记表。
+/// - 外部 provider 伪造同一个 URL、或猜令牌，都不算内部拖拽。
+/// - 拖拽结束 / 取消 / 失败令牌立刻作废；结束回调没来也有 TTL 兜底。
+/// - 跨窗进共享暂存照常工作。
+private func testTokenIdentifiesInternalDrops() {
+    print("拖拽 · 一次性令牌识别内部拖拽")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        guard let (model, zip, entry, photos) = openHelloZip(label: "令牌会话") else { return }
+        let fm = FileManager.default
+
+        // 1. 同一时刻只有一条拖拽会话：新会话开始，旧令牌作废
+        guard let first = EntryDrag.makeDrag(for: entry, model: model),
+              let drag = EntryDrag.makeDrag(for: photos, model: model) else {
+            expect(false, "装配两次承诺")
+            return
+        }
+        expect(EntryDrag.activeTokenCount == 1, "登记表只留最新一条会话", "\(EntryDrag.activeTokenCount)")
+        expect(EntryDrag.draggedEntry(forToken: first.token) == nil, "上一条会话的令牌已作废")
+        expect(EntryDrag.draggedEntry(forToken: drag.token) == EntryDrag.DraggedEntry(archive: zip, path: "照片/", size: photos.size),
+               "令牌反查出登记的条目")
+
+        // 2. drop 侧：从暂存板项建出来的 provider 读令牌反查（目录没有载荷，也只能靠令牌）
+        guard let (dropSide, types) = dropSideProvider(for: drag) else {
+            expect(false, "承诺项写进暂存板")
+            return
+        }
+        expect(types.contains(EntryDrag.tokenPasteboardType.rawValue), "令牌在暂存板项上")
+        expect(dropSide.hasItemConformingToTypeIdentifier(EntryDrag.tokenPasteboardType.rawValue),
+               "drop 侧 provider 带着令牌类型")
+        expect(!dropSide.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+               "drop 侧 provider 上没有文件 URL（识别不走 URL）")
+        let found = lookup(dropSide)
+        expect(found == EntryDrag.DraggedEntry(archive: zip, path: "照片/", size: photos.size),
+               "drop 侧按令牌识别出内部拖拽", found?.path ?? "nil")
+
+        // 3. 跨窗进共享暂存：另一个窗口的模型按同一条令牌登记，不解压
+        guard let fileDrag = EntryDrag.makeDrag(for: entry, model: model),
+              let (fileDrop, _) = dropSideProvider(for: fileDrag) else {
+            expect(false, "文件条目装配承诺")
+            return
+        }
+        let other = ArchiveModel()
+        guard let item = lookup(fileDrop) else {
+            expect(false, "另一窗口按令牌识别")
+            return
+        }
+        other.addToStash(archive: item.archive, path: item.path, size: item.size)
+        expect(other.stash.count == 1 && other.stash.first?.path == "说明.txt", "跨窗：另一窗口按令牌识别并进暂存")
+        expect(other.isStashVisible, "暂存条自动显示")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
+               "进暂存不解压")
+
+        // 4. 外部 provider 伪造：同一个载荷 URL、猜错的令牌、访达的文件——都不算内部拖拽
+        var copy: URL?
+        model.payloadURL(for: entry) { copy = $0 }
+        expect(waitUntil(20) { copy != nil }, "解出一份副本")
+        expect(lookup(fileURLProvider(copy!)) == nil, "外部 provider 伪造同一载荷 URL：不算内部拖拽")
+        expect(lookup(NSItemProvider(contentsOf: zip)!) == nil, "访达拖进来的文件不算内部拖拽")
+        expect(lookup(tokenProvider("00000000-0000-0000-0000-000000000000")) == nil, "猜错的令牌不算内部拖拽")
+        expect(lookup(NSItemProvider()) == nil, "什么都没有的 provider 不算内部拖拽")
+        expect(lookup(tokenProvider(fileDrag.token)) == EntryDrag.DraggedEntry(archive: zip, path: "说明.txt", size: entry.size),
+               "拖拽进行中：拿着真令牌来的 provider 算内部拖拽")
+
+        // 5. 拖拽结束（完成 / 取消 / 失败）：令牌立刻作废，拿着同一个令牌再来也不算
+        EntryDrag.endDrag(fileDrag.token)
+        expect(EntryDrag.activeTokenCount == 0, "拖拽结束后登记表清空")
+        expect(lookup(fileDrop) == nil, "拖拽结束后 drop 侧 provider 的令牌失效")
+        expect(lookup(tokenProvider(fileDrag.token)) == nil, "拖拽结束后拿着同一个令牌再来不算内部拖拽")
+
+        // 6. TTL 兜底：结束回调没来也会过期
+        let oldTTL = EntryDrag.tokenTTL
+        EntryDrag.tokenTTL = 0.05
+        guard let ttl = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "TTL 会话装配承诺")
+            EntryDrag.tokenTTL = oldTTL
+            return
+        }
+        expect(lookup(tokenProvider(ttl.token)) != nil, "TTL 之内令牌有效")
+        expect(waitUntil(2) { EntryDrag.activeTokenCount == 0 }, "令牌到期自动作废")
+        expect(lookup(tokenProvider(ttl.token)) == nil, "过期令牌不算内部拖拽")
+        EntryDrag.tokenTTL = oldTTL
+        expect(fm.fileExists(atPath: zip.path), "归档还在")
+    }
+}
+
+/// 外部文件（访达拖进来的）照常解析成文件 URL，进入既有的打开 / 压缩流程。
+/// 内部条目混在里面时按令牌剔除，而且剔除不解压、不兑现承诺。
+private func testExternalFilesStillResolve() {
+    print("拖拽 · 外部文件照常进入打开 / 压缩流程")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-external-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        guard let (model, zip, entry, _) = openHelloZip(label: "外部文件会话") else { return }
+        let plain = work.appendingPathComponent("普通文件.txt")
+        try? Data("plain".utf8).write(to: plain)
+
+        // 1. 文件表示的 provider（SwiftUI 为访达拖拽建的那种）与只带 URL 数据的 provider
+        let finderZip = NSItemProvider(contentsOf: zip)!
+        let plainProvider = NSItemProvider(contentsOf: plain)!
+        expect(externalURLs([finderZip]) == [zip], "文件表示的 provider 解析出文件 URL",
+               "\(externalURLs([finderZip]).map(\.path))")
+        expect(externalURLs([fileURLProvider(plain)]) == [plain], "只有 public.file-url 数据的 provider 也解析")
+        expect(externalURLs([finderZip, plainProvider]) == [zip, plain], "多个文件一起解析")
+
+        // 2. 内部条目混在里面：按令牌剔除，只留外部文件
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺")
+            return
+        }
+        expect(externalURLs([tokenProvider(drag.token), finderZip]) == [zip], "内部条目被剔除，外部文件保留")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0,
+               "剔除内部条目不解压、不兑现承诺")
+
+        // 3. 没有文件 URL 的 provider 跳过
+        let text = NSItemProvider()
+        text.registerDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier, visibility: .all) { completion in
+            completion(Data("hi".utf8), nil)
+            return nil
+        }
+        expect(externalURLs([text]).isEmpty, "没有文件 URL 的 provider 跳过")
+
+        // 4. 解析出来的 URL 进入既有的打开流程
+        let target = ArchiveModel()
+        target.open(url: zip)
+        expect(waitUntil(20, { target.current?.archive == zip }), "拖进来的压缩包按既有的打开流程打开")
+
+        // 5. 伪造：外部 provider 指着载荷 URL——按外部文件处理，不当内部拖拽
+        var copy: URL?
+        model.payloadURL(for: entry) { copy = $0 }
+        expect(waitUntil(20, { copy != nil }), "解出一份副本")
+        let forged = fileURLProvider(copy!)
+        expect(lookup(forged) == nil, "外部 provider 伪造同一载荷 URL：不算内部拖拽")
+        expect(externalURLs([forged]) == [copy!], "伪造的 URL 按外部文件走既有的打开流程")
+        expect(model.cachedPayloadCount == 1, "解析伪造 URL 没有触发任何解压")
     }
 }
 
@@ -346,161 +610,99 @@ private func runTool(_ path: String, _ args: [String], cwd: URL) -> Int32 {
     return process.terminationStatus
 }
 
-// MARK: - 访达那套读法（provider 级，不依赖访达）
 
-/// 访达实际读的是 provider 同步交付的 `public.file-url` URL 数据。
-/// 这条断言钉住新设计的关键不变式：**访达拿到的 URL 与解压真正落盘的
-/// 位置是同一个**——以前 URL 数据根本不存在（只有懒加载的文件表示，
-/// 赶不上拖拽会话的解析班车），访达退而读公开载荷才出现 55 字节文件。
-private func testFinderURLDataPointsAtExtractedPayload() {
-    print("拖拽 · 访达读到的 URL 就是解压落点")
+// MARK: - 兑现：访达落盘时的交付
+
+/// 访达落盘的是**独立的副本**，不是指向缓存的地址：兑现完再清缓存，
+/// 访达那份不受影响；缓存里的副本只是可复用的中间产物。
+private func testPromiseDeliversIndependentCopy() {
+    print("拖拽 · 交付的是独立副本")
     MainActor.assumeIsolated {
-                let work = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rrzip-drag-url-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: work) }
-
-        let src = work.appendingPathComponent("src", isDirectory: true)
-        try? FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
-        try? Data("hello\n".utf8).write(to: src.appendingPathComponent("说明.txt"))
-        let zip = work.appendingPathComponent("文件.zip")
-        guard runTool("/usr/bin/zip", ["-X", "-q", zip.path, "说明.txt"], cwd: src) == 0 else {
-            expect(false, "测试归档生成成功")
+        ScratchUsage.shared.reset()
+        guard let (model, _, entry, _) = openHelloZip(label: "独立副本会话") else { return }
+        let fm = FileManager.default
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺")
             return
         }
-
-        let model = ArchiveModel()
-        model.open(url: zip)
-        guard waitUntil(20, { model.current?.archive == zip }),
-              let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
-            expect(false, "归档没打开")
-            return
-        }
-
-        let provider = EntryDrag.provider(for: entry, model: model)
-
-        // 1. 访达的读法：public.file-url 的 URL 数据（同步交付）
-        let box = ResultBox()
-        provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
-            box.set(nil, contents: data, error: error)
-        }
-        expect(waitUntil(5, { box.isFinished }), "URL 数据能读出")
-        let finderURL = box.contents.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-        expect(finderURL != nil, "URL 数据解析回 URL",
-               "实际 \(box.contents.map { "\($0.count)B" } ?? "nil")")
-        guard let finderURL else { return }
-
-        // 2. 解压落盘：provider 创建时的预热 + loadFileRepresentation 都会触发，
-        //    落点必须与访达拿到的 URL 一致
-        let delivery = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            delivery.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) }, error: error)
-        }
-        expect(waitUntil(20, { delivery.isFinished }), "文件表示能交付")
-
-        expect(waitUntil(20, { FileManager.default.fileExists(atPath: finderURL.path) }),
-               "访达拿到的 URL 上确实有解出来的文件", finderURL.path)
-        let onDisk = FileManager.default.contents(atPath: finderURL.path)
-        expect(onDisk == Data("hello\n".utf8), "那个 URL 的内容就是归档里的字节",
-               "实际 \(onDisk.map { "\($0.count) 字节" } ?? "nil")")
-        expect(delivery.contents == Data("hello\n".utf8),
-               "loadFileRepresentation 交付的内容也是归档字节（不是载荷字符串）",
-               "实际 \(delivery.contents.map { "\($0.count) 字节" } ?? "nil")")
-        expect(delivery.contents != box.contents, "文件表示交付的不是 URL 数据本身")
+        guard let dest = expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现") else { return }
+        expect(model.cachedPayloadCount == 1, "缓存里留了一份可复用的副本", "\(model.cachedPayloadCount)")
+        let report = model.clearCaches()
+        expect(report.succeeded, "没有占用时清缓存成功", report.text)
+        expect(model.cachedPayloadCount == 0, "缓存副本已清")
+        expect(fm.contents(atPath: dest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+               "访达那份不受清缓存影响")
+        expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "清缓存后再次兑现（重新解压）")
     }
 }
 
-/// 目录条目的文件表示：loadFileRepresentation 拿回来的是**目录**，
-/// 后代齐全，显式空目录也保留——这是「目录拖出去什么都没落盘」的直接回归。
-private func testDirectoryFileRepresentationKeepsDescendants() {
-    print("拖拽 · 目录条目的文件表示")
-        let work = FileManager.default.temporaryDirectory
+/// 目录条目的承诺：兑现出来的是**目录**，后代齐全，显式空目录也保留——
+/// 这是「目录拖出去什么都没落盘」的直接回归。承诺类型必须是 `public.folder`。
+private func testPromiseWritesDirectoryTree() {
+    print("拖拽 · 目录条目的承诺")
+    let work = FileManager.default.temporaryDirectory
         .appendingPathComponent("rrzip-drag-dirrep-\(UUID().uuidString)", isDirectory: true)
-    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: work) }
 
     let src = work.appendingPathComponent("src", isDirectory: true)
-    try? FileManager.default.createDirectory(at: src.appendingPathComponent("photos/nested"), withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: src.appendingPathComponent("照片/nested"), withIntermediateDirectories: true)
     try? FileManager.default.createDirectory(at: src.appendingPathComponent("empty"), withIntermediateDirectories: true)
-    try? Data("A".utf8).write(to: src.appendingPathComponent("photos/a.jpg"))
-    try? Data("C".utf8).write(to: src.appendingPathComponent("photos/nested/c.txt"))
-    // 显式目录记录（photos/ 与 empty/ 都有自己的条目）
-    let zip = work.appendingPathComponent("dirs.zip")
-    guard runTool("/usr/bin/zip", ["-X", "-q", "-r", zip.path, "photos", "empty"], cwd: src) == 0 else {
+    try? Data("A".utf8).write(to: src.appendingPathComponent("照片/a.jpg"))
+    try? Data("C".utf8).write(to: src.appendingPathComponent("照片/nested/c.txt"))
+    let implicitZip = work.appendingPathComponent("implicit.zip")
+    let explicitZip = work.appendingPathComponent("explicit.zip")
+    guard runTool("/usr/bin/zip", ["-X", "-q", implicitZip.path, "照片/a.jpg", "照片/nested/c.txt"], cwd: src) == 0,
+          runTool("/usr/bin/zip", ["-X", "-q", "-r", explicitZip.path, "照片", "empty"], cwd: src) == 0 else {
         expect(false, "目录测试归档生成成功")
         return
-        }
+    }
 
     MainActor.assumeIsolated {
         let model = ArchiveModel()
-        model.open(url: zip)
-        guard waitUntil(20, { model.current?.archive == zip }) else {
-            expect(false, "目录归档没打开")
-            return
-        }
-
         @MainActor func check(_ entry: ArchiveEntry, label: String, descendants: [String]) {
-            let provider = EntryDrag.provider(for: entry, model: model)
-            // 访达读的 URL：也得是目录，后代齐全
-            let urlBox = ResultBox()
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                urlBox.set(nil, contents: data)
+            guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+                expect(false, "\(label)：装配承诺")
+                return
             }
-            expect(waitUntil(5, { urlBox.isFinished }), "\(label)：URL 数据能读出")
-            let url = urlBox.contents.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-            expect(url != nil, "\(label)：URL 数据解析回目录地址")
-            if let url {
-                expect(waitUntil(20, { FileManager.default.fileExists(atPath: url.path) }),
-                       "\(label)：预热解压把目录落到了访达拿到的地址上")
-                for child in descendants {
-                    expect(FileManager.default.fileExists(atPath: url.appendingPathComponent(child).path),
-                           "\(label)：\(child) 在访达会拷到的目录里")
-                }
-            }
-
-            // loadFileRepresentation 的交付：临时副本在回调里才算数。
-            // 内容格式：首行 D（目录）/ F（文件），其后每行一个后代
-            let box = ResultBox()
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { delivered, _ in
-                if let delivered {
-                    var isDir: ObjCBool = false
-                    let sawDir = FileManager.default.fileExists(atPath: delivered.path, isDirectory: &isDir) && isDir.boolValue
-                    var children: [String] = []
-                    if let walker = FileManager.default.enumerator(atPath: delivered.path) {
-                        while let child = walker.nextObject() as? String { children.append(child) }
-                    }
-                    let text = (sawDir ? "D" : "F") + "\n" + children.joined(separator: "\n")
-                    box.set(delivered, contents: Data(text.utf8))
-                } else {
-                    box.set(nil, contents: nil)
-                }
-            }
-            expect(waitUntil(20, { box.isFinished }), "\(label)：文件表示能交付")
-            let listed = box.contents.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            expect(listed.hasPrefix("D\n"), "\(label)：交付的是目录，不是文件", listed)
+            expect(drag.provider.fileType == UTType.folder.identifier, "\(label)：承诺类型是文件夹", drag.provider.fileType)
+            let (dest, box) = fulfill(drag.promise)
+            expect(waitUntil(30) { box.isFinished }, "\(label)：兑现回调来了")
+            expect(box.error == nil, "\(label)：兑现成功", box.error.map { "\($0)" } ?? "")
+            let delivered = dest.appendingPathComponent(entry.name)
+            var isDir: ObjCBool = false
+            expect(FileManager.default.fileExists(atPath: delivered.path, isDirectory: &isDir) && isDir.boolValue,
+                   "\(label)：交付的是目录，不是文件")
             for child in descendants {
-                expect(listed.contains(child), "\(label)：交付目录里有 \(child)", listed)
+                expect(FileManager.default.fileExists(atPath: delivered.appendingPathComponent(child).path),
+                       "\(label)：\(child) 在交付的目录里")
+            }
+            expect(children(of: dest) == [entry.name], "\(label)：目标目录里只有承诺的那一个目录", "\(children(of: dest))")
+        }
+        for (zip, label, explicit) in [(implicitZip, "隐式目录", false), (explicitZip, "显式目录", true)] {
+            model.open(url: zip)
+            guard waitUntil(20, { model.current?.archive == zip }),
+                  let photos = model.entries(at: "").first(where: { $0.name == "照片" && $0.isDirectory }) else {
+                expect(false, "\(label) 归档没打开")
+                return
+            }
+            expect(model.current?.entries.contains { $0.path == "照片/" } == explicit, "\(label) 目录记录符合预期")
+            check(photos, label: label, descendants: ["a.jpg", "nested/c.txt"])
+            if explicit {
+                guard let empty = model.entries(at: "").first(where: { $0.name == "empty" && $0.isDirectory }) else {
+                    expect(false, "\(label) 列表里没有 empty 目录")
+                    return
+                }
+                check(empty, label: "显式空目录", descendants: [])
             }
         }
-
-        guard let photos = model.entries(at: "").first(where: { $0.name == "photos" && $0.isDirectory }) else {
-            expect(false, "列表里没有 photos 目录")
-            return
-        }
-        check(photos, label: "目录", descendants: ["a.jpg", "nested/c.txt"])
-
-        guard let empty = model.entries(at: "").first(where: { $0.name == "empty" && $0.isDirectory }) else {
-            expect(false, "列表里没有显式空目录 empty")
-            return
-        }
-        check(empty, label: "显式空目录", descendants: [])
     }
 }
 
 // MARK: - 延迟请求的来源绑定
 
 /// 接收端可能在很久之后才来要文件。那会儿窗口里可能已经换了另一个归档，
-/// 同名同路径的文件就会变成另一个包里的内容。载荷必须把「创建 provider 时
-/// 那一个归档」钉死，不能到执行时再读 model.current。
+/// 同名同路径的文件就会变成另一个包里的内容。承诺必须把「创建时那一个归档」
+/// 钉死，不能到兑现时再读 model.current；窗口关掉之后也必须明确失败。
 private func testDragSourceStaysBound() {
     print("拖拽 · 切包后仍从原始归档导出")
     MainActor.assumeIsolated {
@@ -508,69 +710,109 @@ private func testDragSourceStaysBound() {
         let work = fm.temporaryDirectory
             .appendingPathComponent("rrzip-drag-bound-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: work) }
-
-        let srcA = work.appendingPathComponent("a", isDirectory: true)
-        let srcB = work.appendingPathComponent("b", isDirectory: true)
-        try? fm.createDirectory(at: srcA, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: srcB, withIntermediateDirectories: true)
-        try? Data("A".utf8).write(to: srcA.appendingPathComponent("same.txt"))
-        try? Data("B".utf8).write(to: srcB.appendingPathComponent("same.txt"))
-
-        let aZip = work.appendingPathComponent("a.zip")
-        let bZip = work.appendingPathComponent("b.zip")
-        let zipA = runTool("/usr/bin/zip", ["-X", "-q", aZip.path, "same.txt"], cwd: srcA)
-        let zipB = runTool("/usr/bin/zip", ["-X", "-q", bZip.path, "same.txt"], cwd: srcB)
-        expect(zipA == 0 && zipB == 0, "两个测试归档生成成功", "退出码 \(zipA)/\(zipB)")
-        guard zipA == 0, zipB == 0 else { return }
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "两个测试归档生成成功")
+            return
+        }
 
         let model = ArchiveModel()
-        model.open(url: aZip)
-        guard waitUntil(20, { model.current?.archive == aZip }),
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
               let entryA = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
             expect(false, "归档 A 没打开")
             return
         }
-        let provider = EntryDrag.provider(for: entryA, model: model)
-        // 内部拖拽的识别改走登记表：URL 能反查出登记的条目
-        let selfURL = dropSideURL(of: provider)
-        expect(waitUntil(5, { selfURL.isFinished }), "拖拽 provider 的 URL 能读出")
-        MainActor.assumeIsolated {
-            expect(EntryDrag.draggedEntry(forPayloadAt: selfURL.value
-                        ?? URL(fileURLWithPath: "/nonexistent"))?.archive == aZip,
-                   "拖拽 provider 登记了来源条目")
+        guard let drag = EntryDrag.makeDrag(for: entryA, model: model),
+              let (dropSide, _) = dropSideProvider(for: drag) else {
+            expect(false, "A 的条目装配承诺")
+            return
         }
-        expect(provider.hasItemConformingToTypeIdentifier(UTType.item.identifier),
-               "loadFileRepresentation 消费方要的 public.item 文件表示仍然挂着")
+        expect(lookup(dropSide)?.archive == twins.a, "承诺登记了来源条目")
 
         // 切到 B：条目路径与名字都一样，内容不一样
-        model.open(url: bZip)
-        guard waitUntil(20, { model.current?.archive == bZip }),
+        model.open(url: twins.b)
+        guard waitUntil(20, { model.current?.archive == twins.b }),
               let entryB = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
             expect(false, "归档 B 没打开")
             return
         }
         expect(entryB.path == entryA.path, "两个包的条目路径相同（同路径不同内容）")
-
-        let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                    error: error)
-        }
-        expect(waitUntil(20, { box.isFinished }), "旧 provider 的回调来了")
-        expect(box.value != nil, "旧 provider 仍然能交付文件", box.error.map { "\($0)" } ?? "")
-        let text = box.contents.flatMap { String(data: $0, encoding: .utf8) }
-        expect(text == "A", "交付的是创建 provider 时那个归档的内容", "实际 \(text ?? "nil")")
+        expectFulfillDelivers(drag.promise, name: "same.txt", bytes: Data("A".utf8), "旧承诺仍交付创建时那个归档的内容")
 
         // 来源窗口关掉之后再来要：必须明确失败，不能改用当前归档
-        let stale = EntryDrag.provider(for: entryB, model: model)
-        model.closeWindow()
-        let staleBox = ResultBox()
-        stale.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            staleBox.set(url, contents: nil, error: error)
+        guard let stale = EntryDrag.makeDrag(for: entryB, model: model) else {
+            expect(false, "切包后装配承诺")
+            return
         }
-        expect(waitUntil(20, { staleBox.isFinished }), "来源失效后回调仍然会来")
-        expect(staleBox.value == nil, "来源失效时不交付文件", staleBox.value?.path ?? "nil")
-        expect(staleBox.error != nil, "来源失效时明确报错")
+        model.closeWindow()
+        expectFulfillFails(stale.promise, "来源窗口关闭后")
+    }
+}
+
+// MARK: - 同路径换包
+
+/// 同一路径换包：旧承诺必须明确失败，不得交付任何字节。
+///
+/// 这里刻意把两个包做成同大小、同修改时间，只有 inode 不同：只按 size/mtime
+/// 判断来源的实现在这个用例上会把 B 的字节当 A 交出去。
+private func testDragSourceRejectsReplacedFile() {
+    print("拖拽 · 同路径换包后旧承诺失败")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-replace-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "换包用例的归档生成成功")
+            return
+        }
+        let sizeA = (try? twins.a.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        let sizeB = (try? twins.b.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        expect(sizeA != nil && sizeA == sizeB, "两个包大小相同（只靠 size 区分不出来）",
+               "A \(sizeA ?? -1) / B \(sizeB ?? -1)")
+
+        let model = ArchiveModel()
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺")
+            return
+        }
+
+        // 用 B 覆盖同一路径：新 inode、同大小、同修改时间
+        try? fm.removeItem(at: twins.a)
+        guard (try? fm.copyItem(at: twins.b, to: twins.a)) != nil else {
+            expect(false, "把 B 覆盖到同一路径")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
+        let replacedSize = (try? twins.a.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        let replacedModified = (try? twins.a.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate
+        let sameStamp = replacedModified.map { abs($0.timeIntervalSince(stamp)) < 0.01 } ?? false
+        expect(replacedSize == sizeA && sameStamp,
+               "替换后同一路径上的文件仍然同大小、同修改时间",
+               "size \(replacedSize ?? -1), mtime \(replacedModified.map { "\($0)" } ?? "nil")")
+
+        expectFulfillFails(drag.promise, "换包后的旧承诺")
+        expect(model.status.contains("更换"), "应用内状态说明了原因", model.status)
+
+        // 替换后的包本身是好包：新会话能导出 B，说明失败来自来源校验而不是包坏了
+        let fresh = ArchiveModel()
+        fresh.open(url: twins.a)
+        guard waitUntil(20, { fresh.current?.archive == twins.a }),
+              let freshEntry = fresh.current?.entries.first(where: { $0.path == "same.txt" }),
+              let freshDrag = EntryDrag.makeDrag(for: freshEntry, model: fresh) else {
+            expect(false, "替换后的归档打不开")
+            return
+        }
+        expectFulfillDelivers(freshDrag.promise, name: "same.txt", bytes: Data("B".utf8), "替换后的包")
     }
 }
 
@@ -603,66 +845,63 @@ private func openEncryptedFixture(_ archive: URL, label: String) -> ArchiveModel
     return model
 }
 
-/// 缓存命中时锁定：必须失败、不得交付明文，也不得把明文留在缓存目录里。
-private func testLockedArchiveDoesNotDeliverCachedPayload() {
-    print("拖拽 · 锁定后不交付缓存明文")
+
+/// 复审用例 1：加密包解锁 → 预览持有副本 → 锁定 → 新建 provider：
+/// 任何路径都不得交付明文。
+///
+/// 旧的「同步预测 URL」在这里必败：锁定时预览还攥着副本，延迟退休让明文留在
+/// 磁盘上，而公布出去的 URL 指的正是那条路径，新 provider 照样读得到。现在没有
+/// 公布的地址——承诺兑现先过「锁定代次」这一关，过不去就不写一个字节。
+private func testLockedArchiveDoesNotDeliverHeldCopy() {
+    print("拖拽 · 锁定时预览持有的副本交不出去")
     guard let secret = encryptedFixture() else { return }
     MainActor.assumeIsolated {
         ScratchUsage.shared.reset()
-        guard let model = openEncryptedFixture(secret, label: "缓存命中会话") else { return }
+        guard let model = openEncryptedFixture(secret, label: "预览持有会话") else { return }
         guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
             expect(false, "加密样例包里找不到 说明.txt")
             return
         }
 
-        // 1. 先解一次进缓存，再命中一次：锁定前本来是可以交付的
-        var warm: URL?
-        model.payloadURL(for: entry) { warm = $0 }
-        expect(waitUntil(30, { warm != nil }), "第一次导出成功")
-        let expectedPlaintext = FileManager.default.contents(atPath: warm?.path ?? "")
-        expect(expectedPlaintext == Data("hello\n".utf8), "解出来的就是归档里的明文",
-               "实际 \(expectedPlaintext.map { "\($0.count) 字节" } ?? "nil")")
-        var hit: URL?
-        model.payloadURL(for: entry) { hit = $0 }
-        expect(waitUntil(10, { hit != nil }), "缓存命中能直接交付")
-        expect(model.cachedPayloadCount == 1, "临时副本进了缓存索引",
-               "实际 \(model.cachedPayloadCount)")
-        let plaintext = warm?.path ?? ""
-
-        // 拖拽 provider 在锁定前创建：它手里还攥着当时的密码
-        let provider = EntryDrag.provider(for: entry, model: model)
-
-        // 2. 锁定：密码没了，该归档的缓存与待交付结果一起失效
+        // 预览持有一份副本（快速查看正显示着：hold 住，锁定时退休要等它放手）
+        var preview: URL?
+        model.payloadURL(for: entry) { preview = $0 }
+        expect(waitUntil(30) { preview != nil }, "预览副本解出")
+        guard let plaintext = preview else { return }
+        expect(FileManager.default.contents(atPath: plaintext.path) == Data("hello\n".utf8), "解出来的就是归档里的明文")
+        ScratchUsage.shared.hold(plaintext)
         model.lockCurrent()
         expect(!model.isEncrypted, "锁定时密码被清掉")
         expect(model.isPayloadLocked(secret), "锁定状态按来源归档记住")
-        expect(model.cachedPayloadCount == 0, "锁定使该归档的缓存整批失效")
-        expect(waitUntil(5, { !FileManager.default.fileExists(atPath: plaintext) }),
-               "锁定前解出的明文副本被删掉")
+        expect(model.cachedPayloadCount == 0, "锁定使该归档的缓存整批失效", "\(model.cachedPayloadCount)")
+        expect(FileManager.default.fileExists(atPath: plaintext.path),
+               "被预览攥着的明文副本仍在磁盘上（延迟退休）")
 
-        // 3. 旧 provider 再来要：必须失败，不得交付任何明文
-        let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            box.set(url, contents: nil, error: error)
+        // 锁定之后新建的承诺：兑现必须失败，目标里不得出现任何文件
+        guard let locked = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "锁定后仍能装配承诺（拒绝发生在兑现时）")
+            return
         }
-        expect(waitUntil(20, { box.isFinished }), "锁定后旧 provider 的回调仍然会来")
-        expect(box.value == nil, "锁定后不交付文件", box.value?.path ?? "nil")
-        expect(box.error != nil, "锁定后明确报错")
+        let lockedTypes = locked.provider.writableTypes(for: NSPasteboard(name: .drag)).map(\.rawValue)
+        expect(!lockedTypes.contains(UTType.fileURL.identifier) && !lockedTypes.contains(UTType.data.identifier),
+               "承诺项上没有 public.file-url / public.data：没有能读到明文的公布地址", "\(lockedTypes)")
+        expectFulfillFails(locked.promise, "锁定后新建的承诺")
         expect(model.status.contains("锁定"), "应用内状态说明了原因", model.status)
         expect(model.notice?.contains("锁定") == true, "应用内提示可见", model.notice ?? "nil")
+        expect(model.extractingPayloadCount == 0, "锁定后的兑现没有解压")
 
-        // 4. 直接再要一次也一样：命中不了缓存，也不重新解压
-        var again: URL?
-        var againDone = false
-        model.payloadURL(for: entry) { url in
-            again = url
-            againDone = true
-        }
-        expect(waitUntil(10, { againDone }), "锁定后的请求有结果")
-        expect(again == nil, "锁定后不产生新的临时副本")
+        // 重复兑现也一样：不命中缓存、不重新解压
+        expectFulfillFails(locked.promise, "锁定后重复兑现")
         expect(model.cachedPayloadCount == 0, "锁定后缓存仍然是空的")
 
-        // 5. 重新输入密码后能恢复：锁定不是不可逆的
+        // 预览放手：明文被退休，缓存目录里一个字节也不剩
+        ScratchUsage.shared.release(plaintext)
+        expect(waitUntil(5) { !FileManager.default.fileExists(atPath: plaintext.path) },
+               "预览放手后锁定的明文副本被退休")
+        expect(waitUntil(5) { model.cacheSizeOnDisk() == 0 }, "缓存目录里没有明文",
+               "剩余 \(model.cacheSizeOnDisk()) 字节")
+
+        // 重新输入密码后能恢复：锁定不是不可逆的
         model.open(url: secret)
         guard waitUntil(20, { model.passwordRequest != nil }), let request = model.passwordRequest else {
             expect(false, "重新打开加密包弹出了密码提示")
@@ -670,19 +909,217 @@ private func testLockedArchiveDoesNotDeliverCachedPayload() {
         }
         expect(model.isPayloadLocked(secret), "未输入密码前仍然是锁定状态")
         model.submitPassword("pw123", requestID: request.id)
-        expect(waitUntil(20, { model.current?.archive == secret && !model.isLoading }),
-               "重新输入密码后解锁")
+        expect(waitUntil(20, { model.current?.archive == secret && !model.isLoading }), "重新输入密码后解锁")
         expect(!model.isPayloadLocked(secret), "解锁后按归档解除锁定")
-        guard let reopened = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
-            expect(false, "重新解锁后列表里没有 说明.txt")
+        guard let reopened = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+              let fresh = EntryDrag.makeDrag(for: reopened, model: model) else {
+            expect(false, "解锁后装配新承诺")
             return
         }
-        var recovered: URL?
-        model.payloadURL(for: reopened) { recovered = $0 }
-        expect(waitUntil(30, { recovered != nil }), "解锁后可以重新导出")
-        let recoveredContents = FileManager.default.contents(atPath: recovered?.path ?? "")
-        expect(recoveredContents == expectedPlaintext, "恢复导出的内容逐字节相等",
-               "实际 \(recoveredContents.map { "\($0.count) 字节" } ?? "nil")")
+        expectFulfillDelivers(fresh.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "解锁后的新承诺")
+    }
+}
+
+/// 复审用例 2：锁定后重新解锁，锁前创建的承诺仍必须失败（不得复活）。
+/// 输错密码不得解除锁定。
+///
+/// 旧设计里合法解锁会重建出同一条稳定路径，旧 provider 公布出去的 URL 就
+/// 「复活」了；现在锁前创建的承诺绑定的是锁前的代次，解锁后代次对不上，照样失败。
+private func testLockedArchiveStaysLockedUntilPasswordVerified() {
+    print("拖拽 · 密码验证前不解除锁定，解锁后旧承诺不复活")
+    guard let secret = encryptedFixture() else { return }
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-lockpw-\(UUID().uuidString)", isDirectory: true)
+        let oldReveal = UserDefaults.standard.object(forKey: "rrzip.revealAfterExtract")
+        let oldDestination = UserDefaults.standard.string(forKey: ExtractDestinationSetting.defaultsKey)
+        defer {
+            if let oldReveal {
+                UserDefaults.standard.set(oldReveal, forKey: "rrzip.revealAfterExtract")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "rrzip.revealAfterExtract")
+            }
+            if let oldDestination {
+                UserDefaults.standard.set(oldDestination,
+                                          forKey: ExtractDestinationSetting.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: ExtractDestinationSetting.defaultsKey)
+            }
+            try? fm.removeItem(at: work)
+        }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        // 测试期间别真的去打开访达，解压目标也固定到临时目录
+        UserDefaults.standard.set(false, forKey: "rrzip.revealAfterExtract")
+        UserDefaults.standard.set(work.path, forKey: ExtractDestinationSetting.defaultsKey)
+
+        guard let model = openEncryptedFixture(secret, label: "锁定重试会话") else { return }
+        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+              let before = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "锁定重试会话里没有 说明.txt")
+            return
+        }
+        model.lockCurrent()
+        expect(model.isPayloadLocked(secret), "锁定已生效")
+        expectFulfillFails(before.promise, "锁定后的旧承诺")
+
+        // 1. 普通解压 + 错误密码：解压失败，锁必须保持
+        model.extractAll()
+        guard waitUntil(20, { model.passwordRequest != nil }), let wrongPrompt = model.passwordRequest else {
+            expect(false, "解压加密包弹出密码提示")
+            return
+        }
+        model.submitPassword("wrong-password", requestID: wrongPrompt.id)
+        expect(waitUntil(30, { model.job == nil && model.passwordRequest == nil }),
+               "错误密码的解压失败收尾")
+        expect(model.isPayloadLocked(secret), "输错密码后锁定状态没有被解除")
+        expectFulfillFails(before.promise, "错密码后的旧承诺")
+
+        // 2. 正确密码完成一次解压：锁解除，但锁前创建的承诺已经作废
+        model.extractAll()
+        guard waitUntil(20, { model.passwordRequest != nil }), let rightPrompt = model.passwordRequest else {
+            expect(false, "再次解压弹出密码提示")
+            return
+        }
+        model.submitPassword("pw123", requestID: rightPrompt.id)
+        expect(waitUntil(30, { model.job == nil && model.passwordRequest == nil }),
+               "正确密码解压完成")
+        expect(!model.isPayloadLocked(secret), "密码验证通过后才解除锁定")
+        expectFulfillFails(before.promise, "解锁后锁前创建的承诺")
+
+        // 3. 重新建承诺才能导出，而且内容逐字节正确
+        guard let current = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+              let fresh = EntryDrag.makeDrag(for: current, model: model) else {
+            expect(false, "解锁后装配新承诺")
+            return
+        }
+        expectFulfillDelivers(fresh.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "重建的承诺")
+    }
+}
+
+/// 复审用例 3：兑现期间执行「清理缓存」：正在拷进访达的副本不得被删，
+/// 访达拿到的文件必须完整。
+///
+/// 旧设计里公布出去的 URL 没有生命周期：清理缓存 / 淘汰能把已公布的副本删掉，
+/// 访达读到一半就被抽走。现在副本由兑现者持有到拷贝结束，清理只能跳过它。
+private func testCacheClearDuringDeliveryKeepsDeliveredCopy() {
+    print("拖拽 · 兑现期间清理缓存不删正在交付的副本")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        guard let (model, _, entry, _) = openHelloZip(label: "清理会话") else { return }
+        let fm = FileManager.default
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺")
+            return
+        }
+
+        // 1. 兑现过程中清理缓存：副本被持有，清理跳过它，交付照常完成
+        var reports: [CacheCleanupReport] = []
+        var survived = false
+        EntryDrag.Promise.testingCopyStarted = { copy in
+            reports.append(model.clearCaches())
+            survived = fm.fileExists(atPath: copy.path)
+        }
+        defer { EntryDrag.Promise.testingCopyStarted = nil }
+        guard let dest = expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现") else { return }
+        expect(reports.count == 1, "兑现期间确实执行了一次清理", "\(reports.count)")
+        expect(reports.first?.inUse == 1, "清理缓存跳过了正在交付的副本", reports.first?.text ?? "nil")
+        expect(survived, "正在交付的副本没被删")
+        expect(model.cachedPayloadCount == 0, "索引已清（副本目录等放手后再收）", "\(model.cachedPayloadCount)")
+        expect(children(of: dest) == ["说明.txt"], "访达拿到的文件完整落在目标里")
+
+        // 2. 拖出去之后、兑现之前清理缓存：副本没了，兑现时重新解压，字节照旧
+        let report = model.clearCaches()
+        expect(report.succeeded, "没有占用时清理成功", report.text)
+        expect(model.cachedPayloadCount == 0, "缓存已清空")
+        expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "清缓存后的旧承诺（重新解压）")
+
+        // 3. 交付出去的文件不属于缓存：再清缓存，访达那份不受影响
+        model.clearCaches()
+        expect(fm.contents(atPath: dest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+               "已交付的文件不受清缓存影响")
+    }
+}
+
+/// 拷贝期间被锁定：刚写出去的字节撤回，兑现失败（fail-closed）。
+/// 锁定之后一个字节的明文都不能留在访达，哪怕交付已经在路上。
+private func testLockDuringDeliveryWithdrawsCopy() {
+    print("拖拽 · 拷贝期间被锁定就撤回")
+    guard let secret = encryptedFixture() else { return }
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        guard let model = openEncryptedFixture(secret, label: "拷贝期间锁定会话") else { return }
+        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+              let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "拷贝期间锁定会话里没有 说明.txt")
+            return
+        }
+        var held: URL?
+        EntryDrag.Promise.testingCopyStarted = { copy in
+            held = copy
+            model.lockCurrent()
+        }
+        defer { EntryDrag.Promise.testingCopyStarted = nil }
+        let (dest, box) = fulfill(drag.promise)
+        expect(waitUntil(30) { box.isFinished }, "兑现回调来了")
+        expect(held != nil, "拷贝确实开始过")
+        expect(box.error != nil, "拷贝期间被锁定：兑现失败")
+        expect(children(of: dest).isEmpty, "刚写出去的明文被撤回", "\(children(of: dest))")
+        expect(model.isPayloadLocked(secret), "锁定已生效")
+        expect(model.status.contains("锁定"), "应用内状态说明了原因", model.status)
+        expect(waitUntil(5) { model.cacheSizeOnDisk() == 0 }, "锁定的明文副本在放手后被退休",
+               "剩余 \(model.cacheSizeOnDisk()) 字节")
+    }
+}
+
+/// 复审用例 4：纯内部拖拽（拖进自己的窗口 / 暂存条）与取消，不触发解压。
+/// 以前 provider 一创建就无条件预热解压，拖一下列表就解一份。
+private func testInternalDragAndCancelDoNotExtract() {
+    print("拖拽 · 纯内部拖拽与取消不触发解压")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        guard let (model, _, entry, _) = openHelloZip(label: "内部拖拽会话") else { return }
+
+        // 1. 开始拖拽（装配承诺）：不解压
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺")
+            return
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        expect(model.cachedPayloadCount == 0 && model.extractingPayloadCount == 0
+               && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
+               "开始拖拽不解压")
+
+        // 2. 拖回自己的窗口 / 首页：按令牌识别为内部拖拽并剔除——不打开、不解压
+        guard let (dropSide, _) = dropSideProvider(for: drag) else {
+            expect(false, "承诺项写进暂存板")
+            return
+        }
+        expect(externalURLs([dropSide]).isEmpty, "主窗口 / 首页的 drop 处理把它当内部拖拽剔除")
+        expect(model.errorMessage == nil && model.batchRequest == nil && !model.isLoading,
+               "拖回自己窗口：不打开、不排批量任务、不弹错误")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0, "拖回自己窗口不解压")
+
+        // 3. 拖进暂存条：登记成功，仍然不解压
+        guard let item = lookup(dropSide) else {
+            expect(false, "暂存条按令牌识别")
+            return
+        }
+        model.addToStash(archive: item.archive, path: item.path, size: item.size)
+        expect(model.stash.count == 1 && model.stash.first?.path == "说明.txt", "暂存条登记了这条")
+        expect(model.isStashVisible, "暂存条自动显示")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
+               "进暂存不解压")
+
+        // 4. 中途取消（会话结束，没有 drop）：令牌作废，依然没有解压
+        EntryDrag.endDrag(drag.token)
+        expect(EntryDrag.activeTokenCount == 0, "取消后令牌作废")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        expect(model.cachedPayloadCount == 0 && model.extractingPayloadCount == 0
+               && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
+               "取消拖拽不解压")
+        expect(model.cacheSizeOnDisk() == 0, "缓存目录里什么都没有")
     }
 }
 
@@ -757,197 +1194,6 @@ private func testLockedArchiveNeverPublishesDecryptedPayload() {
     }
 }
 
-/// 同一路径换包：旧 provider 必须明确失败，不得交付任何字节。
-///
-/// 这里刻意把两个包做成同大小、同修改时间，只有 inode 不同：只按 size/mtime
-/// 判断来源的实现在这个用例上会把 B 的字节当 A 交出去。
-private func testDragSourceRejectsReplacedFile() {
-    print("拖拽 · 同路径换包后旧 provider 失败")
-    MainActor.assumeIsolated {
-        let fm = FileManager.default
-        let work = fm.temporaryDirectory
-            .appendingPathComponent("rrzip-drag-replace-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: work) }
-
-        let srcA = work.appendingPathComponent("a", isDirectory: true)
-        let srcB = work.appendingPathComponent("b", isDirectory: true)
-        try? fm.createDirectory(at: srcA, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: srcB, withIntermediateDirectories: true)
-        try? Data("A".utf8).write(to: srcA.appendingPathComponent("same.txt"))
-        try? Data("B".utf8).write(to: srcB.appendingPathComponent("same.txt"))
-
-        // zip 会把源文件的修改时间写进包里，先统一成一个固定值
-        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
-        try? fm.setAttributes([.modificationDate: stamp],
-                              ofItemAtPath: srcA.appendingPathComponent("same.txt").path)
-        try? fm.setAttributes([.modificationDate: stamp],
-                              ofItemAtPath: srcB.appendingPathComponent("same.txt").path)
-
-        let aZip = work.appendingPathComponent("same.zip")
-        let bZip = work.appendingPathComponent("b.zip")
-        let zipA = runTool("/usr/bin/zip", ["-X", "-q", aZip.path, "same.txt"], cwd: srcA)
-        let zipB = runTool("/usr/bin/zip", ["-X", "-q", bZip.path, "same.txt"], cwd: srcB)
-        expect(zipA == 0 && zipB == 0, "换包用例的归档生成成功", "退出码 \(zipA)/\(zipB)")
-        guard zipA == 0, zipB == 0 else { return }
-
-        let sizeA = (try? aZip.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-        let sizeB = (try? bZip.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-        expect(sizeA != nil && sizeA == sizeB, "两个包大小相同（只靠 size 区分不出来）",
-               "A \(sizeA ?? -1) / B \(sizeB ?? -1)")
-        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: aZip.path)
-
-        let model = ArchiveModel()
-        model.open(url: aZip)
-        guard waitUntil(20, { model.current?.archive == aZip }),
-              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
-            expect(false, "归档 A 没打开")
-            return
-        }
-        let provider = EntryDrag.provider(for: entry, model: model)
-
-        // 用 B 覆盖同一路径：新 inode、同大小、同修改时间
-        try? fm.removeItem(at: aZip)
-        guard (try? fm.copyItem(at: bZip, to: aZip)) != nil else {
-            expect(false, "把 B 覆盖到同一路径")
-            return
-        }
-        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: aZip.path)
-        let replacedSize = (try? aZip.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-        let replacedModified = (try? aZip.resourceValues(forKeys: [.contentModificationDateKey]))?
-            .contentModificationDate
-        let sameStamp = replacedModified.map { abs($0.timeIntervalSince(stamp)) < 0.01 } ?? false
-        expect(replacedSize == sizeA && sameStamp,
-               "替换后同一路径上的文件仍然同大小、同修改时间",
-               "size \(replacedSize ?? -1), mtime \(replacedModified.map { "\($0)" } ?? "nil")")
-
-        let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                    error: error)
-        }
-        expect(waitUntil(20, { box.isFinished }), "换包后旧 provider 的回调来了")
-        expect(box.value == nil, "换包后不交付文件", box.value?.path ?? "nil")
-        expect(box.contents == nil, "换包后不写任何字节")
-        expect(box.error != nil, "换包后明确报错")
-        expect(model.status.contains("更换"), "应用内状态说明了原因", model.status)
-
-        // 替换后的包本身是好包：新会话能导出 B，说明失败来自来源校验而不是包坏了
-        let fresh = ArchiveModel()
-        fresh.open(url: aZip)
-        guard waitUntil(20, { fresh.current?.archive == aZip }),
-              let freshEntry = fresh.current?.entries.first(where: { $0.path == "same.txt" }) else {
-            expect(false, "替换后的归档打不开")
-            return
-        }
-        var freshURL: URL?
-        fresh.payloadURL(for: freshEntry) { freshURL = $0 }
-        expect(waitUntil(20, { freshURL != nil }), "替换后的包能正常导出")
-        let freshText = FileManager.default.contents(atPath: freshURL?.path ?? "")
-            .flatMap { String(data: $0, encoding: .utf8) }
-        expect(freshText == "B", "替换后的包导出的是 B 的内容", "实际 \(freshText ?? "nil")")
-    }
-}
-
-/// 锁定后输错密码不得解除锁定；锁前创建的 provider 在重新解锁后也必须失效。
-private func testLockedArchiveStaysLockedUntilPasswordVerified() {
-    print("拖拽 · 密码验证前不解除锁定")
-    guard let secret = encryptedFixture() else { return }
-    MainActor.assumeIsolated {
-        ScratchUsage.shared.reset()
-        let fm = FileManager.default
-        let work = fm.temporaryDirectory
-            .appendingPathComponent("rrzip-drag-lockpw-\(UUID().uuidString)", isDirectory: true)
-        let oldReveal = UserDefaults.standard.object(forKey: "rrzip.revealAfterExtract")
-        let oldDestination = UserDefaults.standard.string(forKey: ExtractDestinationSetting.defaultsKey)
-        defer {
-            if let oldReveal {
-                UserDefaults.standard.set(oldReveal, forKey: "rrzip.revealAfterExtract")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "rrzip.revealAfterExtract")
-            }
-            if let oldDestination {
-                UserDefaults.standard.set(oldDestination,
-                                          forKey: ExtractDestinationSetting.defaultsKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: ExtractDestinationSetting.defaultsKey)
-            }
-            try? fm.removeItem(at: work)
-        }
-        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
-        // 测试期间别真的去打开访达，解压目标也固定到临时目录
-        UserDefaults.standard.set(false, forKey: "rrzip.revealAfterExtract")
-        UserDefaults.standard.set(work.path, forKey: ExtractDestinationSetting.defaultsKey)
-
-        guard let model = openEncryptedFixture(secret, label: "锁定重试会话") else { return }
-        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
-            expect(false, "锁定重试会话里没有 说明.txt")
-            return
-        }
-        let provider = EntryDrag.provider(for: entry, model: model)
-        model.lockCurrent()
-        expect(model.isPayloadLocked(secret), "锁定已生效")
-
-        // 1. 普通解压 + 错误密码：解压失败，锁必须保持
-        model.extractAll()
-        guard waitUntil(20, { model.passwordRequest != nil }), let wrongPrompt = model.passwordRequest else {
-            expect(false, "解压加密包弹出密码提示")
-            return
-        }
-        model.submitPassword("wrong-password", requestID: wrongPrompt.id)
-        expect(waitUntil(30, { model.job == nil && model.passwordRequest == nil }),
-               "错误密码的解压失败收尾")
-        expect(model.isPayloadLocked(secret), "输错密码后锁定状态没有被解除")
-
-        let lockedBox = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            lockedBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                          error: error)
-        }
-        expect(waitUntil(20, { lockedBox.isFinished }), "错密码后旧 provider 的回调来了")
-        expect(lockedBox.value == nil, "错密码后旧 provider 不交付文件",
-               lockedBox.value?.path ?? "nil")
-        expect(lockedBox.contents == nil, "错密码后旧 provider 不写字节")
-        expect(lockedBox.error != nil, "错密码后旧 provider 明确报错")
-
-        // 2. 正确密码完成一次解压：锁解除，但锁前创建的 provider 已经作废
-        model.extractAll()
-        guard waitUntil(20, { model.passwordRequest != nil }), let rightPrompt = model.passwordRequest else {
-            expect(false, "再次解压弹出密码提示")
-            return
-        }
-        model.submitPassword("pw123", requestID: rightPrompt.id)
-        expect(waitUntil(30, { model.job == nil && model.passwordRequest == nil }),
-               "正确密码解压完成")
-        expect(!model.isPayloadLocked(secret), "密码验证通过后才解除锁定")
-
-        let staleBox = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            staleBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                         error: error)
-        }
-        expect(waitUntil(20, { staleBox.isFinished }), "解锁后旧 provider 的回调来了")
-        expect(staleBox.value == nil, "解锁后锁前创建的 provider 仍然不交付",
-               staleBox.value?.path ?? "nil")
-        expect(staleBox.error != nil, "解锁后旧 provider 明确报错")
-
-        // 3. 重新建 provider 才能导出，而且内容逐字节正确
-        guard let current = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
-            expect(false, "解锁后列表里没有 说明.txt")
-            return
-        }
-        let fresh = EntryDrag.provider(for: current, model: model)
-        let freshBox = ResultBox()
-        fresh.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            freshBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                         error: error)
-        }
-        expect(waitUntil(30, { freshBox.isFinished }), "重建的 provider 回调来了")
-        expect(freshBox.value != nil, "重建的 provider 能交付文件",
-               freshBox.error.map { "\($0)" } ?? "")
-        expect(freshBox.contents == Data("hello\n".utf8), "交付内容逐字节正确",
-               "实际 \(freshBox.contents.map { "\($0.count) 字节" } ?? "nil")")
-    }
-}
 
 /// `discardPayload` 只把副本从索引里摘掉，目录还在磁盘上；锁定必须把它一起退休。
 /// 详情栏/悬停预览的解压超限分支走的正是这条路。
@@ -979,6 +1225,7 @@ private func testLockRetiresDiscardedPayload() {
         expect(FileManager.default.contents(atPath: plaintext.path) == nil, "明文再也读不出来")
     }
 }
+
 
 // MARK: - 缓存键、来源身份与等待者隔离
 
@@ -1018,8 +1265,10 @@ private func makeTwinZips(in work: URL, stamp: Date) -> (a: URL, b: URL)? {
     return (a, b)
 }
 
+
 /// 预热过 A 的缓存之后，用同大小同 mtime 的 B 替换同一路径，
-/// 同窗口重开 B 的新 provider 必须拿到 B 的字节，不能命中 A 的缓存。
+/// 同窗口重开 B 的新承诺必须拿到 B 的字节，不能命中 A 的缓存。
+/// 预热由预览路径显式完成——承诺自己不再预热。
 private func testPayloadCacheKeyedBySourceIdentity() {
     print("拖拽 · 预热缓存后换包不串字节")
     MainActor.assumeIsolated {
@@ -1041,13 +1290,13 @@ private func testPayloadCacheKeyedBySourceIdentity() {
         let model = ArchiveModel()
         model.open(url: twins.a)
         guard waitUntil(20, { model.current?.archive == twins.a }),
-              let entryA = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+              let entryA = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let dragA = EntryDrag.makeDrag(for: entryA, model: model) else {
             expect(false, "归档 A 没打开")
             return
         }
-        let providerA = EntryDrag.provider(for: entryA, model: model)
 
-        // 1. 预热缓存：A 的字节进了「A 身份」的缓存
+        // 1. 预热缓存（预览路径）：A 的字节进了「A 身份」的缓存
         var warm: URL?
         model.payloadURL(for: entryA) { warm = $0 }
         expect(waitUntil(20, { warm != nil }), "预热导出成功")
@@ -1063,33 +1312,25 @@ private func testPayloadCacheKeyedBySourceIdentity() {
         }
         try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
 
-        let staleBox = ResultBox()
-        providerA.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            staleBox.set(url, contents: nil, error: error)
-        }
-        expect(waitUntil(20, { staleBox.isFinished }), "旧 provider 的回调来了")
-        expect(staleBox.value == nil && staleBox.error != nil, "旧 provider 明确失败")
+        expectFulfillFails(dragA.promise, "换包后的旧承诺")
 
-        // 3. 同一窗口重开 B：新 provider 的键跟着身份走，不能命中 A 的缓存
+        // 3. 同一窗口重开 B：新承诺的键跟着身份走，不能命中 A 的缓存
         model.open(url: twins.a)
         guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
-              let entryB = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+              let entryB = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let dragB = EntryDrag.makeDrag(for: entryB, model: model) else {
             expect(false, "重开后 B 没打开")
             return
         }
-        var fresh: URL?
-        model.payloadURL(for: entryB) { fresh = $0 }
-        expect(waitUntil(20, { fresh != nil }), "重开后的请求有结果")
-        expect(textAt(fresh) == "B", "拿到的是 B 的字节，不是缓存里的 A",
-               textAt(fresh) ?? "nil")
+        expectFulfillDelivers(dragB.promise, name: "same.txt", bytes: Data("B".utf8), "重开后的新承诺")
         expect(model.cachedPayloadCount == 2, "两个来源各占一份缓存",
                "实际 \(model.cachedPayloadCount)")
     }
 }
 
-/// 同 inode 原地覆盖（只改内容与 mtime）：覆盖前创建的 provider 必须失败。
+/// 同 inode 原地覆盖（只改内容与 mtime）：覆盖前创建的承诺必须失败。
 private func testInPlaceOverwriteInvalidatesSource() {
-    print("拖拽 · 同 inode 原地覆盖让旧 provider 失效")
+    print("拖拽 · 同 inode 原地覆盖让旧承诺失效")
     MainActor.assumeIsolated {
         let fm = FileManager.default
         let work = fm.temporaryDirectory
@@ -1107,11 +1348,11 @@ private func testInPlaceOverwriteInvalidatesSource() {
         let model = ArchiveModel()
         model.open(url: twins.a)
         guard waitUntil(20, { model.current?.archive == twins.a }),
-              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let drag = EntryDrag.makeDrag(for: entry, model: model) else {
             expect(false, "归档 A 没打开")
             return
         }
-        let provider = EntryDrag.provider(for: entry, model: model)
 
         // 原地覆盖：inode 不变、字节数不变，只有 mtime 和内容变了
         guard let replacement = try? Data(contentsOf: twins.b) else {
@@ -1134,38 +1375,28 @@ private func testInPlaceOverwriteInvalidatesSource() {
         expect(before?.size == after?.size, "字节数也没变（只能靠 mtime 认出来）")
         expect(before?.modified != after?.modified, "mtime 已经变了")
 
-        let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                    error: error)
-        }
-        expect(waitUntil(20, { box.isFinished }), "覆盖后旧 provider 的回调来了")
-        expect(box.value == nil, "覆盖后旧 provider 不交付文件", box.value?.path ?? "nil")
-        expect(box.contents == nil, "覆盖后旧 provider 不写字节")
-        expect(box.error != nil, "覆盖后旧 provider 明确报错")
+        expectFulfillFails(drag.promise, "覆盖后的旧承诺")
 
-        // 重开之后新 provider 交付的是新内容
+        // 重开之后新承诺交付的是新内容
         model.open(url: twins.a)
         guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
-              let reopened = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+              let reopened = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let fresh = EntryDrag.makeDrag(for: reopened, model: model) else {
             expect(false, "重开后归档没打开")
             return
         }
-        var fresh: URL?
-        model.payloadURL(for: reopened) { fresh = $0 }
-        expect(waitUntil(20, { fresh != nil }), "重开后的请求有结果")
-        expect(textAt(fresh) == "B", "重开后拿到的是新内容", textAt(fresh) ?? "nil")
+        expectFulfillDelivers(fresh.promise, name: "same.txt", bytes: Data("B".utf8), "重开后的新承诺")
     }
 }
 
 /// 打开 A 后在外部把同路径替换成 B，窗口还显示 A 的旧列表：
-/// 从旧列表**第一次**创建的 provider 不得交付 B 的字节。
+/// 从旧列表**第一次**创建的承诺不得交付 B 的字节。
 ///
 /// 这是「列表与来源身份错配」的回归：期望版本必须钉在产生列表的那一帧上，
-/// 不能在创建 provider 时重新 stat——重新 stat 会把 B 的身份发给 A 的请求，
+/// 不能在创建承诺时重新 stat——重新 stat 会把 B 的身份发给 A 的请求，
 /// 交付就名正言顺地变成 B 的内容。
 private func testStaleFrameProviderDoesNotDeliverReplacedArchive() {
-    print("拖拽 · 旧列表创建的 provider 不交付换包后的字节")
+    print("拖拽 · 旧列表创建的承诺不交付换包后的字节")
     MainActor.assumeIsolated {
         let fm = FileManager.default
         let work = fm.temporaryDirectory
@@ -1195,17 +1426,12 @@ private func testStaleFrameProviderDoesNotDeliverReplacedArchive() {
         }
         try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
 
-        // 第一次从这份旧列表创建 provider 并让访达来要文件：必须明确失败
-        let provider = EntryDrag.provider(for: entry, model: model)
-        let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                    error: error)
+        // 第一次从这份旧列表创建承诺并让访达来要文件：必须明确失败
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "旧列表装配承诺")
+            return
         }
-        expect(waitUntil(20, { box.isFinished }), "换包后旧列表 provider 的回调来了")
-        expect(box.value == nil, "旧列表的 provider 不交付文件", box.value?.path ?? "nil")
-        expect(box.contents == nil, "旧列表的 provider 不写任何字节（尤其不是 B 的）")
-        expect(box.error != nil, "旧列表的 provider 明确报错")
+        expectFulfillFails(drag.promise, "换包后旧列表的承诺")
         expect(model.status.contains("更换"), "应用内状态说明了原因", model.status)
         expect(model.notice?.contains("重新打开") == true, "提示给出重新打开的出路",
                model.notice ?? "nil")
@@ -1213,10 +1439,10 @@ private func testStaleFrameProviderDoesNotDeliverReplacedArchive() {
 }
 
 /// 同 inode 原地覆盖且把 mtime 拨回原值：只比设备号 / inode / 大小 / mtime
-/// 认不出来，覆盖前创建的 provider 不得交付覆盖后的内容；重新打开后的
-/// 新 provider 必须交付新字节。
+/// 认不出来，覆盖前创建的承诺不得交付覆盖后的内容；重新打开后的
+/// 新承诺必须交付新字节。
 private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
-    print("拖拽 · 同 inode 覆盖并拨回 mtime 后旧 provider 失效")
+    print("拖拽 · 同 inode 覆盖并拨回 mtime 后旧承诺失效")
     MainActor.assumeIsolated {
         let fm = FileManager.default
         let work = fm.temporaryDirectory
@@ -1232,15 +1458,15 @@ private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
         let model = ArchiveModel()
         model.open(url: twins.a)
         guard waitUntil(20, { model.current?.archive == twins.a }),
-              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let drag = EntryDrag.makeDrag(for: entry, model: model) else {
             expect(false, "归档 A 没打开")
             return
         }
         let before = PayloadCache.SourceIdentity.capture(twins.a)
         expect(before != nil, "取到覆盖前 A 的身份")
         expect(model.makePayloadSource()?.identity == before,
-               "provider 的期望版本就是帧上记录的那份（打开时的文件）")
-        let provider = EntryDrag.provider(for: entry, model: model)
+               "承诺的期望版本就是帧上记录的那份（打开时的文件）")
 
         // 原地覆盖：inode 不变、字节数不变，写完把 mtime 拨回原值
         guard let replacement = try? Data(contentsOf: twins.b) else {
@@ -1271,38 +1497,50 @@ private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
         expect(before?.changed != after?.changed, "ctime 已经变了（写入拨不回去）")
         expect(before?.fingerprint != after?.fingerprint, "采样指纹也变了")
 
-        let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                    error: error)
-        }
-        expect(waitUntil(20, { box.isFinished }), "覆盖后旧 provider 的回调来了")
-        expect(box.value == nil, "覆盖后旧 provider 不交付文件", box.value?.path ?? "nil")
-        expect(box.contents == nil, "覆盖后旧 provider 不写任何字节")
-        expect(box.error != nil, "覆盖后旧 provider 明确报错")
+        expectFulfillFails(drag.promise, "覆盖后的旧承诺")
         expect(model.status.contains("更换"), "应用内状态说明了原因", model.status)
         expect(model.notice?.contains("重新打开") == true, "提示给出重新打开的出路",
                model.notice ?? "nil")
 
-        // 重新打开后的新 provider 交付的是覆盖后的新字节（内容级断言）
+        // 重新打开后的新承诺交付的是覆盖后的新字节（内容级断言）
         model.open(url: twins.a)
         guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
-              let reopened = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+              let reopened = model.current?.entries.first(where: { $0.path == "same.txt" }),
+              let fresh = EntryDrag.makeDrag(for: reopened, model: model) else {
             expect(false, "重开后归档没打开")
             return
         }
-        let fresh = EntryDrag.provider(for: reopened, model: model)
-        let freshBox = ResultBox()
-        fresh.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-            freshBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                         error: error)
-        }
-        expect(waitUntil(30, { freshBox.isFinished }), "重开后新 provider 的回调来了")
-        expect(freshBox.value != nil, "重开后新 provider 能交付文件",
-               freshBox.error.map { "\($0)" } ?? "")
-        expect(freshBox.contents == Data("B".utf8), "重开后交付的是覆盖后的新内容",
-               freshBox.contents.map { "\($0.count) 字节" } ?? "nil")
+        expectFulfillDelivers(fresh.promise, name: "same.txt", bytes: Data("B".utf8), "重开后新承诺")
     }
+}
+
+/// 承诺兑现成功：目标目录里出现同名字节一致的文件
+@discardableResult
+private func expectFulfillDelivers(_ promise: EntryDrag.Promise, name: String, bytes: Data, _ label: String) -> URL? {
+    let (dest, box) = fulfill(promise)
+    guard waitUntil(30, { box.isFinished }) else {
+        expect(false, "\(label)：兑现回调来了")
+        return nil
+    }
+    expect(box.error == nil, "\(label)：兑现成功", box.error.map { "\($0)" } ?? "")
+    let delivered = FileManager.default.contents(atPath: dest.appendingPathComponent(name).path)
+    expect(delivered == bytes, "\(label)：交付的字节逐字节正确",
+           "实际 \(delivered.map { "\($0.count) 字节" } ?? "nil")")
+    return dest
+}
+
+/// 承诺兑现失败：明确报错，目标目录里没有写任何文件
+@discardableResult
+private func expectFulfillFails(_ promise: EntryDrag.Promise, _ label: String) -> URL? {
+    let (dest, box) = fulfill(promise)
+    guard waitUntil(30, { box.isFinished }) else {
+        expect(false, "\(label)：兑现回调来了")
+        return nil
+    }
+    expect(box.error != nil, "\(label)：明确报错")
+    let written = children(of: dest)
+    expect(written.isEmpty, "\(label)：目标目录里没有写任何文件", "\(written)")
+    return dest
 }
 
 /// 同键合并的等待者：交付前逐个复核各自的路径。
@@ -1810,6 +2048,7 @@ private func testRejectedLoadDoesNotKeepPassword() {
     }
 }
 
+
 /// 加载途中按下工具栏锁定（原地添加后的重载最容易撞上）：那份密码属于锁定之前，
 /// 不能再写回去，载荷锁也不能被这次加载解开。
 private func testLockDuringReloadKeepsArchiveLocked() {
@@ -1845,19 +2084,12 @@ private func testLockDuringReloadKeepsArchiveLocked() {
         expect(!model.unlocked.contains(copy.path), "锁定后不得标记为已解锁")
         expect(model.status.contains("已锁定"), "状态仍显示已锁定", "实际 \(model.status)")
 
-        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+              let drag = EntryDrag.makeDrag(for: entry, model: model) else {
             expect(false, "重载后的 Frame 里找不到 说明.txt")
             return
         }
-        let box = ResultBox()
-        EntryDrag.provider(for: entry, model: model)
-            .loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-                box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                        error: error)
-            }
-        expect(waitUntil(20, { box.isFinished }), "锁定后的拖拽回调来了")
-        expect(box.contents == nil, "锁定后不交付明文")
-        expect(box.error != nil, "锁定后明确报错")
+        expectFulfillFails(drag.promise, "锁定后的承诺")
     }
 }
 
@@ -1895,18 +2127,11 @@ private func testLockBeforeFirstAwaitKeepsArchiveLocked() {
         expect(!model.unlocked.contains(copy.path), "早期锁定不得标记为已解锁")
         expect(model.status.contains("已锁定"), "状态仍显示已锁定", "实际 \(model.status)")
 
-        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }),
+              let drag = EntryDrag.makeDrag(for: entry, model: model) else {
             expect(false, "重载后的 Frame 里找不到 说明.txt")
             return
         }
-        let box = ResultBox()
-        EntryDrag.provider(for: entry, model: model)
-            .loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
-                box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
-                        error: error)
-            }
-        expect(waitUntil(20, { box.isFinished }), "早期锁定后的拖拽回调来了")
-        expect(box.contents == nil, "早期锁定后不交付明文")
-        expect(box.error != nil, "早期锁定后明确报错")
+        expectFulfillFails(drag.promise, "早期锁定后的承诺")
     }
 }
