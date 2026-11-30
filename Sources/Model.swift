@@ -160,7 +160,17 @@ final class ArchiveModel {
     /// 每次重新点同一行就自增，强制预览刷新
     private(set) var previewToken: Int = 0
     private(set) var isLoading = false
-    func setArchiveEditing(_ editing: Bool) { isLoading = editing }
+    /// 正在原地改包（7zz 在写）。与 isLoading 配合，但含义独立：isLoading 还包括
+    /// 读列表、解压、预览；这个只认「这个包正在被写」，第二次原地写要据此拒绝——
+    /// 两个 7zz 并发改同一个包会把包写坏。
+    private(set) var isEditingArchive = false
+    func setArchiveEditing(_ editing: Bool) {
+        isLoading = editing
+        isEditingArchive = editing
+    }
+
+    /// 原地写结束但列表还在重读：只清「正在改包」，不动 isLoading
+    func endArchiveEditing() { isEditingArchive = false }
     var status: String = "拖入一个压缩包，或按 ⌘O 打开"
     var errorMessage: String?
 

@@ -446,13 +446,52 @@ extension ArchiveModel {
 
     // MARK: - 原地编辑
 
+    /// 门禁的输入：当前帧 + 此刻的模型与进程状态。帧与归档对不上（已经切包）时
+    /// 没有「期望版本」可核，身份留 nil——门禁会据此拒绝，不往一个证明不了的文件里写。
+    func inPlaceEditContext(for archive: URL) -> InPlaceEditContext {
+        let frame = current.flatMap { $0.archive.path == archive.path ? $0 : nil }
+        return InPlaceEditContext(
+            archive: archive,
+            detection: frame?.detection ?? FormatDetector.detect(archive),
+            isNested: frame?.isNested ?? false,
+            expectedIdentity: frame?.expectedIdentity,
+            isLocked: isPayloadLocked(archive),
+            hasPassword: passwords[archive.path] != nil,
+            // 包里有没有加密条目在这里不探测（要起 7zz）：真没密码时 SevenZip.add 还会
+            // 拒绝，绝不会把明文混进加密包
+            containsEncryptedEntries: false,
+            isEditing: isEditingArchive,
+            writeGate: FormalWriteLedger.shared.currentGate,
+            engineAvailable: SevenZip.isAvailable
+        )
+    }
+
+    /// 跑门禁：嵌套 / 格式 / 引擎 / 正在写 / 退出 / 只读 / 锁定 / 被替换，一次说清。
+    /// 通过返回 7zz 的类型名（交给 `SevenZip.add`）；被拒时按现有风格把原因写进
+    /// errorMessage / status（正在写、退出中是瞬态，用轻提示不弹窗），返回 nil。
+    func admitInPlaceEdit(_ context: InPlaceEditContext) -> String? {
+        switch InPlaceEditGate.decide(context) {
+        case .allowed(let sevenZipType):
+            return sevenZipType
+        case .rejected(let rejection):
+            switch rejection {
+            case .busy, .terminating:
+                status = rejection.status
+                notice = rejection.message
+            default:
+                errorMessage = rejection.message
+                status = rejection.status
+            }
+            return nil
+        }
+    }
+
     /// 往当前归档里加文件（落在当前目录下）
     func addFiles() {
         guard let frame = current else { return }
-        guard !frame.isNested else {
-            errorMessage = "嵌套包里的内容来自外层包的临时副本，改动不会保存。\n请先把内层包导出，再单独打开编辑。"
-            return
-        }
+        // 门禁在弹面板之前：不能改的包别让用户选完文件才知道。performAdd 里还会再跑一次——
+        // 面板开着的那段时间文件也可能被换掉
+        guard admitInPlaceEdit(inPlaceEditContext(for: frame.archive)) != nil else { return }
         let panel = NSOpenPanel()
         panel.message = "选择要加入 \(frame.archive.lastPathComponent) 的文件"
         panel.prompt = "加入"
@@ -483,16 +522,22 @@ extension ArchiveModel {
 
     /// 原地添加的执行体：面板与同名确认留在 `addFiles` 里，测试直接调这个。
     ///
+    /// 顺序：门禁（与菜单 / 悬停同一套判定）→ 登记 → 预检（`lstat` 一次性拦截失效 /
+    /// 循环软链、FIFO、自包含路径）→ 引擎（加密参数、重名）。预检与引擎都在同一个
+    /// 后台任务里、按先后顺序，拦截发生在启动 7zz **之前**。
     /// 登记（`FormalWriteLedger`）**同步**发生在派发任务之前：这一下之后按 ⌘Q，
     /// 退出协调就能看见「有东西正在改用户的原包」，从而只等不杀。
     @discardableResult
     func performAdd(_ items: [URL], to archive: URL, prefix: String,
                     password: String? = nil) -> Task<Void, Never> {
+        guard let formatType = admitInPlaceEdit(inPlaceEditContext(for: archive)) else {
+            return Task {}
+        }
         guard let token = FormalWriteLedger.shared.begin(
             .inPlaceEdit,
             label: "向 \(archive.lastPathComponent) 添加 \(items.count) 项"
         ) else {
-            // 退出流程已接管：新的正式写入一律不接，连 7zz 都不启动
+            // 退出流程刚接管（门禁之后、登记之前这一瞬）：新的正式写入一律不接，连 7zz 都不启动
             status = "正在退出，未执行新的写入"
             notice = "正在退出，不再接受新的写入操作"
             return Task {}
@@ -503,18 +548,27 @@ extension ArchiveModel {
         return Task { @MainActor in
             defer {
                 FormalWriteLedger.shared.end(token)
+                self.endArchiveEditing()
                 self.notifyWorkDrainedIfNeeded()
             }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try SevenZip.add(archive, items: items, prefix: prefix, password: password)
+                    try InPlaceAddPreflight.validate(items: items, archive: archive, prefix: prefix)
+                    try SevenZip.add(archive, items: items, prefix: prefix, password: password,
+                                     formatType: formatType)
                 }.value
                 if self.current?.archive.path == archive.path {
                     self.loadFrame(url: archive, resetTrail: true, restorePrefix: prefix)
+                    // loadFrame 会把 status 重写成条目数，完成反馈靠这条轻提示
+                    self.notice = "已加入 \(items.count) 项到 \(archive.lastPathComponent)"
                 } else {
                     self.setArchiveEditing(false)
                     self.status = "已加入 \(items.count) 项"
                 }
+            } catch ArchiveError.needsPassword {
+                self.setArchiveEditing(false)
+                self.status = "密码不正确，未修改压缩包"
+                self.errorMessage = "密码不正确，未修改压缩包。"
             } catch {
                 self.setArchiveEditing(false)
                 self.status = "加入失败"
@@ -523,13 +577,10 @@ extension ArchiveModel {
         }
     }
 
-    /// 删除选中的条目
+    /// 删除选中的条目。门禁与添加同一套：正在添加时也不许删（两个 7zz 并发改一个包会把包写坏）
     func deleteSelection() {
         guard let frame = current else { return }
-        guard !frame.isNested else {
-            errorMessage = "嵌套包里的内容来自外层包的临时副本，改动不会保存。\n请先把内层包导出，再单独打开编辑。"
-            return
-        }
+        guard admitInPlaceEdit(inPlaceEditContext(for: frame.archive)) != nil else { return }
         let targets = selectionOrder.filter { selection.contains($0.id) }
         guard !targets.isEmpty else { return }
 
@@ -552,6 +603,7 @@ extension ArchiveModel {
     @discardableResult
     func performDelete(_ paths: [String], from archive: URL, prefix: String,
                        password: String? = nil) -> Task<Void, Never> {
+        guard admitInPlaceEdit(inPlaceEditContext(for: archive)) != nil else { return Task {} }
         guard let token = FormalWriteLedger.shared.begin(
             .inPlaceEdit,
             label: "从 \(archive.lastPathComponent) 删除 \(paths.count) 项"
@@ -566,6 +618,7 @@ extension ArchiveModel {
         return Task { @MainActor in
             defer {
                 FormalWriteLedger.shared.end(token)
+                self.endArchiveEditing()
                 self.notifyWorkDrainedIfNeeded()
             }
             do {

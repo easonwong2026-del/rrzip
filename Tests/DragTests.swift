@@ -41,6 +41,7 @@ func runDragTests() {
     testLockDuringReloadKeepsArchiveLocked()
     testLockBeforeFirstAwaitKeepsArchiveLocked()
     testEndDragDelaysTokenInvalidation()
+    testDropStartsProviderLoadsSynchronously()
 }
 
 // MARK: - 测试脚手架
@@ -2260,5 +2261,221 @@ private func testEndDragDelaysTokenInvalidation() {
         }
         expect(waitUntil(5, { stashed }), "排队的暂存 drop 仍能按令牌登记")
         expect(waitUntil(5, { EntryDrag.activeTokenCount == 0 }), "延后窗口过去后令牌作废")
+    }
+}
+
+// MARK: - performDrop 返回前同步发起读取
+
+/// 记录 `load*` 调用时刻的 provider：读在什么时候发起、发起了几次、在哪个线程。
+/// 真正的读取仍交给 super（数据来自注册的数据表示），所以结果与真实路径一致。
+private final class RecordingProvider: NSItemProvider {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    private var onMain: [Bool] = []
+
+    /// `fileURL` 非空：像访达那样带 `public.file-url` 数据表示
+    /// `token` 非空：像本应用拖出的条目那样带令牌类型
+    init(fileURL: URL? = nil, token: String? = nil, text: Bool = false) {
+        super.init()
+        if let fileURL {
+            let data = fileURL.dataRepresentation
+            registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { completion in
+                completion(data, nil)
+                return nil
+            }
+        }
+        if let token {
+            let data = Data(token.utf8)
+            registerDataRepresentation(forTypeIdentifier: EntryDrag.tokenPasteboardType.rawValue, visibility: .all) { completion in
+                completion(data, nil)
+                return nil
+            }
+        }
+        if text {
+            registerDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier, visibility: .all) { completion in
+                completion(Data("hi".utf8), nil)
+                return nil
+            }
+        }
+    }
+
+    /// 发起过的读取，按顺序：`data:<类型>` / `object:<类>`
+    var loads: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return recorded
+    }
+
+    /// 每次读取是不是在主线程发起的（`performDrop` 就在主线程调用栈里）
+    var loadsOnMainThread: [Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return onMain
+    }
+
+    private func note(_ entry: String) {
+        lock.lock()
+        recorded.append(entry)
+        onMain.append(Thread.isMainThread)
+        lock.unlock()
+    }
+
+    override func loadObject(ofClass aClass: any NSItemProviderReading.Type,
+                             completionHandler: @escaping @Sendable ((any NSItemProviderReading)?, (any Error)?) -> Void) -> Progress {
+        note("object:\(NSStringFromClass(aClass))")
+        return super.loadObject(ofClass: aClass, completionHandler: completionHandler)
+    }
+
+    override func loadDataRepresentation(forTypeIdentifier dataTypeIdentifier: String,
+                                          completionHandler: @escaping @Sendable (Data?, (any Error)?) -> Void) -> Progress {
+        note("data:\(dataTypeIdentifier)")
+        return super.loadDataRepresentation(forTypeIdentifier: dataTypeIdentifier, completionHandler: completionHandler)
+    }
+}
+
+/// `startExternalFileURLs` 的回调记录：来没来、来了几次、在哪个线程、带了什么
+private final class DropCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [[URL]] = []
+    private var threads: [Bool] = []
+
+    var count: Int { lock.lock(); defer { lock.unlock() }; return stored.count }
+    var finished: Bool { count > 0 }
+    var urls: [URL] { lock.lock(); defer { lock.unlock() }; return stored.first ?? [] }
+    var onMainThread: Bool { lock.lock(); defer { lock.unlock() }; return threads.first ?? false }
+
+    func record(_ urls: [URL]) {
+        lock.lock()
+        stored.append(urls)
+        threads.append(Thread.isMainThread)
+        lock.unlock()
+    }
+}
+
+/// PR #31 复审 P0：`onDrop` 的闭包一返回，AppKit 就可能释放拖拽会话；以前是先
+/// `return true`，再在 `Task` 里读 provider，偶发读不到 URL（用户看到「拖进来了
+/// 却没反应」）。现在每个 provider 的读取都在 `performDrop` 返回**之前**发起，
+/// 回调只负责主线程汇总；全是内部条目时返回 `false`，接受状态与实际行为一致。
+private func testDropStartsProviderLoadsSynchronously() {
+    print("拖拽 · performDrop 返回前同步发起 provider 读取")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-sync-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        let a = work.appendingPathComponent("a.txt")
+        let b = work.appendingPathComponent("b.txt")
+        try? Data("a".utf8).write(to: a)
+        try? Data("b".utf8).write(to: b)
+        guard let (model, _, entry, _) = openHelloZip(label: "同步发起会话"),
+              let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺（拿一个活令牌）")
+            return
+        }
+        let tokenLoads = ["data:\(EntryDrag.tokenPasteboardType.rawValue)"]
+        let urlLoads = ["data:\(UTType.fileURL.identifier)"]
+
+        // 1. 两个外部文件：返回 true，而且**返回之前**两个 provider 都已经发起读取、各一次
+        let first = RecordingProvider(fileURL: a)
+        let second = RecordingProvider(fileURL: b)
+        let box = DropCallbackBox()
+        let accepted = EntryDrag.startExternalFileURLs(from: [first, second]) { box.record($0) }
+        expect(accepted, "有外部文件：performDrop 返回 true（接下这次投放）")
+        expect(first.loads == urlLoads && second.loads == urlLoads,
+               "返回之前两个 provider 的读取都已同步发起（各一次）", "\(first.loads) / \(second.loads)")
+        expect(first.loadsOnMainThread == [true] && second.loadsOnMainThread == [true],
+               "读取就在 performDrop 的调用栈里（主线程）发起")
+        expect(!box.finished, "回调不同步触发：结果异步汇总后才派发")
+        expect(waitUntil(5) { box.finished }, "汇总后回调")
+        expect(box.count == 1, "回调只来一次", "\(box.count)")
+        expect(box.urls == [a, b], "按 provider 原顺序拿到 URL", "\(box.urls.map(\.path))")
+        expect(box.onMainThread, "回调在主线程")
+        expect(first.loads == urlLoads && second.loads == urlLoads,
+               "数据表示读到了就不退回 loadObject：每个 provider 仍然只读一次",
+               "\(first.loads) / \(second.loads)")
+
+        // 2. 全是内部条目：返回 false、一个读取都不发起、不回调、不解压
+        let internalProvider = RecordingProvider(token: drag.token)
+        let staleProvider = RecordingProvider(token: "00000000-0000-0000-0000-000000000000")
+        let never = DropCallbackBox()
+        expect(!EntryDrag.startExternalFileURLs(from: [internalProvider, staleProvider]) { never.record($0) },
+               "全是内部条目：返回 false（系统按「没放下」收场，不再报告成功）")
+        expect(internalProvider.loads.isEmpty && staleProvider.loads.isEmpty,
+               "不发起任何读取", "\(internalProvider.loads) / \(staleProvider.loads)")
+        expect(!EntryDrag.startExternalFileURLs(from: []) { never.record($0) }, "空 provider 列表：返回 false")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        expect(!never.finished, "没有回调")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
+               "不解压、不兑现承诺")
+
+        // 3. 内部条目混着外部文件：接下；令牌与 URL 都在返回前发起，令牌确认后剔除内部那份
+        let mixed = RecordingProvider(fileURL: a)
+        let mixedBox = DropCallbackBox()
+        expect(EntryDrag.startExternalFileURLs(from: [internalProvider, mixed]) { mixedBox.record($0) },
+               "混合：接下")
+        expect(internalProvider.loads == tokenLoads && mixed.loads == urlLoads,
+               "令牌读取与 URL 读取都在返回前同步发起", "\(internalProvider.loads) / \(mixed.loads)")
+        expect(waitUntil(5) { mixedBox.finished }, "混合 drop 汇总")
+        expect(mixedBox.urls == [a], "只有外部文件的 URL，内部条目被剔除", "\(mixedBox.urls.map(\.path))")
+        expect(internalProvider.loads == tokenLoads, "内部条目确认后不再碰 URL（不兑现承诺）",
+               "\(internalProvider.loads)")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0, "剔除内部条目不解压")
+
+        // 4. 过期令牌 + 外部文件：令牌读出来不是内部条目，它自己没有 URL 就跳过，不影响外部那份
+        let staleMixed = RecordingProvider(fileURL: b)
+        let staleBox = DropCallbackBox()
+        expect(EntryDrag.startExternalFileURLs(from: [staleProvider, staleMixed]) { staleBox.record($0) },
+               "过期令牌混着外部文件：接下")
+        expect(staleProvider.loads == tokenLoads && staleMixed.loads == urlLoads,
+               "返回前两者都已发起读取", "\(staleProvider.loads) / \(staleMixed.loads)")
+        expect(waitUntil(5) { staleBox.finished } && staleBox.urls == [b],
+               "过期令牌那份没有 URL 就跳过，外部文件照常", "\(staleBox.urls.map(\.path))")
+        expect(staleProvider.loads == tokenLoads, "过期令牌那份没有文件 URL 类型：不为它读 URL",
+               "\(staleProvider.loads)")
+
+        // 5. 同一个 provider 既带令牌又带文件 URL（伪造）：先读令牌，确认不是内部条目才读 URL；
+        //    令牌有效时到此为止，URL 一个字节都不读
+        let forged = RecordingProvider(fileURL: a, token: "00000000-0000-0000-0000-000000000000")
+        let forgedBox = DropCallbackBox()
+        expect(EntryDrag.startExternalFileURLs(from: [forged]) { forgedBox.record($0) }, "伪造令牌：接下")
+        expect(forged.loads == tokenLoads, "返回前只同步发起令牌读取（URL 要等令牌确认）", "\(forged.loads)")
+        expect(waitUntil(5) { forgedBox.finished } && forgedBox.urls == [a],
+               "令牌不是内部条目：接着读 URL", "\(forgedBox.urls.map(\.path))")
+        expect(forged.loads == tokenLoads + urlLoads, "先令牌、后 URL，顺序不能反", "\(forged.loads)")
+        let liveForged = RecordingProvider(fileURL: b, token: drag.token)
+        let liveBox = DropCallbackBox()
+        expect(EntryDrag.startExternalFileURLs(from: [liveForged]) { liveBox.record($0) }, "活令牌 + URL：接下")
+        expect(liveForged.loads == tokenLoads, "返回前只发起令牌读取", "\(liveForged.loads)")
+        expect(waitUntil(5) { liveBox.finished } && liveBox.urls.isEmpty, "确认是内部条目：URL 不读、不交给回调")
+        expect(liveForged.loads == tokenLoads, "内部条目的 URL 一个字节都不读", "\(liveForged.loads)")
+
+        // 6. 既没有令牌也没有文件 URL：返回 false、不读
+        let text = RecordingProvider(text: true)
+        expect(!EntryDrag.startExternalFileURLs(from: [text]) { never.record($0) }, "纯文本 provider：返回 false")
+        expect(text.loads.isEmpty && !never.finished, "不读、不回调", "\(text.loads)")
+
+        // 7. 真实 provider（访达那种，SwiftUI 由暂存板项建出来的）：结果与既有的解析一致
+        let plain = NSItemProvider(contentsOf: a)!
+        let realBox = DropCallbackBox()
+        expect(EntryDrag.startExternalFileURLs(from: [NSItemProvider(contentsOf: work)!, plain]) { realBox.record($0) },
+               "真实 provider：接下")
+        expect(waitUntil(5) { realBox.finished } && realBox.urls == [work, a],
+               "真实 provider 解析出文件 URL，顺序不变", "\(realBox.urls.map(\.path))")
+        expect(externalURLs([plain, NSItemProvider(contentsOf: work)!]) == [a, work],
+               "与既有的异步解析口径一致")
+
+        // 8. 暂存条：令牌读取在返回前发起，按令牌登记进暂存；外部文件不接、不读
+        let other = ArchiveModel()
+        let stashProvider = RecordingProvider(token: drag.token)
+        expect(EntryDrag.startStashDrop([stashProvider, mixed], model: other), "暂存条接下带令牌的 drop")
+        expect(stashProvider.loads == tokenLoads && mixed.loads == urlLoads,
+               "返回前只发起了令牌读取，外部那份不读", "\(stashProvider.loads) / \(mixed.loads)")
+        expect(waitUntil(5) { other.stash.count == 1 }, "按令牌登记进暂存")
+        expect(other.stash.first?.path == entry.path, "登记的就是拖出来的那条", "\(other.stash.map(\.path))")
+        expect(EntryDrag.stashAccepts([stashProvider, mixed]), "与同步判定 stashAccepts 的口径一致")
+        expect(!EntryDrag.startStashDrop([mixed], model: other), "只有外部文件：暂存条不接")
+        expect(mixed.loads == urlLoads && other.stash.count == 1, "不接就不读、不登记", "\(mixed.loads)")
+        expect(!EntryDrag.startStashDrop([], model: other), "空列表：不接")
+        expect(model.cachedPayloadCount == 0 && other.cachedPayloadCount == 0, "进暂存不解压")
     }
 }
