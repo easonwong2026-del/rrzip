@@ -166,6 +166,8 @@ final class ArchiveModel {
 
     /// 仅测试注入：列表刚完成、核对期望版本之前调用一次。正式路径上永远是 nil。
     var testingAfterListing: (@MainActor () -> Void)?
+    /// 仅测试注入：列表开始之前（第一个 await 之前）调用一次。正式路径上永远是 nil。
+    var testingBeforeListing: (@MainActor () -> Void)?
     /// 一次性浮条提示：不打断操作，3 秒后自动消失。
     /// 用于「另有 N 个压缩包未打开」这类需要告知但不需要弹窗的情况。
     var notice: String?
@@ -642,17 +644,18 @@ final class ArchiveModel {
         defer { ScratchUsage.shared.release(url) }
 
         var passphrase = passwords[url.path]
+        // 载荷锁定代次必须与读密码在同一段主 Actor 同步代码里快照：
+        // 放到第一个 await 之后就不算数了——await 期间用户可以按下锁定，
+        // 那样快照到的是锁定之后的代次，拿它批准提交刚读到的旧密码正好反了。
+        let lockGenerationBeforeLoad = payloads.generation(for: url)
         let detection = FormatDetector.detect(url)
+        testingBeforeListing?()
         // 列表之前的文件版本。列表解出来的条目必须对应「读出它的那个文件」：
         // 只取列表之后的身份，会漏掉「列表 → 取身份」之间被换包的窗口，
         // 结果 Frame 同时持有 A 的条目和 B 的身份，拖出去的就是 B 的字节。
         let versionBeforeListing = await Task.detached {
             PayloadCache.SourceIdentity.capture(url)
         }.value
-        // 加载开始时的载荷锁定代次。列表、核对、提交密码这几步都不是瞬时的，
-        // 期间用户可以按工具栏的锁定：那份密码属于锁定之前，不能再写回去，
-        // 更不能把刚设上的载荷锁解开。
-        let lockGenerationBeforeLoad = payloads.generation(for: url)
         var listing: (entries: [ArchiveEntry], engine: ArchiveEngine)?
         while generation == loadGeneration, !Task.isCancelled {
             do {
