@@ -407,8 +407,10 @@ final class PayloadCache {
     private func trimOwners() {
         let excess = payloadOwners.count - Self.maxOwnedDirectories
         guard excess > 0 else { return }
+        // 正在写入、或者已经交给快速查看/预览的副本不动：硬删就是把
+        // 别人手里的文件抽走，和字节预算回收的口径保持一致。
         let candidates = payloadOwners.keys
-            .filter { !ScratchUsage.shared.isActive($0) }
+            .filter { !ScratchUsage.shared.isActive($0) && !ScratchUsage.shared.isHeld($0) }
             .map { (directory: $0, used: usedAt($0)) }
             .sorted { $0.used < $1.used }
         for candidate in candidates.prefix(excess) {
