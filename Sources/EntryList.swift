@@ -507,18 +507,15 @@ extension ContentView {
                     .frame(height: 2)
             }
         }
-        .onDrop(of: [rrzipEntryType], isTargeted: $stashTargeted) { providers in
+        .onDrop(of: [.fileURL], isTargeted: $stashTargeted) { providers in
             for provider in providers {
-                _ = provider.loadDataRepresentation(forTypeIdentifier: rrzipEntryType.identifier) { data, _ in
-                    guard let data,
-                          let text = String(data: data, encoding: .utf8) else { return }
-                    let parts = text.components(separatedBy: "\u{1F}")
-                    guard parts.count == 3 else { return }
-                    let archive = URL(fileURLWithPath: parts[0])
-                    let path = parts[1]
-                    let size = Int64(parts[2]) ?? 0
+                // 载荷不再挂在 provider 上：从 URL 反查进程内的拖拽登记表。
+                // 内部拖拽的 URL 一定指向自己的暂存载荷；外部文件对不上号。
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
                     Task { @MainActor in
-                        model.addToStash(archive: archive, path: path, size: size)
+                        guard let item = EntryDrag.draggedEntry(forPayloadAt: url) else { return }
+                        model.addToStash(archive: item.archive, path: item.path, size: item.size)
                     }
                 }
             }
@@ -744,7 +741,7 @@ struct EntryRow: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.activate(entry) }
         .onTapGesture {
-            model.select(entry, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+            model.select(entry, modifiers: SelectionModifiers.tap())
             takeKeyboardFocus(model)
         }
         .onDrag { EntryDrag.provider(for: entry, model: model) }
@@ -818,7 +815,7 @@ struct ColumnRow: View {
             row
                 .onTapGesture(count: 2) { model.activate(entry) }
                 .onTapGesture {
-                    model.select(entry, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+                    model.select(entry, modifiers: SelectionModifiers.tap())
                     takeKeyboardFocus(model)
                 }
         }
@@ -910,7 +907,7 @@ struct IconTile: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.activate(entry) }
         .onTapGesture {
-            model.select(entry, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+            model.select(entry, modifiers: SelectionModifiers.tap())
             takeKeyboardFocus(model)
         }
         .onDrag { EntryDrag.provider(for: entry, model: model) }
@@ -928,3 +925,15 @@ struct IconTile: View {
     }
 }
 
+/// 行点击时的修饰键。
+///
+/// 直接读 `NSApp.currentEvent?.modifierFlags` 有两个坑：SwiftUI 的 tap 回调里这个
+/// 值可能是上一个残留事件；而且它带着 `.capsLock` / `.function` / `.numericPad`
+/// 之类的无关位。只保留选中真正用到的 ⌘ 与 ⇧，其余一律忽略——否则一次误触就能
+/// 让「点一行」变成「反选一行」，看起来像选中模式坏了。
+enum SelectionModifiers {
+    @MainActor
+    static func tap() -> NSEvent.ModifierFlags {
+        (NSApp.currentEvent?.modifierFlags ?? []).intersection([.command, .shift])
+    }
+}

@@ -135,6 +135,35 @@ final class PayloadCache {
         let generation: UInt64
     }
 
+    /// 来源键的稳定目录名：同一（来源身份、条目、是否目录）的解压永远落在
+    /// scratch 下同一个目录。
+    ///
+    /// 拖拽 provider 在创建那一刻（解压还没开始）就要把最终 URL 同步交给
+    /// 访达，能给的只有这个「将来一定落在」的地址；请求真正发起时
+    /// `url(for:)` 会用同一个名字开目录，两边的路径才对得上。
+    /// 用 SHA-256 显式编码而不是 `Hashable`：后者带进程随机种子，
+    /// 虽然临时目录每次启动都会清，也犯不着依赖这个性质。
+    nonisolated static func stableDirectoryName(for key: SourceKey) -> String {
+        var input = Data()
+        func mix(_ value: some FixedWidthInteger) {
+            withUnsafeBytes(of: value.littleEndian) { input.append(contentsOf: $0) }
+        }
+        func mix(_ date: Date) {
+            withUnsafeBytes(of: date.timeIntervalSince1970.bitPattern.littleEndian) {
+                input.append(contentsOf: $0)
+            }
+        }
+        mix(key.identity.device)
+        mix(key.identity.inode)
+        mix(key.identity.size)
+        mix(key.identity.modified)
+        mix(key.identity.changed)
+        input.append(key.identity.fingerprint ?? Data())
+        input.append(Data(key.entry.utf8))
+        input.append(key.isDirectory ? 1 : 0)
+        return SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// 预览/导出缓存：结构化来源键，不再拼字符串
     private var payloadCache: [SourceKey: Cached] = [:]
     /// 同一来源、同一代次正在解压：后来的调用者只排队等结果
@@ -277,6 +306,18 @@ final class PayloadCache {
         return url
     }
 
+    /// 预测一次载荷请求最终交付的位置：纯计算，不做 I/O、不解压。
+    /// 与 `url(for:)` 用同一个稳定目录名，请求发起后解出来的就是这个地址。
+    /// 来源身份缺失（没法证明「还是同一个文件」）时返回 nil——那种来源
+    /// 连交付都不被允许，更不该提前给出落点。
+    func predictedURL(entry: ArchiveEntry, identity: SourceIdentity?) -> URL? {
+        guard let identity else { return nil }
+        let key = SourceKey(identity: identity, entry: entry.path, isDirectory: entry.isDirectory)
+        return scratch
+            .appendingPathComponent(Self.stableDirectoryName(for: key), isDirectory: true)
+            .appendingPathComponent(entry.path)
+    }
+
     /// 缓存与临时目录占用，设置页显示
     func sizeOnDisk() -> Int64 {
         CacheMaintenance.size(of: scratch)
@@ -361,7 +402,22 @@ final class PayloadCache {
         }
         payloadWaiters[pendingKey] = [waiter]
 
-        let destination = freshScratch()
+        let destination: URL
+        if case .identified(let sourceKey) = slot {
+            // 稳定目录名：provider 在请求发起前就把这个地址交给了访达。
+            // 但目录里若有人还攥着文件（丢弃走延迟回收、快速查看还开着），
+            // 就换一个新目录——覆写人家手里的文件会撕裂读到的内容，
+            // 这也是「丢弃后重新请求不得返回旧路径」那条不变式
+            let stable = scratch
+                .appendingPathComponent(Self.stableDirectoryName(for: sourceKey), isDirectory: true)
+            if ScratchUsage.shared.isHeld(stable.path) {
+                destination = freshScratch()
+            } else {
+                destination = freshScratch(stable.lastPathComponent)
+            }
+        } else {
+            destination = freshScratch()
+        }
         // 记下这次解压的目录属于哪个归档：discardPayload 之后索引里看不到它了，
         // 锁定时仍然要能把这份明文退休
         payloadOwners[ScratchUsage.canonical(destination.path)] = archive

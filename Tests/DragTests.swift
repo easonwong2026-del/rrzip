@@ -12,8 +12,11 @@ import UniformTypeIdentifiers
 /// 用户看到的就是「拖出去没反应，也没解压」。
 func runDragTests() {
     testDragOutProvider()
+    testProviderExposesOnlyFileRepresentations()
     testDragBackIntoOwnWindow()
     testDirectoryExport()
+    testFinderURLDataPointsAtExtractedPayload()
+    testDirectoryFileRepresentationKeepsDescendants()
     testDragSourceStaysBound()
     testDragSourceRejectsReplacedFile()
     testLockedArchiveDoesNotDeliverCachedPayload()
@@ -44,32 +47,32 @@ private func testDragOutProvider() {
     let source = work.appendingPathComponent("说明.txt")
     try? Data("hello\n".utf8).write(to: source)
 
-    // 1. 带内部载荷（普通文件）：两种类型都要在
-    let withPayload = EntryDrag.makeProvider(name: "说明.txt",
-                                             payload: Data("p".utf8)) { done in
+    // 1. 知道落点的 provider：两种文件表示都在（访达读 URL 数据，
+    //    loadFileRepresentation 的消费方读 public.item 的文件表示）
+    let withURL = EntryDrag.makeProvider(name: "说明.txt", payloadURL: source) { done in
         done(source, nil)
     }
-    expect(withPayload.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+    expect(withURL.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
            "访达请求的 public.file-url 必须能被满足")
-    expect(withPayload.hasItemConformingToTypeIdentifier(rrzipEntryType.identifier),
-           "暂存条用的内部类型仍在")
-    expect(withPayload.suggestedName == "说明.txt", "建议名与列表一致",
-           "实际 \(withPayload.suggestedName ?? "nil")")
+    expect(withURL.hasItemConformingToTypeIdentifier(UTType.item.identifier),
+           "loadFileRepresentation 的 public.item 文件表示也在")
+    expect(withURL.suggestedName == "说明.txt", "建议名与列表一致",
+           "实际 \(withURL.suggestedName ?? "nil")")
 
-    // 2. 没有内部载荷（目录）：只留文件表示
-    let directory = EntryDrag.makeProvider(name: "照片", payload: nil) { done in
+    // 2. 没有落点（来源身份缺失）：只剩文件表示，拖到访达那边不会给错误地址
+    let noURL = EntryDrag.makeProvider(name: "照片", payloadURL: nil) { done in
         done(nil, ArchiveError.tool("失败"))
     }
-    expect(!directory.hasItemConformingToTypeIdentifier(rrzipEntryType.identifier),
-           "目录不该带内部载荷")
-    expect(directory.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-           "目录也要能拖出")
+    expect(!noURL.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+           "取不到预测落点时不注册 URL 数据")
+    expect(noURL.hasItemConformingToTypeIdentifier(UTType.item.identifier),
+           "文件表示仍然在")
 
     // 3. 真正走一次加载：能拿到文件，名字取自 suggestedName。
     //    注意：loadFileRepresentation 给的临时副本只在回调期间有效，
     //    出了回调就被系统删掉——内容和名字都必须在闭包里取。
     let box = ResultBox()
-    withPayload.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, _ in
+    withURL.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _ in
         box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) })
     }
     expect(waitUntil(5, { box.value != nil }), "拖拽承诺能解析出文件")
@@ -79,28 +82,121 @@ private func testDragOutProvider() {
            "实际 \(box.contents.map { "\($0.count) 字节" } ?? "nil")")
 }
 
+/// provider 里不得有任何内部载荷：以前那份「包\u{1F}条目\u{1F}大小」
+/// 以 `com.rrzip.entry`（conforms to `public.data`）挂在 provider 上，
+/// 真机上访达把它当成文件内容直接落盘（55 字节的路径串）。
+/// 现在断言：注册的类型只有两份文件表示，谁也读不出那串载荷。
+private func testProviderExposesOnlyFileRepresentations() {
+    print("拖拽 · provider 不再对外暴露内部载荷")
+    let work = FileManager.default.temporaryDirectory
+        .appendingPathComponent("rrzip-drag-types-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: work) }
+
+    let payload = Data("/tmp/某归档.zip\u{1F}说明.txt\u{1F}6".utf8)
+    let source = work.appendingPathComponent("说明.txt")
+    try? Data("hello\n".utf8).write(to: source)
+
+    let provider = EntryDrag.makeProvider(name: "说明.txt", payloadURL: source) { done in
+        done(source, nil)
+    }
+    expect(provider.registeredTypeIdentifiers == [UTType.fileURL.identifier, UTType.item.identifier],
+           "对外注册的类型只有两份文件表示",
+           "实际 \(provider.registeredTypeIdentifiers)")
+    expect(!provider.hasItemConformingToTypeIdentifier("com.rrzip.entry"),
+           "暂存条的内部类型不在 provider 上")
+    expect(!provider.hasItemConformingToTypeIdentifier("com.rrzip.entry-drag"),
+           "来源标记不在 provider 上")
+
+    // 旧的那条泄漏路径：以 public.data 兼容的类型读——现在读到的只能是 URL，
+    // 不可能是内部载荷
+    let box = ResultBox()
+    provider.loadDataRepresentation(forTypeIdentifier: "public.data") { data, error in
+        box.set(nil, contents: data, error: error)
+    }
+    expect(waitUntil(5, { box.isFinished }), "public.data 请求有结果")
+    let text = box.contents.flatMap { String(data: $0, encoding: .utf8) }
+    expect(text == nil || text != String(data: payload, encoding: .utf8),
+           "public.data 读不出内部载荷", text ?? "nil")
+    if let data = box.contents, let url = URL(dataRepresentation: data, relativeTo: nil) {
+        expect(url.path == source.path, "能读到的只有载荷的 URL", url.path)
+    }
+}
+
 /// 拖回自己窗口：文件与目录都不能被当成「外部文件」再打开一次。
-///
-/// 目录没有暂存载荷，只能靠独立的来源标记识别——只判断 rrzipEntryType 的话，
-/// 目录会被漏掉，拖回窗口就开始解压然后报「不支持的格式」。
+/// 识别改用进程内登记表：URL 反查——provider 上不再有内部标记。
 private func testDragBackIntoOwnWindow() {
     print("拖拽 · 拖回自身窗口不触发打开")
 
-    let file = EntryDrag.makeProvider(name: "a.txt", payload: Data("p".utf8)) { done in
-        done(nil, nil)
-    }
-    expect(EntryDrag.isInternal(file), "普通文件被识别为应用内拖拽")
+    let work = FileManager.default.temporaryDirectory
+        .appendingPathComponent("rrzip-drag-self-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: work) }
 
-    let folder = EntryDrag.makeProvider(name: "照片", payload: nil) { done in
+    let fileURL = work.appendingPathComponent("a.txt")
+    try? Data("a".utf8).write(to: fileURL)
+
+    let provider = EntryDrag.makeProvider(name: "a.txt", payloadURL: fileURL) { done in
         done(nil, nil)
     }
-    expect(EntryDrag.isInternal(folder), "目录被识别为应用内拖拽")
-    expect(!folder.hasItemConformingToTypeIdentifier(rrzipEntryType.identifier),
-           "目录仍然不带暂存载荷")
+    // 模拟 onDrag 侧的登记与 drop 侧的反查
+    MainActor.assumeIsolated {
+        EntryDrag.beginDrag(EntryDrag.DraggedEntry(archive: URL(fileURLWithPath: "/tmp/a.zip"),
+                                                    path: "a.txt", size: 6),
+                            payloadURL: fileURL)
+    }
+    let dropped = dropSideURL(of: provider)
+    expect(waitUntil(5, { dropped.isFinished }), "drop 侧能从 provider 读回 URL")
+    expect(dropped.value?.path == fileURL.path, "读回的就是载荷 URL",
+           dropped.value?.path ?? "nil")
+    MainActor.assumeIsolated {
+        expect(EntryDrag.draggedEntry(forPayloadAt: dropped.value ?? fileURL)?.path == "a.txt",
+               "普通文件被识别为应用内拖拽")
+    }
+
+    let folderURL = work.appendingPathComponent("照片", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+    let folder = EntryDrag.makeProvider(name: "照片", payloadURL: folderURL) { done in
+        done(nil, nil)
+    }
+    MainActor.assumeIsolated {
+        EntryDrag.beginDrag(EntryDrag.DraggedEntry(archive: URL(fileURLWithPath: "/tmp/b.zip"),
+                                                    path: "照片/", size: 0),
+                            payloadURL: folderURL)
+    }
+    let droppedFolder = dropSideURL(of: folder)
+    expect(waitUntil(5, { droppedFolder.isFinished }), "目录 provider 也能读回 URL")
+    MainActor.assumeIsolated {
+        expect(EntryDrag.draggedEntry(forPayloadAt: droppedFolder.value ?? folderURL)?.path == "照片/",
+               "目录被识别为应用内拖拽（目录没有载荷，也只能靠登记表）")
+    }
+
+    // 新一轮拖拽开始：旧账作废（同一时刻只有一条拖拽会话）
+    MainActor.assumeIsolated {
+        EntryDrag.beginDrag(EntryDrag.DraggedEntry(archive: URL(fileURLWithPath: "/tmp/c.zip"),
+                                                    path: "c.txt", size: 1),
+                            payloadURL: work.appendingPathComponent("c.txt"))
+        expect(EntryDrag.draggedEntry(forPayloadAt: fileURL) == nil,
+               "上一轮会话的登记已被新会话清掉")
+    }
 
     // 外部文件（访达拖进来的）不能被误判成内部拖拽
     let external = NSItemProvider(contentsOf: URL(fileURLWithPath: "/tmp")) ?? NSItemProvider()
-    expect(!EntryDrag.isInternal(external), "外部拖入不被误判")
+    let externalURL = dropSideURL(of: external)
+    expect(waitUntil(5, { externalURL.isFinished }), "外部 provider 也能读出 URL")
+    MainActor.assumeIsolated {
+        expect(EntryDrag.draggedEntry(forPayloadAt: externalURL.value ?? URL(fileURLWithPath: "/tmp")) == nil,
+               "外部拖入不被误判")
+    }
+}
+
+/// 从 provider 读出 URL（drop 侧的识别路径）。回调线程不定，用盒子接。
+private func dropSideURL(of provider: NSItemProvider) -> ResultBox {
+    let box = ResultBox()
+    _ = provider.loadObject(ofClass: URL.self) { value, _ in
+        box.set(value, contents: nil)
+    }
+    return box
 }
 
 /// 跨线程交接用的小盒子：loadFileRepresentation 的回调不一定在主线程
@@ -250,6 +346,156 @@ private func runTool(_ path: String, _ args: [String], cwd: URL) -> Int32 {
     return process.terminationStatus
 }
 
+// MARK: - 访达那套读法（provider 级，不依赖访达）
+
+/// 访达实际读的是 provider 同步交付的 `public.file-url` URL 数据。
+/// 这条断言钉住新设计的关键不变式：**访达拿到的 URL 与解压真正落盘的
+/// 位置是同一个**——以前 URL 数据根本不存在（只有懒加载的文件表示，
+/// 赶不上拖拽会话的解析班车），访达退而读公开载荷才出现 55 字节文件。
+private func testFinderURLDataPointsAtExtractedPayload() {
+    print("拖拽 · 访达读到的 URL 就是解压落点")
+    MainActor.assumeIsolated {
+                let work = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-url-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+
+        let src = work.appendingPathComponent("src", isDirectory: true)
+        try? FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try? Data("hello\n".utf8).write(to: src.appendingPathComponent("说明.txt"))
+        let zip = work.appendingPathComponent("文件.zip")
+        guard runTool("/usr/bin/zip", ["-X", "-q", zip.path, "说明.txt"], cwd: src) == 0 else {
+            expect(false, "测试归档生成成功")
+            return
+        }
+
+        let model = ArchiveModel()
+        model.open(url: zip)
+        guard waitUntil(20, { model.current?.archive == zip }),
+              let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "归档没打开")
+            return
+        }
+
+        let provider = EntryDrag.provider(for: entry, model: model)
+
+        // 1. 访达的读法：public.file-url 的 URL 数据（同步交付）
+        let box = ResultBox()
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+            box.set(nil, contents: data, error: error)
+        }
+        expect(waitUntil(5, { box.isFinished }), "URL 数据能读出")
+        let finderURL = box.contents.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+        expect(finderURL != nil, "URL 数据解析回 URL",
+               "实际 \(box.contents.map { "\($0.count)B" } ?? "nil")")
+        guard let finderURL else { return }
+
+        // 2. 解压落盘：provider 创建时的预热 + loadFileRepresentation 都会触发，
+        //    落点必须与访达拿到的 URL 一致
+        let delivery = ResultBox()
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
+            delivery.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) }, error: error)
+        }
+        expect(waitUntil(20, { delivery.isFinished }), "文件表示能交付")
+
+        expect(waitUntil(20, { FileManager.default.fileExists(atPath: finderURL.path) }),
+               "访达拿到的 URL 上确实有解出来的文件", finderURL.path)
+        let onDisk = FileManager.default.contents(atPath: finderURL.path)
+        expect(onDisk == Data("hello\n".utf8), "那个 URL 的内容就是归档里的字节",
+               "实际 \(onDisk.map { "\($0.count) 字节" } ?? "nil")")
+        expect(delivery.contents == Data("hello\n".utf8),
+               "loadFileRepresentation 交付的内容也是归档字节（不是载荷字符串）",
+               "实际 \(delivery.contents.map { "\($0.count) 字节" } ?? "nil")")
+        expect(delivery.contents != box.contents, "文件表示交付的不是 URL 数据本身")
+    }
+}
+
+/// 目录条目的文件表示：loadFileRepresentation 拿回来的是**目录**，
+/// 后代齐全，显式空目录也保留——这是「目录拖出去什么都没落盘」的直接回归。
+private func testDirectoryFileRepresentationKeepsDescendants() {
+    print("拖拽 · 目录条目的文件表示")
+        let work = FileManager.default.temporaryDirectory
+        .appendingPathComponent("rrzip-drag-dirrep-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: work) }
+
+    let src = work.appendingPathComponent("src", isDirectory: true)
+    try? FileManager.default.createDirectory(at: src.appendingPathComponent("photos/nested"), withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: src.appendingPathComponent("empty"), withIntermediateDirectories: true)
+    try? Data("A".utf8).write(to: src.appendingPathComponent("photos/a.jpg"))
+    try? Data("C".utf8).write(to: src.appendingPathComponent("photos/nested/c.txt"))
+    // 显式目录记录（photos/ 与 empty/ 都有自己的条目）
+    let zip = work.appendingPathComponent("dirs.zip")
+    guard runTool("/usr/bin/zip", ["-X", "-q", "-r", zip.path, "photos", "empty"], cwd: src) == 0 else {
+        expect(false, "目录测试归档生成成功")
+        return
+        }
+
+    MainActor.assumeIsolated {
+        let model = ArchiveModel()
+        model.open(url: zip)
+        guard waitUntil(20, { model.current?.archive == zip }) else {
+            expect(false, "目录归档没打开")
+            return
+        }
+
+        @MainActor func check(_ entry: ArchiveEntry, label: String, descendants: [String]) {
+            let provider = EntryDrag.provider(for: entry, model: model)
+            // 访达读的 URL：也得是目录，后代齐全
+            let urlBox = ResultBox()
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                urlBox.set(nil, contents: data)
+            }
+            expect(waitUntil(5, { urlBox.isFinished }), "\(label)：URL 数据能读出")
+            let url = urlBox.contents.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            expect(url != nil, "\(label)：URL 数据解析回目录地址")
+            if let url {
+                expect(waitUntil(20, { FileManager.default.fileExists(atPath: url.path) }),
+                       "\(label)：预热解压把目录落到了访达拿到的地址上")
+                for child in descendants {
+                    expect(FileManager.default.fileExists(atPath: url.appendingPathComponent(child).path),
+                           "\(label)：\(child) 在访达会拷到的目录里")
+                }
+            }
+
+            // loadFileRepresentation 的交付：临时副本在回调里才算数。
+            // 内容格式：首行 D（目录）/ F（文件），其后每行一个后代
+            let box = ResultBox()
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { delivered, _ in
+                if let delivered {
+                    var isDir: ObjCBool = false
+                    let sawDir = FileManager.default.fileExists(atPath: delivered.path, isDirectory: &isDir) && isDir.boolValue
+                    var children: [String] = []
+                    if let walker = FileManager.default.enumerator(atPath: delivered.path) {
+                        while let child = walker.nextObject() as? String { children.append(child) }
+                    }
+                    let text = (sawDir ? "D" : "F") + "\n" + children.joined(separator: "\n")
+                    box.set(delivered, contents: Data(text.utf8))
+                } else {
+                    box.set(nil, contents: nil)
+                }
+            }
+            expect(waitUntil(20, { box.isFinished }), "\(label)：文件表示能交付")
+            let listed = box.contents.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            expect(listed.hasPrefix("D\n"), "\(label)：交付的是目录，不是文件", listed)
+            for child in descendants {
+                expect(listed.contains(child), "\(label)：交付目录里有 \(child)", listed)
+            }
+        }
+
+        guard let photos = model.entries(at: "").first(where: { $0.name == "photos" && $0.isDirectory }) else {
+            expect(false, "列表里没有 photos 目录")
+            return
+        }
+        check(photos, label: "目录", descendants: ["a.jpg", "nested/c.txt"])
+
+        guard let empty = model.entries(at: "").first(where: { $0.name == "empty" && $0.isDirectory }) else {
+            expect(false, "列表里没有显式空目录 empty")
+            return
+        }
+        check(empty, label: "显式空目录", descendants: [])
+    }
+}
+
 // MARK: - 延迟请求的来源绑定
 
 /// 接收端可能在很久之后才来要文件。那会儿窗口里可能已经换了另一个归档，
@@ -285,9 +531,16 @@ private func testDragSourceStaysBound() {
             return
         }
         let provider = EntryDrag.provider(for: entryA, model: model)
-        expect(EntryDrag.isInternal(provider), "拖拽 provider 带内部标记")
-        expect(provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-               "访达要的 public.file-url 仍然挂着")
+        // 内部拖拽的识别改走登记表：URL 能反查出登记的条目
+        let selfURL = dropSideURL(of: provider)
+        expect(waitUntil(5, { selfURL.isFinished }), "拖拽 provider 的 URL 能读出")
+        MainActor.assumeIsolated {
+            expect(EntryDrag.draggedEntry(forPayloadAt: selfURL.value
+                        ?? URL(fileURLWithPath: "/nonexistent"))?.archive == aZip,
+                   "拖拽 provider 登记了来源条目")
+        }
+        expect(provider.hasItemConformingToTypeIdentifier(UTType.item.identifier),
+               "loadFileRepresentation 消费方要的 public.item 文件表示仍然挂着")
 
         // 切到 B：条目路径与名字都一样，内容不一样
         model.open(url: bZip)
@@ -299,7 +552,7 @@ private func testDragSourceStaysBound() {
         expect(entryB.path == entryA.path, "两个包的条目路径相同（同路径不同内容）")
 
         let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                     error: error)
         }
@@ -312,7 +565,7 @@ private func testDragSourceStaysBound() {
         let stale = EntryDrag.provider(for: entryB, model: model)
         model.closeWindow()
         let staleBox = ResultBox()
-        stale.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        stale.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             staleBox.set(url, contents: nil, error: error)
         }
         expect(waitUntil(20, { staleBox.isFinished }), "来源失效后回调仍然会来")
@@ -389,7 +642,7 @@ private func testLockedArchiveDoesNotDeliverCachedPayload() {
 
         // 3. 旧 provider 再来要：必须失败，不得交付任何明文
         let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             box.set(url, contents: nil, error: error)
         }
         expect(waitUntil(20, { box.isFinished }), "锁定后旧 provider 的回调仍然会来")
@@ -568,7 +821,7 @@ private func testDragSourceRejectsReplacedFile() {
                "size \(replacedSize ?? -1), mtime \(replacedModified.map { "\($0)" } ?? "nil")")
 
         let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                     error: error)
         }
@@ -646,7 +899,7 @@ private func testLockedArchiveStaysLockedUntilPasswordVerified() {
         expect(model.isPayloadLocked(secret), "输错密码后锁定状态没有被解除")
 
         let lockedBox = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             lockedBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                           error: error)
         }
@@ -668,7 +921,7 @@ private func testLockedArchiveStaysLockedUntilPasswordVerified() {
         expect(!model.isPayloadLocked(secret), "密码验证通过后才解除锁定")
 
         let staleBox = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             staleBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                          error: error)
         }
@@ -684,7 +937,7 @@ private func testLockedArchiveStaysLockedUntilPasswordVerified() {
         }
         let fresh = EntryDrag.provider(for: current, model: model)
         let freshBox = ResultBox()
-        fresh.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        fresh.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             freshBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                          error: error)
         }
@@ -811,7 +1064,7 @@ private func testPayloadCacheKeyedBySourceIdentity() {
         try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
 
         let staleBox = ResultBox()
-        providerA.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        providerA.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             staleBox.set(url, contents: nil, error: error)
         }
         expect(waitUntil(20, { staleBox.isFinished }), "旧 provider 的回调来了")
@@ -882,7 +1135,7 @@ private func testInPlaceOverwriteInvalidatesSource() {
         expect(before?.modified != after?.modified, "mtime 已经变了")
 
         let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                     error: error)
         }
@@ -945,7 +1198,7 @@ private func testStaleFrameProviderDoesNotDeliverReplacedArchive() {
         // 第一次从这份旧列表创建 provider 并让访达来要文件：必须明确失败
         let provider = EntryDrag.provider(for: entry, model: model)
         let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                     error: error)
         }
@@ -1019,7 +1272,7 @@ private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
         expect(before?.fingerprint != after?.fingerprint, "采样指纹也变了")
 
         let box = ResultBox()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                     error: error)
         }
@@ -1040,7 +1293,7 @@ private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
         }
         let fresh = EntryDrag.provider(for: reopened, model: model)
         let freshBox = ResultBox()
-        fresh.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+        fresh.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
             freshBox.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                          error: error)
         }
@@ -1598,7 +1851,7 @@ private func testLockDuringReloadKeepsArchiveLocked() {
         }
         let box = ResultBox()
         EntryDrag.provider(for: entry, model: model)
-            .loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            .loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
                 box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                         error: error)
             }
@@ -1648,7 +1901,7 @@ private func testLockBeforeFirstAwaitKeepsArchiveLocked() {
         }
         let box = ResultBox()
         EntryDrag.provider(for: entry, model: model)
-            .loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            .loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, error in
                 box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
                         error: error)
             }

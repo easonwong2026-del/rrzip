@@ -230,14 +230,15 @@ struct ContentView: View {
         Task { @MainActor in
             var urls: [URL] = []
             for provider in providers {
-                // 从列表往自己窗口里拖条目：这是应用内拖拽，别当成外部文件去打开
-                if EntryDrag.isInternal(provider) { continue }
                 let url: URL? = await withCheckedContinuation { continuation in
                     _ = provider.loadObject(ofClass: URL.self) { value, _ in
                         continuation.resume(returning: value)
                     }
                 }
-                if let url { urls.append(url) }
+                // 从列表往自己窗口里拖条目：这是应用内拖拽，别当成外部文件去打开。
+                // 识别靠 URL 反查拖拽登记表：内部拖拽的 URL 指向自己的暂存载荷
+                guard let url, EntryDrag.draggedEntry(forPayloadAt: url) == nil else { continue }
+                urls.append(url)
             }
             if urls.count > 1 {
                 model.batchRequest = BatchRequest(urls: urls, mode: .extract)

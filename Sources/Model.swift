@@ -1231,6 +1231,12 @@ final class ArchiveModel {
         )
     }
 
+    /// 预测拖拽载荷的落点（纯计算，不解压）。provider 创建那一刻要把这个
+    /// URL 同步交给访达，而解压要到请求真正发起才开始。
+    func predictedPayloadURL(for entry: ArchiveEntry, source: PayloadSource) -> URL? {
+        payloads.predictedURL(entry: entry, identity: source.identity)
+    }
+
     /// 按固定来源导出：切包、同路径换包、锁过又解锁都会明确失败。
     func payloadURL(for entry: ArchiveEntry, source: PayloadSource,
                     completion: @escaping (URL?, PayloadCache.Failure?) -> Void) {

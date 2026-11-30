@@ -278,14 +278,15 @@ struct HomeView: View {
         Task { @MainActor in
             var urls: [URL] = []
             for provider in providers {
-                // 列表里拖出来的条目不算外部文件：别拿临时副本去压一层
-                if EntryDrag.isInternal(provider) { continue }
                 let url: URL? = await withCheckedContinuation { continuation in
                     _ = provider.loadObject(ofClass: URL.self) { value, _ in
                         continuation.resume(returning: value)
                     }
                 }
-                if let url { urls.append(url) }
+                // 列表里拖出来的条目不算外部文件：别拿临时副本去压一层。
+                // 识别靠 URL 反查拖拽登记表（载荷不再挂在 provider 上）
+                guard let url, EntryDrag.draggedEntry(forPayloadAt: url) == nil else { continue }
+                urls.append(url)
             }
             guard !urls.isEmpty else { return }
             // 拖进来的是压缩包就打开它，别把 zip 再压一层
