@@ -605,6 +605,19 @@ enum SevenZip {
     private static let percentRegex = try? NSRegularExpression(pattern: #"(\d{1,3})%"#)
     private static let diagnosticBufferLimit = 65_536
 
+    /// 测试用：最近启动过的 7zz 参数（按顺序，只留最后 64 次）。用来证明拦截发生在
+    /// **启动 7zz 之前**。正式路径上只是一个有界的小记录，不影响任何行为。
+    nonisolated(unsafe) private static var testingLaunches: [[String]] = []
+    private static let testingLock = NSLock()
+    static var launchLog: [[String]] {
+        testingLock.lock(); defer { testingLock.unlock() }
+        return testingLaunches
+    }
+    static func clearLaunchLog() {
+        testingLock.lock(); defer { testingLock.unlock() }
+        testingLaunches = []
+    }
+
     @discardableResult
     static func run(_ args: [String], cwd: URL? = nil,
                     jobID: UUID? = nil,
@@ -622,6 +635,10 @@ enum SevenZip {
         }
         process.arguments = fullArgs
         if let cwd { process.currentDirectoryURL = cwd }
+        testingLock.lock()
+        testingLaunches.append(fullArgs)
+        if testingLaunches.count > 64 { testingLaunches.removeFirst(testingLaunches.count - 64) }
+        testingLock.unlock()
 
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = "en_US.UTF-8"
@@ -873,7 +890,8 @@ enum SevenZip {
 
     /// 不同目录下的同名项：7-Zip 会拒绝，提前给可读的提示。
     /// 同一目录不可能有两个同名文件，所以冲突必然来自跨目录多选。
-    private static func ensureUniqueNames(_ items: [URL]) throws {
+    /// `create` 与 `add` 共用，原地添加的预检（`InPlaceAddPreflight`）也走这里。
+    static func ensureUniqueNames(_ items: [URL]) throws {
         var seen: [String: URL] = [:]
         for item in items {
             let key = item.lastPathComponent.lowercased()
@@ -891,20 +909,78 @@ enum SevenZip {
 
     // MARK: - 原地编辑
 
+    /// 已有包的加密状态：哪些条目是加密的（路径与大小，验密码时挑最小的）、头是否加密。
+    private struct EncryptionProbe {
+        var encryptedEntries: [(path: String, size: Int64)] = []
+        var encryptedHeader = false
+    }
+
     /// 把文件加入归档。`prefix` 非空时放进对应子目录。
     /// 7-Zip 只保留文件基名，所以要落进子目录得先铺一层符号链接再以相对路径写入，
     /// 这样既不改目标内容，也不用复制大文件。
-    static func add(_ archive: URL, items: [URL], prefix: String = "", password: String? = nil) throws {
+    ///
+    /// 加密参数按已有包的实际状态补齐，只能比原来强、不能比原来弱：
+    /// - 带密码写入 ZIP 时显式 `-mem=AES256`：新条目不会被降级成 ZipCrypto；
+    /// - 7z 的头原本就加密时显式 `-mhe=on`：不把它降级成明文头。原本就是明文头的
+    ///   7z 不加——那会把包的属性改掉，不是用户要的；
+    /// - 已有包里有加密条目而没给密码：**拒绝写入**。实测 7zz 不会替你拦：加密 ZIP
+    ///   里 `a` 不带 `-p` 会把新文件以明文混进去，之后不用密码就能解出它；
+    /// - 给了密码时先验一次：头加密的包用密码列一遍目录，否则拿最小的一个加密条目 `t` 一次。
+    ///   ZIP 的中央目录不加密，密码错了 7zz 照样 exit 0 并写出「两套密码」的畸形包；
+    ///   验不过抛 `needsPassword`，原包不动。
+    ///
+    /// `formatType`（"zip" / "7z"）给改过名的包显式指定类型，防 7zz 误判。
+    /// 没有后缀的已有归档 7zz 根本不能原地更新（`a` 会另建一个 `.7z`，实测 26.05）：
+    /// 门禁先拦，这里再兜一层，CLI 直接调也踩不到。
+    static func add(_ archive: URL, items: [URL], prefix: String = "", password: String? = nil,
+                    formatType: String? = nil) throws {
         guard !items.isEmpty else { return }
-        var base = ["a", "-y"]
-        if let password, !password.isEmpty { base.append("-p\(password)") }
-
+        try ensureUniqueNames(items)
         try ArchivePathGuard.validateRelative(prefix, allowEmpty: true)
+        if let formatType, !["zip", "7z"].contains(formatType) {
+            throw ArchiveError.unsupported(formatType)
+        }
+        let format = formatType ?? FormatDetector.detect(archive)?.format.sevenZipType
+        let secret = password.flatMap { $0.isEmpty ? nil : $0 }
+        if FileManager.default.fileExists(atPath: archive.path), archive.pathExtension.isEmpty {
+            throw ArchiveError.tool("7-Zip 只能原地更新带后缀的归档，\(archive.lastPathComponent) 没有后缀。\n请先改成 .zip 或 .7z 再添加文件。")
+        }
 
+        var base = ["a", "-y"]
+        if let formatType { base.append("-t\(formatType)") }
+
+        // 已有的包先问 7zz：有没有加密条目、头是不是加密的（一次 l，不解内容）
+        var encryptedHeader = false
+        if FileManager.default.fileExists(atPath: archive.path) {
+            let probe = try probeEncryption(of: archive)
+            encryptedHeader = probe.encryptedHeader
+            if probe.encryptedHeader || !probe.encryptedEntries.isEmpty {
+                guard let secret else {
+                    throw ArchiveError.tool("该压缩包包含加密文件，当前未解锁。请先解压或通过密码解锁后再编辑。")
+                }
+                try verifyPassword(secret, for: archive, probe: probe)
+            }
+        } else if secret != nil, format == "7z" {
+            encryptedHeader = true     // 新包与 create 对齐
+        }
+        if let secret {
+            base.append("-p\(secret)")
+            if format == "zip" { base.append("-mem=AES256") }
+            if encryptedHeader { base.append("-mhe=on") }
+        }
+
+        // 写入阶段再报加密错误（理论上验过密码就不会）：同样说成 needsPassword，不吐英文原文
+        func launch(_ listFile: URL, cwd: URL?) throws {
+            do {
+                try run(base + listTail(archive, listFile: listFile), cwd: cwd, captureOutput: false)
+            } catch let ArchiveError.tool(message) where looksEncrypted(message, archive: archive) {
+                throw ArchiveError.needsPassword
+            }
+        }
         if prefix.isEmpty {
             let listFile = try ArchivePathGuard.writeListFile(items.map(\.path))
             defer { try? FileManager.default.removeItem(at: listFile) }
-            try run(base + listTail(archive, listFile: listFile), captureOutput: false)
+            try launch(listFile, cwd: nil)
             return
         }
 
@@ -926,7 +1002,67 @@ enum SevenZip {
         }
         let listFile = try ArchivePathGuard.writeListFile(relatives)
         defer { try? FileManager.default.removeItem(at: listFile) }
-        try run(base + listTail(archive, listFile: listFile), cwd: staging, captureOutput: false)
+        try launch(listFile, cwd: staging)
+    }
+
+    /// 已有包的加密状态：`7zz l -slt -ba -p`（空密码，绝不交互）。
+    /// 列得出来 → 头没加密，逐条看 `Encrypted = +`；报加密错误 → 头是加密的（只有 7z 会）。
+    /// 只读目录不解内容，多大的包都快。
+    private static func probeEncryption(of archive: URL) throws -> EncryptionProbe {
+        let raw: String
+        do {
+            raw = try run(["l", "-slt", "-ba", "-p", "--", archive.path], includeStdoutOnError: true)
+        } catch let ArchiveError.tool(message) where looksEncrypted(message, archive: archive) {
+            return EncryptionProbe(encryptedEntries: [], encryptedHeader: true)
+        }
+        var probe = EncryptionProbe()
+        var path: String?
+        var size: Int64 = 0
+        var encrypted = false
+        func flush() {
+            if encrypted, let path { probe.encryptedEntries.append((path, size)) }
+            path = nil
+            size = 0
+            encrypted = false
+        }
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+            guard let range = line.range(of: " = ") else { continue }
+            let key = String(line[line.startIndex..<range.lowerBound])
+            let value = String(line[range.upperBound...])
+            switch key {
+            case "Path": flush(); path = value
+            case "Size": size = Int64(value) ?? 0
+            case "Encrypted": encrypted = value == "+"
+            default: break
+            }
+        }
+        flush()
+        return probe
+    }
+
+    /// 先验密码，验不过就不写。头加密的包：拿密码列一遍目录（只解头，不解内容）；
+    /// 否则用最小的一个加密条目 `t` 一次，CRC 过了才算对。
+    /// 密码不对时 7zz 报 Wrong password / Cannot open encrypted archive / Data Error in encrypted
+    /// file，都映射成 needsPassword。
+    private static func verifyPassword(_ password: String, for archive: URL,
+                                       probe: EncryptionProbe) throws {
+        if probe.encryptedHeader {
+            do {
+                _ = try run(["l", "-slt", "-ba", "-p\(password)", "--", archive.path], captureOutput: false)
+            } catch let ArchiveError.tool(message) where looksEncrypted(message, archive: archive) {
+                throw ArchiveError.needsPassword
+            }
+            return
+        }
+        guard let smallest = probe.encryptedEntries.min(by: { ($0.size, $0.path) < ($1.size, $1.path) }) else { return }
+        let listFile = try ArchivePathGuard.writeListFile([smallest.path])
+        defer { try? FileManager.default.removeItem(at: listFile) }
+        do {
+            try run(["t", "-y", "-p\(password)"] + listTail(archive, listFile: listFile),
+                    captureOutput: false, includeStdoutOnError: true)
+        } catch let ArchiveError.tool(message) where looksEncrypted(message, archive: archive) {
+            throw ArchiveError.needsPassword
+        }
     }
 
     /// 从归档里删除条目（路径是包内路径，目录要带结尾斜杠）

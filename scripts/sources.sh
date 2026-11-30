@@ -51,6 +51,8 @@ APP_ONLY=(
     Sources/EntryDrag.swift
     # 拖拽源端（标记行 + 事件监视器），编译进测试保证与模型对得上
     Sources/EntryDragSource.swift
+    # 原地添加的门禁与预检：纯逻辑，测试直接构造输入逐条断言
+    Sources/InPlaceAdd.swift
 )
 
 # 访达扩展的菜单判定
