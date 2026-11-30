@@ -5,7 +5,19 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 FIX=$(mktemp -d)
-trap 'rm -rf "$FIX"' EXIT
+# 清理失败不能改写测试结果：Finder 在测试期间生成的 .DS_Store 会让 rm -rf 报
+# "Directory not empty"，trap 的退出码会顶掉真正的结果（CI 上已复现）。
+cleanup() {
+    status=$?
+    for _ in 1 2 3; do
+        rm -rf "$FIX" 2>/dev/null || true
+        [ ! -e "$FIX" ] && break
+        find "$FIX" -name '.DS_Store' -delete 2>/dev/null || true
+        chmod -R u+w "$FIX" 2>/dev/null || true
+    done
+    exit "$status"
+}
+trap cleanup EXIT
 
 source "$ROOT/scripts/sources.sh"
 
