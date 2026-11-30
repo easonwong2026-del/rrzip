@@ -40,6 +40,7 @@ func runDragTests() {
     testRejectedLoadDoesNotKeepPassword()
     testLockDuringReloadKeepsArchiveLocked()
     testLockBeforeFirstAwaitKeepsArchiveLocked()
+    testEndDragDelaysTokenInvalidation()
 }
 
 // MARK: - 测试脚手架
@@ -2227,5 +2228,37 @@ private func testLockBeforeFirstAwaitKeepsArchiveLocked() {
             return
         }
         expectFulfillFails(drag.promise, "早期锁定后的承诺")
+    }
+}
+
+/// 结束回调不能抢在排队的 drop 之前清令牌。
+///
+/// AppKit 在同一次 mouseUp 里先回调 `onDrop`（只是入队一个 MainActor Task）
+/// 再回调 `draggingSession(_:endedAt:)`。以前 endedAt 同步清账，排队的暂存 drop
+/// 查表时令牌已经没了，应用内拖进暂存条静默无效（drop 还已经 return true）。
+private func testEndDragDelaysTokenInvalidation() {
+    print("拖拽 · 结束回调不抢在排队的 drop 之前清令牌")
+    MainActor.assumeIsolated {
+        guard let (model, _, entry, _) = openHelloZip(label: "延后作废会话"),
+              let source = model.makePayloadSource() else {
+            expect(false, "延后作废用例的归档打开失败")
+            return
+        }
+        let token = EntryDrag.beginDrag(
+            EntryDrag.DraggedEntry(archive: source.frame.archive, path: entry.path, size: entry.size)
+        )
+        expect(EntryDrag.activeTokenCount == 1, "拖拽开始时登记了令牌")
+
+        // 模拟 AppKit 的时序：onDrop 先入队，endedAt 紧接着同步执行
+        EntryDrag.endDrag(token, after: 0.4)
+        expect(EntryDrag.activeTokenCount == 1, "结束回调之后令牌仍然有效（留给已排队的 drop）")
+
+        var stashed = false
+        Task { @MainActor in
+            await EntryDrag.receiveStashDrop([tokenProvider(token)], model: model)
+            stashed = model.stash.contains { $0.path == entry.path }
+        }
+        expect(waitUntil(5, { stashed }), "排队的暂存 drop 仍能按令牌登记")
+        expect(waitUntil(5, { EntryDrag.activeTokenCount == 0 }), "延后窗口过去后令牌作废")
     }
 }

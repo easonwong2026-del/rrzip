@@ -71,6 +71,21 @@ enum EntryDrag {
         registry[token] = nil
     }
 
+    /// 拖拽结束后**延后**作废令牌。
+    ///
+    /// 原因：drop 侧取令牌是异步的（SwiftUI `onDrop` 只是入队一个 MainActor Task），
+    /// 而 AppKit 在同一次 mouseUp 里**先**回调 `onDrop`、**后**回调
+    /// `draggingSession(_:endedAt:)`。要是这里同步清账，排队的 drop 跑到查表时
+    /// 令牌已经没了——应用内拖进暂存条会静默无效（drop 还已经 return true）。
+    /// 留一个短窗口给已排队的 drop 读完，之后仍由 TTL 与下一次 beginDrag 兜底。
+    @MainActor static func endDrag(_ token: String, after delay: TimeInterval) {
+        guard delay > 0 else { return endDrag(token) }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            registry[token] = nil
+        }
+    }
+
     /// 登记表里还有几条活令牌（测试与诊断用）。
     @MainActor static var activeTokenCount: Int {
         purgeExpired()

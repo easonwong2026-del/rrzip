@@ -149,10 +149,14 @@ final class EntryDragController: NSObject, NSDraggingSource {
         EntryDrag.writeToken(token, to: session.draggingPasteboard)
     }
 
-    /// 会话结束（完成、取消、失败）：令牌作废，之后拿它来的 drop 一律算外部。
+    /// 会话结束（完成、取消、失败）：令牌延后作废。
+    ///
+    /// 不能同步清：AppKit 在同一次 mouseUp 里先回调 `onDrop`（它只是入队一个
+    /// MainActor Task）再回调这里，同步清账会让应用内的 drop 查表时刚好落空。
+    /// 留 2 秒给已排队的 drop 读完，仍然由 TTL 与下一次 beginDrag 整表重置兜底。
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint,
                          operation: NSDragOperation) {
-        if let token { EntryDrag.endDrag(token) }
+        if let token { EntryDrag.endDrag(token, after: 2) }
         token = nil
     }
 
