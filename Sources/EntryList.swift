@@ -507,20 +507,14 @@ extension ContentView {
                     .frame(height: 2)
             }
         }
-        .onDrop(of: [rrzipEntryType], isTargeted: $stashTargeted) { providers in
-            for provider in providers {
-                _ = provider.loadDataRepresentation(forTypeIdentifier: rrzipEntryType.identifier) { data, _ in
-                    guard let data,
-                          let text = String(data: data, encoding: .utf8) else { return }
-                    let parts = text.components(separatedBy: "\u{1F}")
-                    guard parts.count == 3 else { return }
-                    let archive = URL(fileURLWithPath: parts[0])
-                    let path = parts[1]
-                    let size = Int64(parts[2]) ?? 0
-                    Task { @MainActor in
-                        model.addToStash(archive: archive, path: path, size: size)
-                    }
-                }
+        // 暂存条只收自己的条目拖拽：按拖拽暂存板上的一次性令牌识别，
+        // 不读文件 URL、不兑现文件承诺——所以进暂存永远不解压。
+        // 外部文件（访达拖进来的）不匹配这个类型，落到窗口整体的拖入处理上。
+        .onDrop(of: EntryDrag.stashDropTypes, isTargeted: $stashTargeted) { providers in
+            // 没有令牌的 provider（外部文件）不接：别像上一版那样 return true 把它吞掉
+            guard EntryDrag.stashAccepts(providers) else { return false }
+            Task { @MainActor in
+                await EntryDrag.receiveStashDrop(providers, model: model)
             }
             return true
         }
@@ -744,10 +738,11 @@ struct EntryRow: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.activate(entry) }
         .onTapGesture {
-            model.select(entry, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+            model.select(entry, modifiers: SelectionModifiers.tap())
             takeKeyboardFocus(model)
         }
-        .onDrag { EntryDrag.provider(for: entry, model: model) }
+        // 拖出改成文件承诺（EntryDragSource + 监视器）：SwiftUI 的 .onDrag 给不了承诺语义
+        .overlay { EntryDragSource(entry: entry, model: model) }
         .onHover { inside in
             hovering = inside
             if inside { hover.begin(entry, model: model) } else { hover.end() }
@@ -818,7 +813,7 @@ struct ColumnRow: View {
             row
                 .onTapGesture(count: 2) { model.activate(entry) }
                 .onTapGesture {
-                    model.select(entry, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+                    model.select(entry, modifiers: SelectionModifiers.tap())
                     takeKeyboardFocus(model)
                 }
         }
@@ -849,7 +844,8 @@ struct ColumnRow: View {
         )
         .padding(.horizontal, 5)
         .contentShape(Rectangle())
-        .onDrag { EntryDrag.provider(for: entry, model: model) }
+        // 拖出改成文件承诺（EntryDragSource + 监视器）：SwiftUI 的 .onDrag 给不了承诺语义
+        .overlay { EntryDragSource(entry: entry, model: model) }
         .onHover { inside in
             hovering = inside
             if inside { hover.begin(entry, model: model) } else { hover.end() }
@@ -910,10 +906,11 @@ struct IconTile: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.activate(entry) }
         .onTapGesture {
-            model.select(entry, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+            model.select(entry, modifiers: SelectionModifiers.tap())
             takeKeyboardFocus(model)
         }
-        .onDrag { EntryDrag.provider(for: entry, model: model) }
+        // 拖出改成文件承诺（EntryDragSource + 监视器）：SwiftUI 的 .onDrag 给不了承诺语义
+        .overlay { EntryDragSource(entry: entry, model: model) }
         .onHover { inside in
             hovering = inside
             if inside { hover.begin(entry, model: model) } else { hover.end() }
@@ -928,3 +925,15 @@ struct IconTile: View {
     }
 }
 
+/// 行点击时的修饰键。
+///
+/// 直接读 `NSApp.currentEvent?.modifierFlags` 有两个坑：SwiftUI 的 tap 回调里这个
+/// 值可能是上一个残留事件；而且它带着 `.capsLock` / `.function` / `.numericPad`
+/// 之类的无关位。只保留选中真正用到的 ⌘ 与 ⇧，其余一律忽略——否则一次误触就能
+/// 让「点一行」变成「反选一行」，看起来像选中模式坏了。
+enum SelectionModifiers {
+    @MainActor
+    static func tap() -> NSEvent.ModifierFlags {
+        (NSApp.currentEvent?.modifierFlags ?? []).intersection([.command, .shift])
+    }
+}

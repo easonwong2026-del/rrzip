@@ -93,6 +93,10 @@ final class ArchiveModel {
         /// 打开时记下的大小与修改时间，避免每次渲染都读磁盘
         var archiveSize: Int64?
         var archiveModified: Date?
+        /// 列表产生那一刻的文件身份：拖拽来源的「期望版本」。
+        /// 这份列表是当时那个文件版本解出来的，交付也只能仍然从它来；
+        /// 同路径换成另一个包之后，旧列表创建的 provider 靠它认出「来源已更换」。
+        var expectedIdentity: PayloadCache.SourceIdentity?
         /// 当前所在目录在包内的前缀，根目录是空串
         var prefix: String = ""
         /// 面包屑显示的名字：根是包名，进入子目录后是目录名
@@ -159,6 +163,11 @@ final class ArchiveModel {
     func setArchiveEditing(_ editing: Bool) { isLoading = editing }
     var status: String = "拖入一个压缩包，或按 ⌘O 打开"
     var errorMessage: String?
+
+    /// 仅测试注入：列表刚完成、核对期望版本之前调用一次。正式路径上永远是 nil。
+    var testingAfterListing: (@MainActor () -> Void)?
+    /// 仅测试注入：列表开始之前（第一个 await 之前）调用一次。正式路径上永远是 nil。
+    var testingBeforeListing: (@MainActor () -> Void)?
     /// 一次性浮条提示：不打断操作，3 秒后自动消失。
     /// 用于「另有 N 个压缩包未打开」这类需要告知但不需要弹窗的情况。
     var notice: String?
@@ -355,6 +364,7 @@ final class ArchiveModel {
                                engine: root.engine, detection: root.detection,
                                archiveSize: root.archiveSize,
                                archiveModified: root.archiveModified,
+                               expectedIdentity: root.expectedIdentity,
                                prefix: accumulated))
         }
         trail = stack
@@ -367,6 +377,7 @@ final class ArchiveModel {
                          detection: frame.detection,
                          archiveSize: frame.archiveSize,
                          archiveModified: frame.archiveModified,
+                         expectedIdentity: frame.expectedIdentity,
                          prefix: entry.path)
         trail.append(next)
         selection = []
@@ -633,7 +644,18 @@ final class ArchiveModel {
         defer { ScratchUsage.shared.release(url) }
 
         var passphrase = passwords[url.path]
+        // 载荷锁定代次必须与读密码在同一段主 Actor 同步代码里快照：
+        // 放到第一个 await 之后就不算数了——await 期间用户可以按下锁定，
+        // 那样快照到的是锁定之后的代次，拿它批准提交刚读到的旧密码正好反了。
+        let lockGenerationBeforeLoad = payloads.generation(for: url)
         let detection = FormatDetector.detect(url)
+        testingBeforeListing?()
+        // 列表之前的文件版本。列表解出来的条目必须对应「读出它的那个文件」：
+        // 只取列表之后的身份，会漏掉「列表 → 取身份」之间被换包的窗口，
+        // 结果 Frame 同时持有 A 的条目和 B 的身份，拖出去的就是 B 的字节。
+        let versionBeforeListing = await Task.detached {
+            PayloadCache.SourceIdentity.capture(url)
+        }.value
         var listing: (entries: [ArchiveEntry], engine: ArchiveEngine)?
         while generation == loadGeneration, !Task.isCancelled {
             do {
@@ -666,21 +688,48 @@ final class ArchiveModel {
             return
         }
 
-        if let passphrase {
+        // 列表产生时的文件身份在这里一次取全（设备号 / inode / 大小 / mtime /
+        // ctime / 采样指纹）：它就是拖拽来源的「期望版本」。列表解出来之后
+        // 同路径换包或原地覆盖，靠它对得出来；顺便把大小与修改时间带给详情栏
+        testingAfterListing?()
+        let identity = await Task.detached {
+            PayloadCache.SourceIdentity.capture(url)
+        }.value
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        // 列表前后必须是同一个文件版本，否则这份列表讲的是 A、文件已经是 B：
+        // 继续打开会让「A 的条目 + B 的身份」同时挂在同一个 Frame 上。
+        switch (versionBeforeListing, identity) {
+        case let (before?, after?) where before != after:
+            isLoading = false
+            status = "读取失败"
+            errorMessage = "归档在读取期间被修改，请重新打开"
+            return
+        case (nil, nil):
+            break   // 连身份都取不到：允许浏览，但拖拽会因缺少期望版本而被拒
+        case (.some, .none), (.none, .some):
+            isLoading = false
+            status = "读取失败"
+            errorMessage = "归档在读取期间被修改，请重新打开"
+            return
+        default:
+            break
+        }
+        // 密码与解锁状态只在两个条件同时成立时提交：列表仍是这个文件版本，
+        // 且这次加载期间没有被锁定（代次未变）。否则那份密码已经过期，
+        // 写回去等于让一次锁定失效——旧 provider 又能解出明文。
+        if let passphrase, payloads.generation(for: url) == lockGenerationBeforeLoad {
             passwords[url.path] = passphrase
             stashStore.remember(passphrase, for: url)
             unlocked.insert(url.path)
+            // 重新拿到密钥，之前因锁定被作废的请求可以再解压了
+            payloads.unlock(url)
         }
-        let attrs = await Task.detached {
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            return (values?.fileSize.map(Int64.init), values?.contentModificationDate)
-        }.value
-        guard generation == loadGeneration, !Task.isCancelled else { return }
         let frame = Frame(
             archive: url, entries: entries, engine: engine, detection: detection,
             isNested: !resetTrail,
-            archiveSize: attrs.0,
-            archiveModified: attrs.1
+            archiveSize: identity?.size,
+            archiveModified: identity?.modified,
+            expectedIdentity: identity
         )
         // 换包就是换浏览上下文：旧关键词留在输入框里，新包会被旧条件筛成
         // 「没有匹配的文件」，看起来像空包。打开另一个包、进嵌套包都按这个语义走。
@@ -699,6 +748,10 @@ final class ArchiveModel {
             status = "\(visibleEntries.count) 个项目 · \(url.lastPathComponent)"
         } else {
             status = "\(Self.children(of: "", in: entries).count) 个项目 · \(url.lastPathComponent)"
+        }
+        // 加载期间被锁定过：继续显示锁定态，别用条目数把提示盖掉
+        if payloads.isLocked(url) {
+            status = "已锁定 · \(entries.count) 个项目"
         }
 
         // 这次打开如果是访达右键「解压」撞上加密包转过来的，解锁完就接着解
@@ -1080,6 +1133,9 @@ final class ArchiveModel {
             guard let self else { return .cancelled }
             self.status = "正在解压…"
             var passphrase = self.passwords[frame.archive.path]
+            // 用户新输入、但还没被引擎验证过的密码。只有解压真的成功才算验证通过，
+            // 那时才解除锁定并记住它：否则输错一次密码就能把锁重新打开。
+            var unverified: String?
 
             for attempt in 0..<2 {
                 do {
@@ -1092,6 +1148,10 @@ final class ArchiveModel {
                                                    password: currentPassphrase, jobID: jobID,
                                                    preferredEngine: frame.engine, onProgress: onProgress)
                     }.value
+                    if let unverified {
+                        self.passwords[frame.archive.path] = unverified
+                        self.payloads.unlock(frame.archive)
+                    }
                     self.status = "已解压到 \(destination.lastPathComponent)"
                     // 设置里可以关掉「解压后在访达中显示」
                     if UserDefaults.standard.object(forKey: "rrzip.revealAfterExtract") as? Bool ?? true {
@@ -1113,7 +1173,7 @@ final class ArchiveModel {
                         return .failed("密码错误或已取消")
                     }
                     passphrase = typed
-                    self.passwords[frame.archive.path] = typed
+                    unverified = typed
                 } catch let ArchiveError.tool(message) where Tar.looksEncrypted(message) {
                     guard attempt == 0,
                           let typed = await self.askPassword(for: frame.archive,
@@ -1123,7 +1183,7 @@ final class ArchiveModel {
                         return .failed("密码错误或已取消")
                     }
                     passphrase = typed
-                    self.passwords[frame.archive.path] = typed
+                    unverified = typed
                 } catch {
                     self.errorMessage = error.localizedDescription
                     self.status = "解压失败"
@@ -1134,20 +1194,136 @@ final class ArchiveModel {
         }
     }
 
+    // MARK: - 拖出到访达的载荷来源
+
+    /// 一次拖拽的固定来源：创建 `NSItemProvider` 时就把帧、当时可用的密码、
+    /// 锁定代次和磁盘文件身份一起绑死。
+    ///
+    /// 访达要文件是「以后」的事——那会儿窗口里可能已经开了另一个归档、
+    /// 同一路径上的文件被换成了另一个包、或者加密归档被锁定过又解锁。
+    /// 按当前归档导出会把同名文件换成别的包里的内容，沿用锁前的密码
+    /// 就是明文泄漏，所以来源只能绑，不能事后再查。
+    struct PayloadSource {
+        let frame: Frame
+        let password: String?
+        /// 创建时的锁定代次：之后锁定过（哪怕又解锁）就不能再用了
+        let lockGeneration: UInt64
+        /// 期望版本 = **产生列表那一帧**的文件身份（打开时记录），不是创建
+        /// provider 时重新 stat 出来的磁盘状态。窗口还显示 A 的列表而同路径
+        /// 已经换成 B 时，重新 stat 会把 B 的身份发给 A 的请求，交付的就是
+        /// B 的字节；期望版本钉在帧上，交付前对不上就 `.sourceChanged`，
+        /// 提示用户重新打开归档。取不到就说明连「还是同一个文件」都没法证明。
+        let identity: PayloadCache.SourceIdentity?
+    }
+
+    /// 取当前的来源帧、密码、锁定代次与期望版本，给拖拽创建载荷用。
+    /// 没有打开的归档返回 nil。
+    func makePayloadSource() -> PayloadSource? {
+        guard let frame = current else { return nil }
+        return PayloadSource(
+            frame: frame,
+            password: passwords[frame.archive.path],
+            lockGeneration: payloads.generation(for: frame.archive),
+            // 期望版本取帧上打开时记录的那份：列表是谁解出来的，交付就只能
+            // 是谁。在这里重新 stat 的话，「旧列表 + 新文件」会拼出一个身份
+            // 合法的来源，换包后的字节就名正言顺地交出去了
+            identity: frame.expectedIdentity
+        )
+    }
+
+    /// 按固定来源导出：切包、同路径换包、锁过又解锁都会明确失败。
+    func payloadURL(for entry: ArchiveEntry, source: PayloadSource,
+                    completion: @escaping (URL?, PayloadCache.Failure?) -> Void) {
+        guard !windowClosed else { return completion(nil, .closed) }
+        guard let identity = source.identity else {
+            // 身份都取不到的来源没法证明还是同一个文件，不能交付任何字节
+            return completion(nil, .sourceChanged)
+        }
+        payloads.url(for: entry, in: source.frame, password: source.password,
+                     identity: identity, lockGeneration: source.lockGeneration,
+                     retaining: { self.retainedArchives(plus: source.frame.archive) },
+                     completion: completion)
+    }
+
+    /// 文件承诺兑现用的版本：与上面同一套校验，但拿到的副本**已经被持有**，
+    /// 由调用方在用完后 `ScratchUsage.shared.release`。
+    ///
+    /// 交接期先兜住：回调返回后解压目录的登记就撤了，而等待者要等到下一轮
+    /// MainActor 才继续跑；承诺兑现随后还要把这个副本拷进访达的目录，中间不能
+    /// 被清理缓存 / 淘汰 / 锁定退休删掉。
+    func heldPayloadURL(for entry: ArchiveEntry, source: PayloadSource) async -> (url: URL?, failure: PayloadCache.Failure?) {
+        await withCheckedContinuation { continuation in
+            payloadURL(for: entry, source: source) { url, failure in
+                if let url { ScratchUsage.shared.hold(url) }
+                continuation.resume(returning: (url, failure))
+            }
+        }
+    }
+
+    /// 来源此刻是否仍然有效：身份、锁定代次、窗口状态再核一遍。
+    /// 承诺把文件拷进访达之后用得上——拷贝期间被锁定就得撤回。
+    func validatePayloadSource(_ source: PayloadSource) -> PayloadCache.Failure? {
+        guard !windowClosed else { return .closed }
+        guard let identity = source.identity else { return .sourceChanged }
+        return payloads.validate(archive: source.frame.archive.path,
+                                 generation: source.lockGeneration,
+                                 identity: identity, file: source.frame.archive)
+    }
+
+    /// 拖出失败必须在应用内说一声：访达那边只会静默失败，
+    /// 用户看到的就是「拖了一半什么都没出来」。
+    func noteExportFailure(_ failure: PayloadCache.Failure, entry: ArchiveEntry) {
+        switch failure {
+        case .locked:
+            status = "已锁定 · 未导出 \(entry.name)"
+            notice = "「\(entry.name)」所在的加密存档已锁定，重新输入密码后再拖出"
+        case .lockChanged:
+            status = "已锁定过 · 未导出 \(entry.name)"
+            notice = "「\(entry.name)」所在的加密存档在拖出期间被锁定过，请从列表里重新拖出"
+        case .sourceChanged:
+            status = "来源已更换 · 未导出 \(entry.name)"
+            notice = "「\(entry.name)」所在的压缩包已被替换或移动，请重新打开该压缩包后再拖出"
+        case .closed:
+            status = "窗口已关闭 · 未导出 \(entry.name)"
+        case .extractionFailed:
+            status = "导出失败 · \(entry.name)"
+            notice = "「\(entry.name)」解压失败，未能拖出"
+        }
+    }
+
+    /// 预览/缩略图/另存为用的临时副本。
     func payloadURL(for entry: ArchiveEntry) async -> URL? {
         guard let frame = current else { return nil }
         return await payloads.url(for: entry, in: frame, password: passwords[frame.archive.path],
-                                  retaining: { self.trail.map(\.archive) })
+                                  retaining: { self.retainedArchives() })
     }
 
     func payloadURL(for entry: ArchiveEntry, completion: @escaping (URL?) -> Void) {
         guard let frame = current else { return completion(nil) }
         payloads.url(for: entry, in: frame, password: passwords[frame.archive.path],
-                     retaining: { self.trail.map(\.archive) }, completion: completion)
+                     retaining: { self.retainedArchives() }) { url, _ in
+            completion(url)
+        }
+    }
+
+    /// 回收临时副本时不能删的东西：当前目录栈上的包，加上这次拖拽的来源包
+    /// （拖拽请求可能在用户切包之后才到，来源包的内层副本不能被回收）
+    private func retainedArchives(plus extra: URL? = nil) -> [URL] {
+        var urls = trail.map(\.archive)
+        if let extra, !urls.contains(extra) { urls.append(extra) }
+        return urls
     }
 
     func discardPayload(_ url: URL) { payloads.discardPayload(url) }
     var cachedPayloadCount: Int { payloads.cachedPayloadCount }
+    /// 正在解压的载荷数（测试与诊断用）
+    var extractingPayloadCount: Int { payloads.extractingPayloadCount }
+    /// 归属表里的副本目录数（测试与诊断用）
+    var ownedPayloadDirectoryCount: Int { payloads.ownedDirectoryCount }
+    /// 缓存目录下真实存在的副本目录数（测试与诊断用）
+    var payloadDirectoryCountOnDisk: Int { payloads.directoryCountOnDisk }
+    /// 这个归档的载荷是不是因为锁定被拦住了（测试与诊断用）
+    func isPayloadLocked(_ archive: URL) -> Bool { payloads.isLocked(archive) }
 
     func revealInFinder() {
         guard let frame = current else { return }
@@ -1159,6 +1335,9 @@ final class ArchiveModel {
         passwords[frame.archive.path] = nil
         stashStore.forgetPassword(for: frame.archive)
         unlocked.remove(frame.archive.path)
+        // 密钥清掉了，锁定前解出的明文副本与正在飞的拖拽/预览请求都得作废：
+        // 不失效的话，缓存命中和解压途中的请求会把明文继续交出去
+        payloads.lock(frame.archive)
         // 只清密码、保留已加载的条目列表，避免立刻又弹出密码框
         status = "已锁定 · \(frame.entries.count) 个项目"
     }

@@ -6,9 +6,6 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
-/// 应用内拖拽使用的自定义类型：暂存区靠它拿到「包 + 包内路径」，不必先解压
-let rrzipEntryType = UTType(exportedAs: "com.rrzip.entry")
-
 /// 暂存区里的一条：记住它来自哪个包，才能跨层、跨包累积
 struct StashItem: Identifiable, Hashable {
     let id = UUID()

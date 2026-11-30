@@ -228,15 +228,9 @@ struct ContentView: View {
     func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty else { return false }
         Task { @MainActor in
-            var urls: [URL] = []
-            for provider in providers {
-                let url: URL? = await withCheckedContinuation { continuation in
-                    _ = provider.loadObject(ofClass: URL.self) { value, _ in
-                        continuation.resume(returning: value)
-                    }
-                }
-                if let url { urls.append(url) }
-            }
+            // 从列表往自己窗口里拖条目是应用内拖拽：按令牌识别并忽略，不当成外部
+            // 文件打开。先剔除再解析 URL——顺序反了会先把文件承诺兑现成临时副本
+            let urls = await EntryDrag.externalFileURLs(from: providers)
             if urls.count > 1 {
                 model.batchRequest = BatchRequest(urls: urls, mode: .extract)
             } else if let first = urls.first {

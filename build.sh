@@ -61,14 +61,6 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
             <key>NSSendFileTypes</key><array><string>public.item</string></array>
         </dict>
     </array>
-    <key>UTExportedTypeDeclarations</key>
-    <array>
-        <dict>
-            <key>UTTypeIdentifier</key><string>com.rrzip.entry</string>
-            <key>UTTypeDescription</key><string>rrzip archive entry</string>
-            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
-        </dict>
-    </array>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

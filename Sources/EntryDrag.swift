@@ -4,41 +4,324 @@
 import AppKit
 import UniformTypeIdentifiers
 
-/// 统一的拖拽载荷：给访达的是解出来的文件，给暂存区的是「包 + 包内路径」。
-/// 条目拖出到访达与拖进暂存区共用这一份实现，避免两处走样。
+/// 条目拖拽：对外是**文件承诺**，对内是拖拽暂存板上的一次性**令牌**。
+///
+/// 访达拿到的是 `NSFilePromiseProvider`：它在**落盘那一刻**才回来向源应用要文件
+/// （`Promise.write`），交付天然发生在「来源身份校验 + 锁定代次校验」**之后**，
+/// 拷贝的是那一刻校验通过的副本。以前的做法是把「预测的落点 URL」在创建
+/// provider 时同步交出去，让访达自己去读：那条路把安全不变量打回去了——
+/// 锁定后只要预览还攥着一份副本，公布的 URL 就仍能读到明文；合法解锁后
+/// 重建出同一条稳定路径，旧 provider 的 URL 还会「复活」。公开地址一旦是预测
+/// 而不是最终交付物，锁定就注定跟不上它。现在没有任何「公布出去的地址」：
+/// 承诺兑现完就结束，锁定之后任何尚未兑现的承诺一律失败。
+///
+/// 内部识别不再靠 URL：每次拖拽生成一个一次性令牌（UUID），写在拖拽暂存板的
+/// 第一项上。应用内 drop 侧（暂存条、自身窗口、首页）从 provider 读令牌反查
+/// 登记表；令牌在拖拽结束 / 取消 / 失败时立刻作废，另有 TTL 兜底。外部 provider
+/// 即便带着同一个 URL（或猜中令牌）也过不了：令牌不命中登记表就是外部。
+///
+/// provider 上**一个字节都不进**内部载荷：`com.rrzip.entry` /
+/// `com.rrzip.entry-drag` 不再暴露；令牌类型不声明在任何 Info.plist 里，
+/// 不 conform 到任何公开类型，谁也不会把它当文件内容落盘。
 enum EntryDrag {
-    @MainActor
-    static func provider(for entry: ArchiveEntry, model: ArchiveModel) -> NSItemProvider {
-        let provider = NSItemProvider()
+    /// 一条正在拖拽的条目。只存在进程内的登记表里，不进 provider。
+    struct DraggedEntry: Equatable {
+        let archive: URL
+        let path: String
+        let size: Int64
+    }
 
-        if !entry.isDirectory, let archive = model.current?.archive {
-            let payload = [archive.path, entry.path, String(entry.size)]
-            let data = Data(payload.joined(separator: "\u{1F}").utf8)
-            provider.registerDataRepresentation(
-                forTypeIdentifier: rrzipEntryType.identifier,
-                visibility: .ownProcess
-            ) { completion in
-                completion(data, nil)
-                return nil
+    /// 一次拖拽的全部产物：给 `NSDraggingItem` 的 provider、兑现者、令牌。
+    struct Drag {
+        let provider: NSFilePromiseProvider
+        let promise: Promise
+        let token: String
+    }
+
+    // MARK: - 内部识别（一次性令牌）
+
+    /// 拖拽暂存板上的令牌类型。只承载一个随机 UUID，没有 conformance。
+    static let tokenPasteboardType = NSPasteboard.PasteboardType("com.rrzip.drag-token")
+    /// 给 SwiftUI `.onDrop(of:)` 用的同一类型（不声明在 Info.plist）。
+    static let tokenType = UTType(exportedAs: "com.rrzip.drag-token")
+
+    /// 令牌兜底有效期：拖拽结束会立刻清，这只是防止「结束回调没来」留下死账。
+    @MainActor static var tokenTTL: TimeInterval = 10 * 60
+
+    @MainActor private struct Registration {
+        let entry: DraggedEntry
+        let expires: Date
+    }
+
+    /// 进程内登记表：令牌 → 条目。窗口之间共用，跨窗拖进暂存条靠它。
+    @MainActor private static var registry: [String: Registration] = [:]
+    @MainActor private static var purgeTask: Task<Void, Never>?
+
+    /// 拖拽开始：登记这一条并发出令牌。同一时刻一个进程只有一条拖拽会话，
+    /// 新会话开始时旧账整表作废。
+    @MainActor static func beginDrag(_ entry: DraggedEntry) -> String {
+        let token = UUID().uuidString
+        registry = [token: Registration(entry: entry, expires: Date().addingTimeInterval(tokenTTL))]
+        schedulePurge()
+        return token
+    }
+
+    /// 拖拽结束（完成、取消、失败都算）：令牌立刻作废。
+    @MainActor static func endDrag(_ token: String) {
+        registry[token] = nil
+    }
+
+    /// 拖拽结束后**延后**作废令牌。
+    ///
+    /// 原因：drop 侧取令牌是异步的（SwiftUI `onDrop` 只是入队一个 MainActor Task），
+    /// 而 AppKit 在同一次 mouseUp 里**先**回调 `onDrop`、**后**回调
+    /// `draggingSession(_:endedAt:)`。要是这里同步清账，排队的 drop 跑到查表时
+    /// 令牌已经没了——应用内拖进暂存条会静默无效（drop 还已经 return true）。
+    /// 留一个短窗口给已排队的 drop 读完，之后仍由 TTL 与下一次 beginDrag 兜底。
+    @MainActor static func endDrag(_ token: String, after delay: TimeInterval) {
+        guard delay > 0 else { return endDrag(token) }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            registry[token] = nil
+        }
+    }
+
+    /// 登记表里还有几条活令牌（测试与诊断用）。
+    @MainActor static var activeTokenCount: Int {
+        purgeExpired()
+        return registry.count
+    }
+
+    @MainActor private static func purgeExpired() {
+        let now = Date()
+        registry = registry.filter { $0.value.expires > now }
+    }
+
+    @MainActor private static func schedulePurge() {
+        purgeTask?.cancel()
+        let ttl = tokenTTL
+        purgeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, ttl) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            purgeExpired()
+        }
+    }
+
+    /// 按令牌反查。过期、已结束、不认识的令牌一律 nil。
+    @MainActor static func draggedEntry(forToken token: String) -> DraggedEntry? {
+        purgeExpired()
+        return registry[token]?.entry
+    }
+
+    /// drop 侧识别：这个 provider 是不是本进程刚拖出来的。
+    ///
+    /// 只读令牌那一项数据，不解压、不兑现承诺——所以拿它来剔除内部拖拽
+    /// 绝不会触发解压。没有令牌类型（外部文件、别的应用的 provider）直接 nil。
+    @MainActor static func draggedEntry(for provider: NSItemProvider) async -> DraggedEntry? {
+        let type = tokenPasteboardType.rawValue
+        guard provider.hasItemConformingToTypeIdentifier(type) else { return nil }
+        let data: Data? = await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+        guard let data, let token = String(data: data, encoding: .utf8) else { return nil }
+        return draggedEntry(forToken: token)
+    }
+
+    // MARK: - 暂存条（应用内的拖入目标）
+
+    /// 暂存条的 `onDrop(of:)` 只认令牌类型：外部文件（访达拖进来的）不匹配，
+    /// 落到窗口整体的拖入处理上。上一版这里写成 `[.fileURL]` 又无条件 return true，
+    /// 把拖到暂存条区域的外部文件静默吞掉了。
+    @MainActor static let stashDropTypes: [UTType] = [tokenType]
+
+    /// 同步判定：没有令牌类型的 provider 一律不接——即便 SwiftUI 把它递过来也不吞。
+    static func stashAccepts(_ providers: [NSItemProvider]) -> Bool {
+        providers.contains { $0.hasItemConformingToTypeIdentifier(tokenPasteboardType.rawValue) }
+    }
+
+    /// 暂存条收到 drop：按令牌反查登记进暂存。不解压、不兑现承诺。
+    @MainActor static func receiveStashDrop(_ providers: [NSItemProvider], model: ArchiveModel) async {
+        for provider in providers {
+            guard let item = await draggedEntry(for: provider) else { continue }
+            model.addToStash(archive: item.archive, path: item.path, size: item.size)
+        }
+    }
+
+    /// 把令牌写到拖拽暂存板的第一项上（`draggingSession(_:willBeginAt:)` 里调用）。
+    /// 只追加一个类型，不动文件承诺那些项。
+    @discardableResult
+    static func writeToken(_ token: String, to pasteboard: NSPasteboard) -> Bool {
+        pasteboard.setData(Data(token.utf8), forType: tokenPasteboardType)
+    }
+
+    // MARK: - 外部文件（访达拖进来的）
+
+    /// drop 侧：先按令牌剔除自己拖出来的条目，再把剩下的解析成文件 URL。
+    ///
+    /// 顺序不能反：先 `loadObject` 会让 SwiftUI 把文件承诺兑现成一个临时副本
+    /// （等于解压），再想剔除已经晚了。外部文件（访达拖进来的）没有令牌，
+    /// 照常读 `public.file-url`，进入既有的打开 / 压缩流程。
+    @MainActor static func externalFileURLs(from providers: [NSItemProvider]) async -> [URL] {
+        var urls: [URL] = []
+        for provider in providers {
+            if await draggedEntry(for: provider) != nil { continue }
+            if let url = await fileURL(from: provider) { urls.append(url) }
+        }
+        return urls
+    }
+
+    /// 外部 provider 的文件 URL：`loadObject` 失败时退回直接读 `public.file-url`
+    /// 的数据表示，两种桥接方式都认。
+    @MainActor static func fileURL(from provider: NSItemProvider) async -> URL? {
+        let loaded: URL? = await withCheckedContinuation { continuation in
+            _ = provider.loadObject(ofClass: URL.self) { value, _ in
+                continuation.resume(returning: value)
+            }
+        }
+        if let loaded { return loaded }
+        guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { return nil }
+        let data: Data? = await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+        return data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+    }
+
+    // MARK: - 文件承诺
+
+    /// 承诺的文件类型：访达与接收方据此决定能不能放。文件用扩展名对应的类型
+    /// （认不出就是 `public.data`），目录用 `public.folder`。
+    /// `NSFilePromiseProvider` 要求类型 conform 到 `public.data` 或
+    /// `public.directory`，`public.item` 两边都不沾，直接抛异常。
+    @MainActor static func promisedFileType(for entry: ArchiveEntry) -> UTType {
+        if entry.isDirectory { return .folder }
+        guard let type = UTType(filenameExtension: entry.ext), type.conforms(to: .data) else {
+            return .data
+        }
+        return type
+    }
+
+    /// 装配一次拖拽。**不解压**：解压只发生在访达来兑现承诺的时候。
+    /// 没有打开的归档、或连来源身份都取不到（没法证明「还是同一个文件」）
+    /// 时返回 nil——这次拖不出去，也不能给一个交付不了的东西。
+    @MainActor static func makeDrag(for entry: ArchiveEntry, model: ArchiveModel) -> Drag? {
+        guard let source = model.makePayloadSource(), source.identity != nil else { return nil }
+        let token = beginDrag(DraggedEntry(archive: source.frame.archive, path: entry.path,
+                                           size: entry.size))
+        let promise = Promise(entry: entry, model: model, source: source)
+        let provider = NSFilePromiseProvider(fileType: promisedFileType(for: entry).identifier,
+                                             delegate: promise)
+        // delegate 是 weak 的；承诺在拖拽结束后才兑现，兑现者必须活到那时
+        provider.userInfo = promise
+        return Drag(provider: provider, promise: promise, token: token)
+    }
+
+    /// 文件承诺的兑现者：访达**落盘时**才调用 `write`，那时才做最终校验、才解压。
+    final class Promise: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
+        let entry: ArchiveEntry
+        weak var model: ArchiveModel?
+        /// 创建承诺时绑定的来源帧、密码与锁定代次：访达来要文件是以后的事
+        let source: ArchiveModel.PayloadSource
+        let fileName: String
+
+        /// 测试钩子：副本已持有、还没开始往目标写的时候调用（「已公布期间」的那个窗口）
+        @MainActor static var testingCopyStarted: ((URL) -> Void)?
+
+        /// 兑现请求从这个队列发出来（主线程之外），`writePromiseTo` 里面再回主线程
+        @MainActor private static let queue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "com.rrzip.file-promise"
+            queue.maxConcurrentOperationCount = 1
+            return queue
+        }()
+
+        init(entry: ArchiveEntry, model: ArchiveModel, source: ArchiveModel.PayloadSource) {
+            self.entry = entry
+            self.model = model
+            self.source = source
+            self.fileName = entry.name
+        }
+
+        @MainActor func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
+                                            fileNameForType fileType: String) -> String {
+            fileName
+        }
+
+        @MainActor func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+            Self.queue
+        }
+
+        func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
+                                 writePromiseTo url: URL,
+                                 completionHandler: @escaping (Error?) -> Void) {
+            let done = CompletionBox(completionHandler)
+            Task { @MainActor in
+                done.body(await fulfill(to: url))
             }
         }
 
-        provider.registerFileRepresentation(
-            forTypeIdentifier: UTType.data.identifier,
-            fileOptions: [],
-            visibility: .all
-        ) { completion in
-            Task { @MainActor in
-                model.payloadURL(for: entry) { url in
-                    if let url {
-                        completion(url, false, nil)
-                    } else {
-                        completion(nil, false, ArchiveError.tool("导出 \(entry.name) 失败"))
-                    }
+        /// 访达给了**最终要写的那个路径**（已含 `fileNameForType` 选好、重名也由
+        /// 访达处理过的名字），把承诺的文件/目录写到那个路径上。每一步都是
+        /// fail-closed：校验不过不写字节；写了之后被锁定就撤回。
+        ///
+        /// `url` 不是目标目录：再往里 `appendingPathComponent(fileName)` 会写到
+        /// 一个不存在的路径上（`…/dest/说明.txt/说明.txt`），落盘必败。
+        @MainActor func fulfill(to destination: URL) async -> Error? {
+            guard let model else {
+                return ArchiveError.tool("导出 \(entry.name) 失败：窗口已关闭")
+            }
+            // 1. 最终校验在这里：来源身份 + 锁定代次 + 窗口未关 + 当前未锁定。
+            //    通过之后才拿到副本（命中缓存或此刻解压），之前不存在任何交付物
+            let outcome = await model.heldPayloadURL(for: entry, source: source)
+            guard let payload = outcome.url else {
+                if let failure = outcome.failure { model.noteExportFailure(failure, entry: entry) }
+                return ArchiveError.tool("导出 \(entry.name) 失败：来源已失效")
+            }
+            // 2. 副本持有到拷贝结束：清理缓存 / 淘汰 / 锁定退休都得等它放手
+            defer { ScratchUsage.shared.release(payload) }
+            Self.testingCopyStarted?(payload)
+
+            // 3. 写到访达给的那个路径（后台）。万一目标已被占着：不覆盖，同目录
+            //    另存——但访达只认它给的那个路径，所以另存必须如实报错，不能
+            //    「报告成功却写到了别的路径」
+            let written = entry.isDirectory ? UniquePath.directory(destination) : UniquePath.file(destination)
+            let relocated = written.path != destination.path
+            let copy: Result<Void, Error> = await Task.detached {
+                do {
+                    try FileManager.default.copyItem(at: payload, to: written)
+                    return .success(())
+                } catch {
+                    try? FileManager.default.removeItem(at: written)
+                    return .failure(error)
                 }
+            }.value
+            if case .failure(let error) = copy {
+                // 不是解压失败：是往访达给的路径写不进去（磁盘满 / 权限），照实说
+                model.status = "导出失败 · \(entry.name)"
+                model.notice = "「\(entry.name)」写入目标文件夹失败，未能拖出"
+                return error
+            }
+            // 4. 拷贝期间被锁定 / 换包：撤回刚写出的字节，不能让锁后的明文留在访达
+            if let failure = model.validatePayloadSource(source) {
+                try? FileManager.default.removeItem(at: written)
+                model.noteExportFailure(failure, entry: entry)
+                return ArchiveError.tool("导出 \(entry.name) 失败：来源在拷贝期间失效")
+            }
+            if relocated {
+                model.status = "已另存 · \(entry.name)"
+                model.notice = "目标已有同名文件，「\(entry.name)」已另存为 \(written.lastPathComponent)"
+                return ArchiveError.tool("导出 \(entry.name) 失败：目标已被占用，已另存为 \(written.lastPathComponent)")
             }
             return nil
         }
-        return provider
     }
+}
+
+/// AppKit 回调块不是 `@Sendable`，跨到主线程要用盒子装一下。
+private final class CompletionBox: @unchecked Sendable {
+    let body: (Error?) -> Void
+    init(_ body: @escaping (Error?) -> Void) { self.body = body }
 }
