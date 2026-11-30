@@ -28,6 +28,7 @@ func runDragTests() {
     testCollidingSourcesStaySeparate()
     testSamePathVersionsDoNotShareWaiters()
     testPayloadOwnersAreBounded()
+    testLoadRejectsArchiveReplacedDuringListing()
 }
 
 private func testDragOutProvider() {
@@ -1446,5 +1447,47 @@ private func testPayloadOwnersAreBounded() {
             expect(!fm.fileExists(atPath: oldest.path), "最久未用的副本被退休（目录一起删）")
             expect(fm.fileExists(atPath: newest.path), "最新一份副本还在")
         }
+    }
+}
+
+/// 列表已经解出来、还没取期望版本时被换包：不得建立「A 的条目 + B 的身份」的 Frame。
+///
+/// 这条是复审挖出来的窄窗口：`lists` 完成后才 stat 取身份，中间被替换就会让
+/// 同一份 Frame 同时持有 A 的条目和 B 的身份，拖出去交付 B 的字节。
+private func testLoadRejectsArchiveReplacedDuringListing() {
+    print("拖拽 · 列表期间换包不建立来源")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-listing-race-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        let srcA = work.appendingPathComponent("a", isDirectory: true)
+        let srcB = work.appendingPathComponent("b", isDirectory: true)
+        try? fm.createDirectory(at: srcA, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: srcB, withIntermediateDirectories: true)
+        try? Data("A".utf8).write(to: srcA.appendingPathComponent("same.txt"))
+        try? Data("B".utf8).write(to: srcB.appendingPathComponent("same.txt"))
+
+        let aZip = work.appendingPathComponent("same.zip")
+        let bZip = work.appendingPathComponent("b.zip")
+        let zipA = runTool("/usr/bin/zip", ["-X", "-q", aZip.path, "same.txt"], cwd: srcA)
+        let zipB = runTool("/usr/bin/zip", ["-X", "-q", bZip.path, "same.txt"], cwd: srcB)
+        expect(zipA == 0 && zipB == 0, "竞态用例的归档生成成功", "退出码 \(zipA)/\(zipB)")
+        guard zipA == 0, zipB == 0, let bBytes = try? Data(contentsOf: bZip) else { return }
+
+        // 列表刚解完就把同路径原地覆盖成 B（同 inode、内容已变）
+        let model = ArchiveModel()
+        model.testingAfterListing = { try? bBytes.write(to: aZip) }
+        model.open(url: aZip)
+        expect(waitUntil(20, { model.current != nil || model.errorMessage != nil }),
+               "读取有结论")
+        expect(model.current == nil, "列表期间换包不得建立 Frame")
+        expect(model.errorMessage?.contains("重新打开") == true,
+               "提示要求重新打开该压缩包", "实际 \(model.errorMessage ?? "nil")")
+
+        // 不换包时照常打开：拒绝来自版本核对，而不是这段逻辑本身
+        model.testingAfterListing = nil
+        model.open(url: aZip)
+        expect(waitUntil(20, { model.current != nil }), "稳定归档仍可打开")
     }
 }

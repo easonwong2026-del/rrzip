@@ -163,6 +163,9 @@ final class ArchiveModel {
     func setArchiveEditing(_ editing: Bool) { isLoading = editing }
     var status: String = "拖入一个压缩包，或按 ⌘O 打开"
     var errorMessage: String?
+
+    /// 仅测试注入：列表刚完成、核对期望版本之前调用一次。正式路径上永远是 nil。
+    var testingAfterListing: (@MainActor () -> Void)?
     /// 一次性浮条提示：不打断操作，3 秒后自动消失。
     /// 用于「另有 N 个压缩包未打开」这类需要告知但不需要弹窗的情况。
     var notice: String?
@@ -640,6 +643,12 @@ final class ArchiveModel {
 
         var passphrase = passwords[url.path]
         let detection = FormatDetector.detect(url)
+        // 列表之前的文件版本。列表解出来的条目必须对应「读出它的那个文件」：
+        // 只取列表之后的身份，会漏掉「列表 → 取身份」之间被换包的窗口，
+        // 结果 Frame 同时持有 A 的条目和 B 的身份，拖出去的就是 B 的字节。
+        let versionBeforeListing = await Task.detached {
+            PayloadCache.SourceIdentity.capture(url)
+        }.value
         var listing: (entries: [ArchiveEntry], engine: ArchiveEngine)?
         while generation == loadGeneration, !Task.isCancelled {
             do {
@@ -682,10 +691,29 @@ final class ArchiveModel {
         // 列表产生时的文件身份在这里一次取全（设备号 / inode / 大小 / mtime /
         // ctime / 采样指纹）：它就是拖拽来源的「期望版本」。列表解出来之后
         // 同路径换包或原地覆盖，靠它对得出来；顺便把大小与修改时间带给详情栏
+        testingAfterListing?()
         let identity = await Task.detached {
             PayloadCache.SourceIdentity.capture(url)
         }.value
         guard generation == loadGeneration, !Task.isCancelled else { return }
+        // 列表前后必须是同一个文件版本，否则这份列表讲的是 A、文件已经是 B：
+        // 继续打开会让「A 的条目 + B 的身份」同时挂在同一个 Frame 上。
+        switch (versionBeforeListing, identity) {
+        case let (before?, after?) where before != after:
+            isLoading = false
+            status = "读取失败"
+            errorMessage = "归档在读取期间被修改，请重新打开"
+            return
+        case (nil, nil):
+            break   // 连身份都取不到：允许浏览，但拖拽会因缺少期望版本而被拒
+        case (.some, .none), (.none, .some):
+            isLoading = false
+            status = "读取失败"
+            errorMessage = "归档在读取期间被修改，请重新打开"
+            return
+        default:
+            break
+        }
         let frame = Frame(
             archive: url, entries: entries, engine: engine, detection: detection,
             isNested: !resetTrail,
