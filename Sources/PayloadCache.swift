@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 rrzip contributors
 //
+import Darwin
 import Foundation
 
 @MainActor
@@ -20,56 +21,87 @@ final class PayloadCache {
         case extractionFailed
     }
 
-    /// 创建 provider 时磁盘上那个文件的身份。访达来要文件可能是很久以后：
-    /// 同一路径上的文件可能已经被换成了另一个（同名、甚至同大小同修改时间），
-    /// 只按路径解压就会把别的包的字节交出去。
-    struct SourceIdentity: Equatable, Sendable {
-        /// 文件系统标识（inode + 设备号）。取不到时为 nil，退化成 size + mtime
-        let identifier: Data?
-        let size: Int64?
-        let modified: Date?
+    /// 创建 provider 时磁盘上那个文件的身份。
+    ///
+    /// 三项（文件系统标识 / 大小 / 修改时间）必须**全部相等**才算同一个来源：
+    /// - 同路径换包（新 inode、同大小同 mtime）靠标识认出来；
+    /// - 同 inode 原地覆盖（内容、大小或 mtime 变了）靠大小与时间认出来。
+    ///
+    /// 任一项取不到就干脆不构造身份——没法证明是同一个文件，按「不可比」处理：
+    /// 不命中缓存、不共享结果、必要时直接失败。宁可多解压一次，也不能把内容
+    /// 可能已经变了的字节当成同一个来源交出去。
+    struct SourceIdentity: Hashable, Sendable {
+        /// 设备号 + inode：同一份文件的唯一标识。
+        /// 这里直接 `stat` 而不是 `URL.resourceValues`：后者会在 URL 实例上缓存
+        /// 资源值，同一个 URL 连续取两次拿到的是旧数据，同 inode 原地覆盖就漏了。
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let modified: Date
 
-        static func capture(_ url: URL) -> SourceIdentity {
-            let values = try? url.resourceValues(forKeys: [
-                .fileResourceIdentifierKey, .fileSizeKey, .contentModificationDateKey,
-            ])
+        static func capture(_ url: URL) -> SourceIdentity? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            let seconds = TimeInterval(info.st_mtimespec.tv_sec)
+                + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
             return SourceIdentity(
-                identifier: values?.fileResourceIdentifier as? Data,
-                size: values?.fileSize.map(Int64.init),
-                modified: values?.contentModificationDate
+                device: UInt64(bitPattern: Int64(info.st_dev)),
+                inode: UInt64(info.st_ino),
+                size: Int64(info.st_size),
+                modified: Date(timeIntervalSince1970: seconds)
             )
         }
 
-        /// 这个路径上还是不是当初那个文件。
-        /// 两边都有文件系统标识就按标识比：同大小、同修改时间的换包也认得出来；
-        /// 取不到标识（部分网络卷 / 合成文件系统）才退化成 size + 修改时间。
+        /// 这个路径上还是不是当初那个文件：三项全等才算
         func matches(_ url: URL) -> Bool {
-            // 文件没了（换包时先删后拷的空窗也算）就是来源失效
-            guard FileManager.default.fileExists(atPath: url.path) else { return false }
-            let current = Self.capture(url)
-            if let identifier, let theirs = current.identifier { return identifier == theirs }
-            return size == current.size && modified == current.modified
+            Self.capture(url) == self
         }
     }
 
-    /// 一份已解出的临时副本。记住它归属哪个归档：锁定时要按归档整批失效。
+    /// 缓存查找键：来源文件身份 + 条目路径 + 是否目录。
+    ///
+    /// 不能再像以前那样把路径、时间、大小、条目拼成一个字符串：路径和条目名
+    /// 允许出现任何字符（包括分隔符），拼起来会碰撞——不同来源互相命中缓存、
+    /// 共用等待队列，甚至把别人的失败回调一起放走。
+    struct SourceKey: Hashable, Sendable {
+        let identity: SourceIdentity
+        let entry: String
+        let isDirectory: Bool
+    }
+
+    /// 一份已解出的临时副本。`identity` 是产生它时的来源身份：
+    /// 命中要求与当前请求的身份完全一致。
     private struct Cached {
         let url: URL
         let archive: String
+        let identity: SourceIdentity
     }
 
-    /// 同一 key 正在解压：后来的调用者登记在这里，共享同一次结果。
-    /// `generation` 是发起时的锁定代次，代次一变这次解压的结果就不能再发布。
-    private struct Pending {
+    /// 一个在排队的请求。失败原因跟着请求走：同一组等待者可能来自不同归档
+    ///（硬链接 / 软链接共享同一份文件身份），被作废的原因不一定一样。
+    private struct Waiter {
         let archive: String
-        let generation: UInt64
-        var waiters: [(URL?, Failure?) -> Void]
+        let completion: (URL?, Failure?) -> Void
     }
 
-    /// 预览/导出缓存：key = 归档路径 + 修改时间 + 条目路径
-    private var payloadCache: [String: Cached] = [:]
-    /// 同一 key 正在解压
-    private var payloadWaiters: [String: Pending] = [:]
+    /// 缓存槽：能证明身份的来源用结构化键；取不到身份时用一次性键，
+    /// 既不命中缓存，也不和其他请求共享结果。
+    private enum CacheSlot: Hashable {
+        case identified(SourceKey)
+        case unverified(UUID)
+    }
+
+    /// 等待队列的键：缓存槽 + 锁定代次。代次进键之后，同一份文件不同代次的
+    /// 请求天然分开排队，锁定/失效只需要处理自己这一组。
+    private struct PendingKey: Hashable {
+        let slot: CacheSlot
+        let generation: UInt64
+    }
+
+    /// 预览/导出缓存：结构化来源键，不再拼字符串
+    private var payloadCache: [SourceKey: Cached] = [:]
+    /// 同一来源、同一代次正在解压：后来的调用者只排队等结果
+    private var payloadWaiters: [PendingKey: [Waiter]] = [:]
     /// 归档的锁定代次（只增不减）。锁过一次再加一，解压途中被锁的请求回来时对不上。
     private var lockGenerations: [String: UInt64] = [:]
     /// 当前处于锁定状态的归档。只有被锁过的归档会进来，普通包永远不在。
@@ -87,6 +119,10 @@ final class PayloadCache {
     /// 临时副本的磁盘软预算。单个文件本身超预算时也照样解压，
     /// 只是它得等自己不再被占用、且比别的都老才会被回收。
     nonisolated static let diskBudget: Int64 = 1024 * 1024 * 1024
+
+    /// 归属表最多记这么多份副本目录。磁盘预算按字节算，一堆零字节副本能一直
+    /// 待在预算下面，所以数量要单独设限；超了按最久未用退休（目录一起删）。
+    nonisolated static let maxOwnedDirectories = 32
 
     // MARK: - 工作目录
 
@@ -139,9 +175,14 @@ final class PayloadCache {
             payloadOwners[dir] = nil
             ScratchUsage.shared.retire(URL(fileURLWithPath: dir))
         }
-        for (key, pending) in payloadWaiters where pending.archive == path {
-            payloadWaiters[key] = nil
-            for waiter in pending.waiters { waiter(nil, .locked) }
+        // 只放走被锁这个归档的等待者：同一组里可能有共享文件身份的其他归档
+        //（硬链接 / 软链接），它们没被锁，提取结果还能用。
+        for key in Array(payloadWaiters.keys) {
+            guard var waiters = payloadWaiters[key],
+                  waiters.contains(where: { $0.archive == path }) else { continue }
+            let pivot = waiters.partition { $0.archive == path }
+            payloadWaiters[key] = pivot == 0 ? nil : Array(waiters[..<pivot])
+            for waiter in waiters[pivot...] { waiter.completion(nil, .locked) }
         }
     }
 
@@ -154,18 +195,22 @@ final class PayloadCache {
     /// 这个归档现在是不是锁着的（测试与诊断用）
     func isLocked(_ archive: URL) -> Bool { lockedArchives.contains(archive.path) }
 
-    /// 把某个 key 上排队的等待者全部放走——留一个就永久挂着
-    private func failPending(key: String, with failure: Failure) {
-        for waiter in payloadWaiters.removeValue(forKey: key)?.waiters ?? [] {
-            waiter(nil, failure)
+    /// 放走这一组等待者：每条按自己的状态给原因，状态看着正常的也用产出方的
+    /// 原因明确失败——宁可让用户重拖一次，也不把可能已经变了的字节交出去，
+    /// 更不能让回调永久挂着。
+    private func failWaiters(_ key: PendingKey, producing reason: Failure, file: URL) {
+        guard let waiters = payloadWaiters.removeValue(forKey: key) else { return }
+        let identity: SourceIdentity?
+        if case .identified(let sourceKey) = key.slot {
+            identity = sourceKey.identity
+        } else {
+            identity = nil
         }
-    }
-
-    /// 只放走「这一次请求」的等待者。同一个 key 在解锁后可能已经有新请求
-    /// 在排队（旧代次的任务还没跑完），不能把别人的等待者一起杀掉。
-    private func failOwnPending(key: String, generation: UInt64, with failure: Failure) {
-        guard payloadWaiters[key]?.generation == generation else { return }
-        failPending(key: key, with: failure)
+        for waiter in waiters {
+            let own = invalidation(archive: waiter.archive, generation: key.generation,
+                                   identity: identity, file: file)
+            waiter.completion(nil, own ?? reason)
+        }
     }
 
     /// 这次请求的目录没人要了：从归属表里摘掉，并退休（没人占用就立刻删）
@@ -235,33 +280,45 @@ final class PayloadCache {
     }
 
     func url(for entry: ArchiveEntry, in frame: ArchiveModel.Frame, password: String?,
-             identity: SourceIdentity? = nil, lockGeneration: UInt64? = nil,
+             identity sourceIdentity: SourceIdentity? = nil, lockGeneration: UInt64? = nil,
              retaining retainedArchives: @escaping () -> [URL],
              completion: @escaping (URL?, Failure?) -> Void) {
         if closed { return completion(nil, .closed) }
         let archive = frame.archive.path
-        // 代次与身份都要排在缓存命中之前：锁前解出的明文不能借缓存再交付，
+        // 身份与代次都要排在缓存命中之前：锁前解出的明文不能借缓存再交付，
         // 同一路径换了包也不能把旧内容当新来源交出去
         let generation = lockGeneration ?? lockGenerations[archive] ?? 0
+        // 绑定来源用创建 provider 时那份身份；预览/缩略图这条路径现取一份。
+        // 取不到就退化成一次性请求：不查缓存、不共享队列。
+        let identity = sourceIdentity ?? SourceIdentity.capture(frame.archive)
         if let failure = invalidation(archive: archive, generation: generation,
-                                     identity: identity, file: frame.archive) {
+                                      identity: identity, file: frame.archive) {
             return completion(nil, failure)
         }
 
-        let key = cacheKey(entry, in: frame)
-        if let cached = payloadCache[key], FileManager.default.fileExists(atPath: cached.url.path) {
+        let slot: CacheSlot = identity.map {
+            .identified(SourceKey(identity: $0, entry: entry.path, isDirectory: entry.isDirectory))
+        } ?? .unverified(UUID())
+
+        // 身份是键的一部分，命中天然就是「同一个文件、同一个条目」；
+        // 这里再比一次产生时的身份，把这个不变式写明，也挡住将来改坏键的改动
+        if case .identified(let sourceKey) = slot,
+           let cached = payloadCache[sourceKey],
+           cached.identity == sourceKey.identity,
+           FileManager.default.fileExists(atPath: cached.url.path) {
             markUsed(cached.url)
             return completion(cached.url, nil)
         }
 
+        let pendingKey = PendingKey(slot: slot, generation: generation)
+        let waiter = Waiter(archive: archive, completion: completion)
         // 详情栏、缩略图、悬停预览常常同时要同一份文件。第一份还在解的时候
         // 后来的人只排队等结果，不再各自起一次 7zz / tar。
-        if payloadWaiters[key] != nil {
-            payloadWaiters[key]?.waiters.append(completion)
+        if payloadWaiters[pendingKey] != nil {
+            payloadWaiters[pendingKey]?.append(waiter)
             return
         }
-        payloadWaiters[key] = Pending(archive: archive, generation: generation,
-                                      waiters: [completion])
+        payloadWaiters[pendingKey] = [waiter]
 
         let destination = freshScratch()
         // 记下这次解压的目录属于哪个归档：discardPayload 之后索引里看不到它了，
@@ -272,6 +329,8 @@ final class PayloadCache {
         // 再派任务——顺序反了就没用：调用方紧接着清缓存会漏判。
         // 带目录登记：自动回收也要知道这一份还在写，别删人家的半成品。
         ScratchUsage.shared.beginWork(on: destination.path)
+        // 归属表有数量上限（零字节副本撑不大字节预算），登记完就收敛一次
+        trimOwners()
         Task {
             defer { ScratchUsage.shared.endWork(on: destination.path) }
 
@@ -279,7 +338,7 @@ final class PayloadCache {
             // 第一道闸：排队期间被锁定 / 换包 / 关窗就根本不解压
             if let failure = invalidation(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
-                failOwnPending(key: key, generation: generation, with: failure)
+                failWaiters(pendingKey, producing: failure, file: frame.archive)
                 retireDirectory(destination)
                 return
             }
@@ -303,22 +362,22 @@ final class PayloadCache {
             }.value
             extractingPayloadCount -= 1
 
-            // 第二道闸：解压途中被锁定 / 换包 / 关窗：这份明文一律不许发布。
+            // 第二道闸：解压途中被锁定 / 换包 / 关窗：这份明文一律不许发布
             if let failure = invalidation(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
-                failOwnPending(key: key, generation: generation, with: failure)
+                failWaiters(pendingKey, producing: failure, file: frame.archive)
                 retireDirectory(destination)
                 return
             }
             // lock() 已经把等待者放走的情形：结果直接丢掉，收尾时删明文
-            guard let pending = payloadWaiters[key], pending.generation == generation else {
+            guard let waiters = payloadWaiters.removeValue(forKey: pendingKey) else {
                 retireDirectory(destination)
                 return
             }
-            payloadWaiters[key] = nil
 
-            if let url, !closed {
-                payloadCache[key] = Cached(url: url, archive: archive)
+            if case .identified(let sourceKey) = slot, let url, !closed {
+                payloadCache[sourceKey] = Cached(url: url, archive: archive,
+                                                 identity: sourceKey.identity)
                 // 磁盘软预算：按字节回收最久未用的临时副本。
                 // 这一次的目录还在 beginWork 里登记着，回收跳不过去就超预算，不会删它
                 trimScratch(retaining: retainedArchives())
@@ -326,8 +385,8 @@ final class PayloadCache {
             let delivered = closed ? nil : url
             let failure: Failure? = closed ? .closed : (url == nil ? .extractionFailed : nil)
             // 失败的路径也要把等待者全部放走：留一个就永久挂着
-            for waiter in pending.waiters {
-                waiter(delivered, failure)
+            for waiter in waiters {
+                waiter.completion(delivered, failure)
             }
             // 没发布出去的明文（失败、关窗）当场退休，别留在缓存目录里
             if delivered == nil { retireDirectory(destination) }
@@ -341,6 +400,29 @@ final class PayloadCache {
         CacheMaintenance.trim(scratch, budget: Self.diskBudget, keep: keep)
         // 回收掉的目录在索引里也得摘掉，否则字典只增不减、还会指向已删文件
         prunePayloadIndex()
+    }
+
+    /// 归属表超上限时按最久未用退休目录。零字节副本撑不大字节预算，
+    /// 所以数量必须单独设限；退休要连目录一起删——只删映射会给锁包留下明文。
+    private func trimOwners() {
+        let excess = payloadOwners.count - Self.maxOwnedDirectories
+        guard excess > 0 else { return }
+        let candidates = payloadOwners.keys
+            .filter { !ScratchUsage.shared.isActive($0) }
+            .map { (directory: $0, used: usedAt($0)) }
+            .sorted { $0.used < $1.used }
+        for candidate in candidates.prefix(excess) {
+            payloadOwners[candidate.directory] = nil
+            ScratchUsage.shared.retire(URL(fileURLWithPath: candidate.directory))
+        }
+        prunePayloadIndex()
+    }
+
+    /// 目录的「最近使用时间」：命中缓存会 touch，丢弃的副本打到最早
+    private func usedAt(_ directory: String) -> Date {
+        (try? URL(fileURLWithPath: directory)
+            .resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            ?? .distantPast
     }
 
     /// 索引只留还真实存在的副本。每次回收顺带跑一遍，开销是一次 stat。
@@ -363,6 +445,14 @@ final class PayloadCache {
     /// 索引里还认得的副本数（测试与诊断用）
     var cachedPayloadCount: Int { payloadCache.count }
 
+    /// 归属表里的副本目录数（测试与诊断用）
+    var ownedDirectoryCount: Int { payloadOwners.count }
+
+    /// 缓存目录下真实存在的副本目录数（测试与诊断用）
+    var directoryCountOnDisk: Int {
+        (try? FileManager.default.contentsOfDirectory(atPath: scratch.path))?.count ?? 0
+    }
+
     /// 缓存命中时刷新「最近使用时间」，回收按这个时间排序才是真的 LRU
     private func markUsed(_ url: URL) {
         guard let dir = unit(of: url) else { return }
@@ -374,12 +464,6 @@ final class PayloadCache {
     private func unit(of url: URL) -> String? {
         CacheMaintenance.unit(of: url.path, in: scratch)
     }
-
-    private func cacheKey(_ entry: ArchiveEntry, in frame: ArchiveModel.Frame) -> String {
-        ThumbnailStore.cacheKey(archivePath: frame.archive.path, size: frame.archiveSize,
-                                modified: frame.archiveModified, entry: entry.path, maxPixel: 0)
-    }
-
 }
 
 /// 内嵌预览（详情栏 / 悬停）的大小上限。

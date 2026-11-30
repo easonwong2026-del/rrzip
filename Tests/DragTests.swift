@@ -20,6 +20,10 @@ func runDragTests() {
     testLockedArchiveNeverPublishesDecryptedPayload()
     testLockedArchiveStaysLockedUntilPasswordVerified()
     testLockRetiresDiscardedPayload()
+    testPayloadCacheKeyedBySourceIdentity()
+    testInPlaceOverwriteInvalidatesSource()
+    testCollidingSourcesStaySeparate()
+    testPayloadOwnersAreBounded()
 }
 
 private func testDragOutProvider() {
@@ -712,5 +716,366 @@ private func testLockRetiresDiscardedPayload() {
         expect(waitUntil(5, { !FileManager.default.fileExists(atPath: plaintext.path) }),
                "锁定把已经不在索引里的明文目录也退休了")
         expect(FileManager.default.contents(atPath: plaintext.path) == nil, "明文再也读不出来")
+    }
+}
+
+// MARK: - 缓存键、来源身份与等待者隔离
+
+/// 临时副本的字节内容
+private func dataAt(_ url: URL?) -> Data? {
+    guard let url else { return nil }
+    return FileManager.default.contents(atPath: url.path)
+}
+
+/// 临时副本按 UTF-8 读出来
+private func textAt(_ url: URL?) -> String? {
+    dataAt(url).flatMap { String(data: $0, encoding: .utf8) }
+}
+
+/// 一对同大小、同 mtime 的归档：都含 same.txt，内容分别是 A / B。
+private func makeTwinZips(in work: URL, stamp: Date) -> (a: URL, b: URL)? {
+    let fm = FileManager.default
+    let srcA = work.appendingPathComponent("twin-a", isDirectory: true)
+    let srcB = work.appendingPathComponent("twin-b", isDirectory: true)
+    try? fm.createDirectory(at: srcA, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: srcB, withIntermediateDirectories: true)
+    try? Data("A".utf8).write(to: srcA.appendingPathComponent("same.txt"))
+    try? Data("B".utf8).write(to: srcB.appendingPathComponent("same.txt"))
+    // zip 把源文件 mtime 写进包里：先统一，两个包才可能同大小
+    try? fm.setAttributes([.modificationDate: stamp],
+                          ofItemAtPath: srcA.appendingPathComponent("same.txt").path)
+    try? fm.setAttributes([.modificationDate: stamp],
+                          ofItemAtPath: srcB.appendingPathComponent("same.txt").path)
+    let a = work.appendingPathComponent("twin-a.zip")
+    let b = work.appendingPathComponent("twin-b.zip")
+    guard runTool("/usr/bin/zip", ["-X", "-q", a.path, "same.txt"], cwd: srcA) == 0,
+          runTool("/usr/bin/zip", ["-X", "-q", b.path, "same.txt"], cwd: srcB) == 0 else {
+        return nil
+    }
+    try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: a.path)
+    try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: b.path)
+    return (a, b)
+}
+
+/// 预热过 A 的缓存之后，用同大小同 mtime 的 B 替换同一路径，
+/// 同窗口重开 B 的新 provider 必须拿到 B 的字节，不能命中 A 的缓存。
+private func testPayloadCacheKeyedBySourceIdentity() {
+    print("拖拽 · 预热缓存后换包不串字节")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-warm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "同大小同 mtime 的一对归档生成成功")
+            return
+        }
+        let sizeA = (try? twins.a.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        let sizeB = (try? twins.b.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        expect(sizeA != nil && sizeA == sizeB, "两个归档大小相同",
+               "A \(sizeA ?? -1) / B \(sizeB ?? -1)")
+
+        let model = ArchiveModel()
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
+              let entryA = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+        let providerA = EntryDrag.provider(for: entryA, model: model)
+
+        // 1. 预热缓存：A 的字节进了「A 身份」的缓存
+        var warm: URL?
+        model.payloadURL(for: entryA) { warm = $0 }
+        expect(waitUntil(20, { warm != nil }), "预热导出成功")
+        expect(textAt(warm) == "A", "预热拿到 A 的字节", textAt(warm) ?? "nil")
+        expect(model.cachedPayloadCount == 1, "A 的副本进了缓存",
+               "实际 \(model.cachedPayloadCount)")
+
+        // 2. 同大小、同 mtime 的 B 覆盖同一路径（新 inode）
+        try? fm.removeItem(at: twins.a)
+        guard (try? fm.copyItem(at: twins.b, to: twins.a)) != nil else {
+            expect(false, "用 B 覆盖同一路径")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stamp], ofItemAtPath: twins.a.path)
+
+        let staleBox = ResultBox()
+        providerA.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            staleBox.set(url, contents: nil, error: error)
+        }
+        expect(waitUntil(20, { staleBox.isFinished }), "旧 provider 的回调来了")
+        expect(staleBox.value == nil && staleBox.error != nil, "旧 provider 明确失败")
+
+        // 3. 同一窗口重开 B：新 provider 的键跟着身份走，不能命中 A 的缓存
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
+              let entryB = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "重开后 B 没打开")
+            return
+        }
+        var fresh: URL?
+        model.payloadURL(for: entryB) { fresh = $0 }
+        expect(waitUntil(20, { fresh != nil }), "重开后的请求有结果")
+        expect(textAt(fresh) == "B", "拿到的是 B 的字节，不是缓存里的 A",
+               textAt(fresh) ?? "nil")
+        expect(model.cachedPayloadCount == 2, "两个来源各占一份缓存",
+               "实际 \(model.cachedPayloadCount)")
+    }
+}
+
+/// 同 inode 原地覆盖（只改内容与 mtime）：覆盖前创建的 provider 必须失败。
+private func testInPlaceOverwriteInvalidatesSource() {
+    print("拖拽 · 同 inode 原地覆盖让旧 provider 失效")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-inplace-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+        guard let twins = makeTwinZips(in: work, stamp: stamp) else {
+            expect(false, "原地覆盖用例的归档生成成功")
+            return
+        }
+        let before = PayloadCache.SourceIdentity.capture(twins.a)
+        expect(before != nil, "取到覆盖前 A 的身份")
+
+        let model = ArchiveModel()
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a }),
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+        let provider = EntryDrag.provider(for: entry, model: model)
+
+        // 原地覆盖：inode 不变、字节数不变，只有 mtime 和内容变了
+        guard let replacement = try? Data(contentsOf: twins.b) else {
+            expect(false, "读到 B 的字节")
+            return
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: twins.a)
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: replacement)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            expect(false, "原地覆盖归档 A", "\(error)")
+            return
+        }
+        let after = PayloadCache.SourceIdentity.capture(twins.a)
+        expect(before?.device == after?.device && before?.inode == after?.inode,
+               "原地覆盖后设备号与 inode 都没变")
+        expect(before?.size == after?.size, "字节数也没变（只能靠 mtime 认出来）")
+        expect(before?.modified != after?.modified, "mtime 已经变了")
+
+        let box = ResultBox()
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
+                    error: error)
+        }
+        expect(waitUntil(20, { box.isFinished }), "覆盖后旧 provider 的回调来了")
+        expect(box.value == nil, "覆盖后旧 provider 不交付文件", box.value?.path ?? "nil")
+        expect(box.contents == nil, "覆盖后旧 provider 不写字节")
+        expect(box.error != nil, "覆盖后旧 provider 明确报错")
+
+        // 重开之后新 provider 交付的是新内容
+        model.open(url: twins.a)
+        guard waitUntil(20, { model.current?.archive == twins.a && !model.isLoading }),
+              let reopened = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "重开后归档没打开")
+            return
+        }
+        var fresh: URL?
+        model.payloadURL(for: reopened) { fresh = $0 }
+        expect(waitUntil(20, { fresh != nil }), "重开后的请求有结果")
+        expect(textAt(fresh) == "B", "重开后拿到的是新内容", textAt(fresh) ?? "nil")
+    }
+}
+
+/// 不同来源不能共用缓存键或等待队列。
+///
+/// 这里刻意造一对在旧的「路径|时间|大小|条目」字符串键下**完全碰撞**的归档：
+/// A 的路径里塞了 B 的修改时间与大小，B 的条目名里塞了 A 的修改时间与大小。
+private func testCollidingSourcesStaySeparate() {
+    print("拖拽 · 不同来源不共用缓存与等待者")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-collide-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let stampA = Date(timeIntervalSince1970: 1_600_000_000)
+        let stampB = Date(timeIntervalSince1970: 1_600_000_100)
+        let stampAMs = Int64((stampA.timeIntervalSince1970 * 1000).rounded())
+        let stampBMs = Int64((stampB.timeIntervalSince1970 * 1000).rounded())
+
+        // 1. A：x.txt = "A"，先造出来拿到它的大小
+        let srcA = work.appendingPathComponent("col-a", isDirectory: true)
+        try? fm.createDirectory(at: srcA, withIntermediateDirectories: true)
+        try? Data("A".utf8).write(to: srcA.appendingPathComponent("x.txt"))
+        let stagedA = work.appendingPathComponent("col-a.zip")
+        guard runTool("/usr/bin/zip", ["-X", "-q", stagedA.path, "x.txt"], cwd: srcA) == 0 else {
+            expect(false, "碰撞用例的归档 A 生成成功")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stampA], ofItemAtPath: stagedA.path)
+        let sizeA = (try? stagedA.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+
+        // 2. B：条目名里塞进 A 的修改时间与大小
+        let entryInB = "\(stampAMs)|\(sizeA)|x.txt"
+        let srcB = work.appendingPathComponent("col-b", isDirectory: true)
+        try? fm.createDirectory(at: srcB, withIntermediateDirectories: true)
+        try? Data("B".utf8).write(to: srcB.appendingPathComponent(entryInB))
+        let pathB = work.appendingPathComponent("col.zip")
+        guard runTool("/usr/bin/zip", ["-X", "-q", pathB.path, entryInB], cwd: srcB) == 0 else {
+            expect(false, "碰撞用例的归档 B 生成成功")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stampB], ofItemAtPath: pathB.path)
+        let sizeB = (try? pathB.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+
+        // 3. A 落到「路径里带 B 的修改时间与大小」的位置
+        let pathA = work.appendingPathComponent("col.zip|\(stampBMs)|\(sizeB)")
+        guard (try? fm.moveItem(at: stagedA, to: pathA)) != nil else {
+            expect(false, "把 A 放到带分隔符的路径上")
+            return
+        }
+        try? fm.setAttributes([.modificationDate: stampA], ofItemAtPath: pathA.path)
+
+        // 回归用例的前提：这对归档在旧的字符串键下确实撞成同一个键
+        let legacyA = ThumbnailStore.cacheKey(archivePath: pathA.path, size: Int64(sizeA),
+                                             modified: stampA, entry: "x.txt", maxPixel: 0)
+        let legacyB = ThumbnailStore.cacheKey(archivePath: pathB.path, size: Int64(sizeB),
+                                             modified: stampB, entry: entryInB, maxPixel: 0)
+        expect(legacyA == legacyB, "这对归档在旧的字符串键下确实碰撞（用例前提）")
+
+        // a) 缓存不跨来源命中：先导出 A，再导出 B
+        let cached = ArchiveModel()
+        cached.open(url: pathA)
+        guard waitUntil(20, { cached.current?.archive == pathA }),
+              let entryA1 = cached.current?.entries.first(where: { $0.path == "x.txt" }) else {
+            expect(false, "碰撞用例的 A 没打开")
+            return
+        }
+        var firstURL: URL?
+        cached.payloadURL(for: entryA1) { firstURL = $0 }
+        expect(waitUntil(20, { firstURL != nil }), "A 的导出有结果")
+        expect(dataAt(firstURL) == Data("A".utf8), "A 拿到自己的字节")
+
+        cached.open(url: pathB)
+        guard waitUntil(20, { cached.current?.archive == pathB && !cached.isLoading }),
+              let entryB1 = cached.current?.entries.first(where: { $0.path == entryInB }) else {
+            expect(false, "碰撞用例的 B 没打开")
+            return
+        }
+        var secondURL: URL?
+        cached.payloadURL(for: entryB1) { secondURL = $0 }
+        expect(waitUntil(20, { secondURL != nil }), "B 的导出有结果")
+        expect(dataAt(secondURL) == Data("B".utf8), "同键下 B 拿到自己的字节，不是缓存里的 A")
+        expect(cached.cachedPayloadCount == 2, "两个来源各占一份缓存",
+               "实际 \(cached.cachedPayloadCount)")
+
+        // b) 锁定 A 不能连坐未锁的 B 的等待者
+        let model = ArchiveModel()
+        model.open(url: pathB)
+        guard waitUntil(20, { model.current?.archive == pathB }),
+              let entryB = model.current?.entries.first(where: { $0.path == entryInB }),
+              let sourceB = model.makePayloadSource() else {
+            expect(false, "B 打开并取到固定来源")
+            return
+        }
+        model.open(url: pathA)
+        guard waitUntil(20, { model.current?.archive == pathA && !model.isLoading }),
+              let entryA = model.current?.entries.first(where: { $0.path == "x.txt" }) else {
+            expect(false, "A 打开")
+            return
+        }
+        var aURL: URL?
+        var aDone = false
+        model.payloadURL(for: entryA) { url in
+            aURL = url
+            aDone = true
+        }
+        expect(waitUntil(10, interval: 0.001) { model.extractingPayloadCount == 1 },
+               "A 的解压已经开始")
+        var bURL: URL?
+        var bDone = false
+        model.payloadURL(for: entryB, source: sourceB) { url, _ in
+            bURL = url
+            bDone = true
+        }
+        model.lockCurrent()
+        expect(waitUntil(10, { aDone }), "锁 A 后 A 的等待者被放走")
+        expect(aURL == nil, "被锁的 A 不交付")
+        expect(waitUntil(10, { bDone }), "未锁的 B 的请求照常完成")
+        expect(bURL != nil, "未锁的 B 仍然交付", "B 拿到 nil")
+        expect(dataAt(bURL) == Data("B".utf8), "B 交付的是自己的字节")
+    }
+}
+
+/// 归属表（副本目录 → 归档）必须有数量上限：零字节副本撑不大字节预算。
+private func testPayloadOwnersAreBounded() {
+    print("拖拽 · 副本归属表有数量上限")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-owners-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        let src = work.appendingPathComponent("empty", isDirectory: true)
+        try? fm.createDirectory(at: src, withIntermediateDirectories: true)
+        var names: [String] = []
+        for index in 0..<36 {
+            let name = String(format: "e%02d.txt", index)
+            fm.createFile(atPath: src.appendingPathComponent(name).path, contents: Data())
+            names.append(name)
+        }
+        let zip = work.appendingPathComponent("empty.zip")
+        guard runTool("/usr/bin/zip", ["-X", "-q", zip.path] + names, cwd: src) == 0 else {
+            expect(false, "零字节条目归档生成成功")
+            return
+        }
+        expect(fm.fileExists(atPath: zip.path), "零字节条目归档已落盘")
+
+        let model = ArchiveModel()
+        model.open(url: zip)
+        guard waitUntil(20, { model.current?.archive == zip }) else {
+            expect(false, "零字节条目归档没打开")
+            return
+        }
+        let entries = model.current?.entries.filter { !$0.isDirectory } ?? []
+        expect(entries.count == 36, "归档里有 36 个零字节条目", "实际 \(entries.count)")
+
+        var exported: [URL] = []
+        for entry in entries.sorted(by: { $0.path < $1.path }) {
+            var result: URL?
+            var done = false
+            model.payloadURL(for: entry) { url in
+                result = url
+                done = true
+            }
+            guard waitUntil(20, { done }) else {
+                expect(false, "零字节条目 \(entry.path) 的请求有结果")
+                return
+            }
+            if let result { exported.append(result) }
+        }
+        expect(exported.count == 36, "36 份零字节副本都导出成功", "实际 \(exported.count)")
+        expect(model.ownedPayloadDirectoryCount <= PayloadCache.maxOwnedDirectories,
+               "归属表不超过数量上限",
+               "归属 \(model.ownedPayloadDirectoryCount) / 上限 \(PayloadCache.maxOwnedDirectories)")
+        expect(model.payloadDirectoryCountOnDisk <= PayloadCache.maxOwnedDirectories,
+               "磁盘上的副本目录不超过数量上限",
+               "磁盘 \(model.payloadDirectoryCountOnDisk) / 上限 \(PayloadCache.maxOwnedDirectories)")
+        expect(model.cachedPayloadCount <= PayloadCache.maxOwnedDirectories,
+               "缓存索引也随退休一起收敛", "实际 \(model.cachedPayloadCount)")
+        if let oldest = exported.first, let newest = exported.last {
+            expect(!fm.fileExists(atPath: oldest.path), "最久未用的副本被退休（目录一起删）")
+            expect(fm.fileExists(atPath: newest.path), "最新一份副本还在")
+        }
     }
 }

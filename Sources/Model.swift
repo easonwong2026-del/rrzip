@@ -1157,8 +1157,8 @@ final class ArchiveModel {
         let password: String?
         /// 创建时的锁定代次：之后锁定过（哪怕又解锁）就不能再用了
         let lockGeneration: UInt64
-        /// 创建时磁盘文件的身份：路径上换了文件就不能再用了
-        let identity: PayloadCache.SourceIdentity
+        /// 创建时磁盘文件的身份；取不到就说明连「还是同一个文件」都没法证明
+        let identity: PayloadCache.SourceIdentity?
     }
 
     /// 取当前的来源帧、密码、锁定代次与文件身份，给拖拽创建载荷用。
@@ -1177,8 +1177,12 @@ final class ArchiveModel {
     func payloadURL(for entry: ArchiveEntry, source: PayloadSource,
                     completion: @escaping (URL?, PayloadCache.Failure?) -> Void) {
         guard !windowClosed else { return completion(nil, .closed) }
+        guard let identity = source.identity else {
+            // 身份都取不到的来源没法证明还是同一个文件，不能交付任何字节
+            return completion(nil, .sourceChanged)
+        }
         payloads.url(for: entry, in: source.frame, password: source.password,
-                     identity: source.identity, lockGeneration: source.lockGeneration,
+                     identity: identity, lockGeneration: source.lockGeneration,
                      retaining: { self.retainedArchives(plus: source.frame.archive) },
                      completion: completion)
     }
@@ -1231,6 +1235,10 @@ final class ArchiveModel {
     var cachedPayloadCount: Int { payloads.cachedPayloadCount }
     /// 正在解压的载荷数（测试与诊断用）
     var extractingPayloadCount: Int { payloads.extractingPayloadCount }
+    /// 归属表里的副本目录数（测试与诊断用）
+    var ownedPayloadDirectoryCount: Int { payloads.ownedDirectoryCount }
+    /// 缓存目录下真实存在的副本目录数（测试与诊断用）
+    var payloadDirectoryCountOnDisk: Int { payloads.directoryCountOnDisk }
     /// 这个归档的载荷是不是因为锁定被拦住了（测试与诊断用）
     func isPayloadLocked(_ archive: URL) -> Bool { payloads.isLocked(archive) }
 
