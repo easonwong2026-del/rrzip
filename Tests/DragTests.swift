@@ -14,6 +14,9 @@ func runDragTests() {
     testDragOutProvider()
     testDragBackIntoOwnWindow()
     testDirectoryExport()
+    testDragSourceStaysBound()
+    testLockedArchiveDoesNotDeliverCachedPayload()
+    testLockedArchiveNeverPublishesDecryptedPayload()
 }
 
 private func testDragOutProvider() {
@@ -90,6 +93,8 @@ private final class ResultBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: URL?
     private var storedContents: Data?
+    private var storedError: Error?
+    private var finished = false
     var value: URL? {
         lock.lock(); defer { lock.unlock() }
         return stored
@@ -98,10 +103,20 @@ private final class ResultBox: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return storedContents
     }
-    func set(_ url: URL?, contents: Data?) {
+    var error: Error? {
+        lock.lock(); defer { lock.unlock() }
+        return storedError
+    }
+    var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
+    }
+    func set(_ url: URL?, contents: Data?, error: Error? = nil) {
         lock.lock(); defer { lock.unlock() }
         stored = url
         storedContents = contents
+        storedError = error
+        finished = true
     }
 }
 
@@ -218,4 +233,254 @@ private func runTool(_ path: String, _ args: [String], cwd: URL) -> Int32 {
         return -1
     }
     return process.terminationStatus
+}
+
+// MARK: - 延迟请求的来源绑定
+
+/// 接收端可能在很久之后才来要文件。那会儿窗口里可能已经换了另一个归档，
+/// 同名同路径的文件就会变成另一个包里的内容。载荷必须把「创建 provider 时
+/// 那一个归档」钉死，不能到执行时再读 model.current。
+private func testDragSourceStaysBound() {
+    print("拖拽 · 切包后仍从原始归档导出")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-bound-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+
+        let srcA = work.appendingPathComponent("a", isDirectory: true)
+        let srcB = work.appendingPathComponent("b", isDirectory: true)
+        try? fm.createDirectory(at: srcA, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: srcB, withIntermediateDirectories: true)
+        try? Data("A".utf8).write(to: srcA.appendingPathComponent("same.txt"))
+        try? Data("B".utf8).write(to: srcB.appendingPathComponent("same.txt"))
+
+        let aZip = work.appendingPathComponent("a.zip")
+        let bZip = work.appendingPathComponent("b.zip")
+        let zipA = runTool("/usr/bin/zip", ["-X", "-q", aZip.path, "same.txt"], cwd: srcA)
+        let zipB = runTool("/usr/bin/zip", ["-X", "-q", bZip.path, "same.txt"], cwd: srcB)
+        expect(zipA == 0 && zipB == 0, "两个测试归档生成成功", "退出码 \(zipA)/\(zipB)")
+        guard zipA == 0, zipB == 0 else { return }
+
+        let model = ArchiveModel()
+        model.open(url: aZip)
+        guard waitUntil(20, { model.current?.archive == aZip }),
+              let entryA = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 A 没打开")
+            return
+        }
+        let provider = EntryDrag.provider(for: entryA, model: model)
+        expect(EntryDrag.isInternal(provider), "拖拽 provider 带内部标记")
+        expect(provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+               "访达要的 public.file-url 仍然挂着")
+
+        // 切到 B：条目路径与名字都一样，内容不一样
+        model.open(url: bZip)
+        guard waitUntil(20, { model.current?.archive == bZip }),
+              let entryB = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "归档 B 没打开")
+            return
+        }
+        expect(entryB.path == entryA.path, "两个包的条目路径相同（同路径不同内容）")
+
+        let box = ResultBox()
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
+                    error: error)
+        }
+        expect(waitUntil(20, { box.isFinished }), "旧 provider 的回调来了")
+        expect(box.value != nil, "旧 provider 仍然能交付文件", box.error.map { "\($0)" } ?? "")
+        let text = box.contents.flatMap { String(data: $0, encoding: .utf8) }
+        expect(text == "A", "交付的是创建 provider 时那个归档的内容", "实际 \(text ?? "nil")")
+
+        // 来源窗口关掉之后再来要：必须明确失败，不能改用当前归档
+        let stale = EntryDrag.provider(for: entryB, model: model)
+        model.closeWindow()
+        let staleBox = ResultBox()
+        stale.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            staleBox.set(url, contents: nil, error: error)
+        }
+        expect(waitUntil(20, { staleBox.isFinished }), "来源失效后回调仍然会来")
+        expect(staleBox.value == nil, "来源失效时不交付文件", staleBox.value?.path ?? "nil")
+        expect(staleBox.error != nil, "来源失效时明确报错")
+    }
+}
+
+// MARK: - 锁定加密包后不得再交付明文
+
+/// 加密样例包（secret.7z，密码 pw123）。缺 7zz 或样例时返回 nil，调用方直接跳过。
+private func encryptedFixture() -> URL? {
+    let secret = fixtures.appendingPathComponent("secret.7z")
+    guard SevenZip.isAvailable, FileManager.default.fileExists(atPath: secret.path) else {
+        print("  · 跳过：缺少 secret.7z（需要 Assets/7zz）")
+        return nil
+    }
+    return secret
+}
+
+/// 打开加密样例并输入密码。失败时自己记账并返回 nil。
+@MainActor
+private func openEncryptedFixture(_ archive: URL, label: String) -> ArchiveModel? {
+    let model = ArchiveModel()
+    model.open(url: archive)
+    guard waitUntil(20, { model.passwordRequest != nil }), let request = model.passwordRequest else {
+        expect(false, "\(label) 弹出密码提示")
+        return nil
+    }
+    model.submitPassword("pw123", requestID: request.id)
+    guard waitUntil(20, { model.current?.archive == archive && !model.isLoading }) else {
+        expect(false, "\(label) 输入密码后打开")
+        return nil
+    }
+    return model
+}
+
+/// 缓存命中时锁定：必须失败、不得交付明文，也不得把明文留在缓存目录里。
+private func testLockedArchiveDoesNotDeliverCachedPayload() {
+    print("拖拽 · 锁定后不交付缓存明文")
+    guard let secret = encryptedFixture() else { return }
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        guard let model = openEncryptedFixture(secret, label: "缓存命中会话") else { return }
+        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "加密样例包里找不到 说明.txt")
+            return
+        }
+
+        // 1. 先解一次进缓存，再命中一次：锁定前本来是可以交付的
+        var warm: URL?
+        model.payloadURL(for: entry) { warm = $0 }
+        expect(waitUntil(30, { warm != nil }), "第一次导出成功")
+        var hit: URL?
+        model.payloadURL(for: entry) { hit = $0 }
+        expect(waitUntil(10, { hit != nil }), "缓存命中能直接交付")
+        expect(model.cachedPayloadCount == 1, "临时副本进了缓存索引",
+               "实际 \(model.cachedPayloadCount)")
+        let plaintext = warm?.path ?? ""
+
+        // 拖拽 provider 在锁定前创建：它手里还攥着当时的密码
+        let provider = EntryDrag.provider(for: entry, model: model)
+
+        // 2. 锁定：密码没了，该归档的缓存与待交付结果一起失效
+        model.lockCurrent()
+        expect(!model.isEncrypted, "锁定时密码被清掉")
+        expect(model.isPayloadLocked(secret), "锁定状态按来源归档记住")
+        expect(model.cachedPayloadCount == 0, "锁定使该归档的缓存整批失效")
+        expect(waitUntil(5, { !FileManager.default.fileExists(atPath: plaintext) }),
+               "锁定前解出的明文副本被删掉")
+
+        // 3. 旧 provider 再来要：必须失败，不得交付任何明文
+        let box = ResultBox()
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+            box.set(url, contents: nil, error: error)
+        }
+        expect(waitUntil(20, { box.isFinished }), "锁定后旧 provider 的回调仍然会来")
+        expect(box.value == nil, "锁定后不交付文件", box.value?.path ?? "nil")
+        expect(box.error != nil, "锁定后明确报错")
+        expect(model.status.contains("锁定"), "应用内状态说明了原因", model.status)
+        expect(model.notice?.contains("锁定") == true, "应用内提示可见", model.notice ?? "nil")
+
+        // 4. 直接再要一次也一样：命中不了缓存，也不重新解压
+        var again: URL?
+        var againDone = false
+        model.payloadURL(for: entry) { url in
+            again = url
+            againDone = true
+        }
+        expect(waitUntil(10, { againDone }), "锁定后的请求有结果")
+        expect(again == nil, "锁定后不产生新的临时副本")
+        expect(model.cachedPayloadCount == 0, "锁定后缓存仍然是空的")
+
+        // 5. 重新输入密码后能恢复：锁定不是不可逆的
+        model.open(url: secret)
+        guard waitUntil(20, { model.passwordRequest != nil }), let request = model.passwordRequest else {
+            expect(false, "重新打开加密包弹出了密码提示")
+            return
+        }
+        expect(model.isPayloadLocked(secret), "未输入密码前仍然是锁定状态")
+        model.submitPassword("pw123", requestID: request.id)
+        expect(waitUntil(20, { model.current?.archive == secret && !model.isLoading }),
+               "重新输入密码后解锁")
+        expect(!model.isPayloadLocked(secret), "解锁后按归档解除锁定")
+        guard let reopened = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "重新解锁后列表里没有 说明.txt")
+            return
+        }
+        var recovered: URL?
+        model.payloadURL(for: reopened) { recovered = $0 }
+        expect(waitUntil(30, { recovered != nil }), "解锁后可以重新导出")
+    }
+}
+
+/// 缓存未命中时锁定、刚派发就锁定、解压进行中锁定：一个字节的明文都不许发。
+private func testLockedArchiveNeverPublishesDecryptedPayload() {
+    print("拖拽 · 锁定后不解压、不发布明文")
+    guard let secret = encryptedFixture() else { return }
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+
+        // 1. 缓存未命中时锁定：连解压都不该发起
+        guard let miss = openEncryptedFixture(secret, label: "未命中会话") else { return }
+        guard let missEntry = miss.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "未命中会话里没有 说明.txt")
+            return
+        }
+        miss.lockCurrent()
+        expect(miss.cachedPayloadCount == 0, "锁定前缓存确实是空的（未命中）")
+        var missURL: URL?
+        var missDone = false
+        miss.payloadURL(for: missEntry) { url in
+            missURL = url
+            missDone = true
+        }
+        expect(waitUntil(10, { missDone }), "未命中且锁定：请求立刻有结果")
+        expect(missURL == nil, "未命中且锁定：不交付明文")
+        expect(miss.extractingPayloadCount == 0, "未命中且锁定：根本没有开始解压")
+        expect(!ScratchUsage.shared.isWorking, "未命中且锁定：没有登记解压工作")
+
+        // 2. 刚派发、解压还没开始就锁定：解压任务自己也不许再动
+        guard let early = openEncryptedFixture(secret, label: "刚派发会话") else { return }
+        guard let earlyEntry = early.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "刚派发会话里没有 说明.txt")
+            return
+        }
+        var earlyURL: URL?
+        var earlyDone = false
+        early.payloadURL(for: earlyEntry) { url in
+            earlyURL = url
+            earlyDone = true
+        }
+        early.lockCurrent()
+        expect(waitUntil(10, { earlyDone }), "刚派发就锁定：等待者被放走")
+        expect(earlyURL == nil, "刚派发就锁定：不交付明文")
+        expect(waitUntil(10, { early.extractingPayloadCount == 0 && !ScratchUsage.shared.isWorking }),
+               "刚派发就锁定：没有留下在跑的解压")
+
+        // 3. 解压进行中锁定：同一 key 的等待者一并失败，结果不发布
+        guard let inflight = openEncryptedFixture(secret, label: "进行中会话") else { return }
+        guard let inflightEntry = inflight.current?.entries
+            .first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "进行中会话里没有 说明.txt")
+            return
+        }
+        var inflightURL: URL?
+        var inflightDone = false
+        inflight.payloadURL(for: inflightEntry) { url in
+            inflightURL = url
+            inflightDone = true
+        }
+        expect(waitUntil(10, interval: 0.001) { inflight.extractingPayloadCount == 1 },
+               "解压确实已经开始")
+        expect(!inflightDone, "解压没结束前没有任何交付")
+        inflight.lockCurrent()
+        expect(waitUntil(10, { inflightDone }), "进行中锁定：等待者被放走")
+        expect(inflightURL == nil, "进行中锁定：不交付明文")
+        expect(waitUntil(10, {
+            inflight.extractingPayloadCount == 0 && !ScratchUsage.shared.isWorking
+        }), "进行中的解压已收尾")
+        expect(inflight.cachedPayloadCount == 0, "作废的结果不进缓存")
+        expect(waitUntil(5, { inflight.cacheSizeOnDisk() == 0 }),
+               "解出来的明文没有留在缓存目录里", "剩余 \(inflight.cacheSizeOnDisk()) 字节")
+        expect(inflight.status.contains("锁定"), "进行中锁定也有应用内提示", inflight.status)
+    }
 }

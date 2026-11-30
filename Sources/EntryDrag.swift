@@ -75,12 +75,22 @@ enum EntryDrag {
                 .joined(separator: "\u{1F}").utf8)
         }
 
+        // 来源帧与当时的密码在创建时就绑定。访达来要文件是以后的事：
+        // 那会儿可能已经换了另一个归档（同名文件就变成别的包里的内容），
+        // 或者加密包已经锁定（拿旧密码导出就是明文泄漏）。
+        let source = model.makePayloadSource()
         return makeProvider(name: entry.name, payload: payload) { done in
             Task { @MainActor in
-                model.payloadURL(for: entry) { url in
+                guard let source else {
+                    done(nil, ArchiveError.tool("导出 \(entry.name) 失败：没有打开的归档"))
+                    return
+                }
+                model.payloadURL(for: entry, source: source) { url, failure in
                     if let url {
                         done(url, nil)
                     } else {
+                        // 不能在应用里静默失败：访达那边只会看到「拖了个寂寞」
+                        if let failure { model.noteExportFailure(failure, entry: entry) }
                         done(nil, ArchiveError.tool("导出 \(entry.name) 失败"))
                     }
                 }
