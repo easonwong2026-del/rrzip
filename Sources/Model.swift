@@ -649,6 +649,10 @@ final class ArchiveModel {
         let versionBeforeListing = await Task.detached {
             PayloadCache.SourceIdentity.capture(url)
         }.value
+        // 加载开始时的载荷锁定代次。列表、核对、提交密码这几步都不是瞬时的，
+        // 期间用户可以按工具栏的锁定：那份密码属于锁定之前，不能再写回去，
+        // 更不能把刚设上的载荷锁解开。
+        let lockGenerationBeforeLoad = payloads.generation(for: url)
         var listing: (entries: [ArchiveEntry], engine: ArchiveEngine)?
         while generation == loadGeneration, !Task.isCancelled {
             do {
@@ -707,10 +711,10 @@ final class ArchiveModel {
         default:
             break
         }
-        // 密码与解锁状态只在确认「列表还是这个文件版本」之后才生效：
-        // 版本对不上说明这次列表讲的是另一个文件，密码不能留着——
-        // 否则换包后用旧密码去解新文件，或者在同路径重新打开时直接跳过提示。
-        if let passphrase {
+        // 密码与解锁状态只在两个条件同时成立时提交：列表仍是这个文件版本，
+        // 且这次加载期间没有被锁定（代次未变）。否则那份密码已经过期，
+        // 写回去等于让一次锁定失效——旧 provider 又能解出明文。
+        if let passphrase, payloads.generation(for: url) == lockGenerationBeforeLoad {
             passwords[url.path] = passphrase
             stashStore.remember(passphrase, for: url)
             unlocked.insert(url.path)
@@ -741,6 +745,10 @@ final class ArchiveModel {
             status = "\(visibleEntries.count) 个项目 · \(url.lastPathComponent)"
         } else {
             status = "\(Self.children(of: "", in: entries).count) 个项目 · \(url.lastPathComponent)"
+        }
+        // 加载期间被锁定过：继续显示锁定态，别用条目数把提示盖掉
+        if payloads.isLocked(url) {
+            status = "已锁定 · \(entries.count) 个项目"
         }
 
         // 这次打开如果是访达右键「解压」撞上加密包转过来的，解锁完就接着解

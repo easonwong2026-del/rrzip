@@ -30,6 +30,7 @@ func runDragTests() {
     testPayloadOwnersAreBounded()
     testLoadRejectsArchiveReplacedDuringListing()
     testRejectedLoadDoesNotKeepPassword()
+    testLockDuringReloadKeepsArchiveLocked()
 }
 
 private func testDragOutProvider() {
@@ -1552,5 +1553,56 @@ private func testRejectedLoadDoesNotKeepPassword() {
         expect(model.passwords[copy.path] == nil, "失败后不缓存密码",
                "实际 \(model.passwords[copy.path] ?? "nil")")
         expect(!model.unlocked.contains(copy.path), "失败后不标记为已解锁")
+    }
+}
+
+/// 加载途中按下工具栏锁定（原地添加后的重载最容易撞上）：那份密码属于锁定之前，
+/// 不能再写回去，载荷锁也不能被这次加载解开。
+private func testLockDuringReloadKeepsArchiveLocked() {
+    print("拖拽 · 加载期间锁定不被覆盖")
+    guard let secret = encryptedFixture() else { return }
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-lockreload-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        let copy = work.appendingPathComponent("secret.7z")
+        guard (try? fm.copyItem(at: secret, to: copy)) != nil else {
+            expect(false, "复制加密样例")
+            return
+        }
+        guard let model = openEncryptedFixture(copy, label: "加载期间锁定会话") else { return }
+        expect(model.passwords[copy.path] != nil, "首次打开缓存了密码")
+
+        // 重载途中锁定：模拟原地添加完成后 ArchiveWriter 触发的 reload 撞上锁定
+        var locked = false
+        model.testingAfterListing = {
+            model.lockCurrent()
+            locked = true
+        }
+        model.loadFrame(url: copy, resetTrail: false)
+        expect(waitUntil(20, { locked }), "注入点触发了锁定")
+        expect(waitUntil(20, { !model.isLoading }), "重载结束")
+
+        expect(model.passwords[copy.path] == nil, "锁定后不得把密码写回",
+               "实际 \(model.passwords[copy.path] ?? "nil")")
+        expect(!model.unlocked.contains(copy.path), "锁定后不得标记为已解锁")
+        expect(model.status.contains("已锁定"), "状态仍显示已锁定", "实际 \(model.status)")
+
+        guard let entry = model.current?.entries.first(where: { $0.path == "说明.txt" }) else {
+            expect(false, "重载后的 Frame 里找不到 说明.txt")
+            return
+        }
+        let box = ResultBox()
+        EntryDrag.provider(for: entry, model: model)
+            .loadFileRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { url, error in
+                box.set(url, contents: url.flatMap { FileManager.default.contents(atPath: $0.path) },
+                        error: error)
+            }
+        expect(waitUntil(20, { box.isFinished }), "锁定后的拖拽回调来了")
+        expect(box.contents == nil, "锁定后不交付明文")
+        expect(box.error != nil, "锁定后明确报错")
     }
 }
