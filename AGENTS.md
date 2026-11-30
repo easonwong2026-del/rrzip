@@ -116,7 +116,7 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 6. 打 tag 前确认 tag 名与 **`v` + 包内 `CFBundleShortVersionString`** 完全一致：`release.yml` 比较 `[ "v${VERSION}" = "${GITHUB_REF_NAME}" ]`，不一致直接失败。
 7. `git tag vX.Y.Z` 与推送由维护者执行；`release.yml` 负责 `rrzip-vX.Y.Z.dmg` + `.sha256` + Release 正文（取自 `build/notes.md`）。
 
-CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `workflow_dispatch`，步骤顺序相同：`fetch-7zz.sh` → `check-tests.sh` → `check-targets.sh` → `build.sh` → `verify-bundle.sh`，均在 `macos-15` runner 上执行。交付前本地必须把同一组脚本跑到全绿。
+CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `workflow_dispatch`，步骤顺序相同：`fetch-7zz.sh` → `check-tests.sh` → `check-targets.sh` → `build.sh` → `verify-bundle.sh`，均在 `macos-15` runner 上执行。交付前本地必须按 §3 准备好 7zz 并把这组门禁跑到全绿。
 
 ## 5. Orca Worktree 协作约定
 
@@ -133,7 +133,7 @@ CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `wor
 - DMG 失败要删半截镜像：`build.sh` 用 `status=$?` 接住 `hdiutil` 退出码，别改回裸调用（`set -e` 会跳过清理）。
 - 扩展 entitlements 两套：ad-hoc 用 `Entitlements/ArchiveFinder-adhoc.entitlements`，正式公证由 `scripts/notarize.sh` 切到最小权限版；给扩展加权限前先读 `Docs/finder-ipc-design.md` 的收敛计划。
 - 新增或调整格式：改数据源 `vendor/Catalog.json`（或把新版 Catalog 路径传给脚本）后跑 `./scripts/gen-catalog.py` **重新生成** `Sources/FormatCatalog.swift`——直接手改生成物会在下次生成时被覆盖；随后按需调 `FormatDetector` 的后缀 / 魔数与 `ArchiveService` 的引擎选择。目录数据来自 MacPacker，许可见 `NOTICE`。
-- 密码：**Finder 任务需要密码时由主程序交互获取**，`FinderTaskQueue` 的请求 / 回执与 `finder-jobs.log` 一律不写密码；公开 CLI 的 `--pass` 是既有用法（`--list` / `--verify` / `--extract` / `--create` / `--add` / `--remove` / `--thumb`）。列目录走进程内 libarchive（`InProcessArchive`），但解压的 bsdtar 分支会 spawn `/usr/bin/tar --passphrase`、7z 分支是 `7zz -p`，密码仍可能出现在子进程参数里（已知限制，见 README）。
+- 密码：**Finder 任务需要密码时由主程序交互获取**，`FinderTaskQueue` 的请求 / 回执与 `finder-jobs.log` 一律不写密码；公开 CLI 的 `--pass` 是既有用法（`--list` / `--verify` / `--extract` / `--create` / `--add` / `--remove` / `--thumb`）。使用 libarchive 列目录时密码经 `InProcessArchive` 在进程内传递；**7z 头加密**系统 libarchive 读不了，`ArchiveService` 收到 `needsPassword` 后会改走 `7zz l -p<password>`。解压同理按引擎调用 `bsdtar --passphrase` 或 `7zz -p`，调用外部引擎时密码可能出现在进程参数中（已知限制，见 README）。
 
 ## 参考
 
