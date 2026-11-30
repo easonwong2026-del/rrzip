@@ -1082,6 +1082,9 @@ final class ArchiveModel {
             guard let self else { return .cancelled }
             self.status = "正在解压…"
             var passphrase = self.passwords[frame.archive.path]
+            // 用户新输入、但还没被引擎验证过的密码。只有解压真的成功才算验证通过，
+            // 那时才解除锁定并记住它：否则输错一次密码就能把锁重新打开。
+            var unverified: String?
 
             for attempt in 0..<2 {
                 do {
@@ -1094,6 +1097,10 @@ final class ArchiveModel {
                                                    password: currentPassphrase, jobID: jobID,
                                                    preferredEngine: frame.engine, onProgress: onProgress)
                     }.value
+                    if let unverified {
+                        self.passwords[frame.archive.path] = unverified
+                        self.payloads.unlock(frame.archive)
+                    }
                     self.status = "已解压到 \(destination.lastPathComponent)"
                     // 设置里可以关掉「解压后在访达中显示」
                     if UserDefaults.standard.object(forKey: "rrzip.revealAfterExtract") as? Bool ?? true {
@@ -1115,8 +1122,7 @@ final class ArchiveModel {
                         return .failed("密码错误或已取消")
                     }
                     passphrase = typed
-                    self.passwords[frame.archive.path] = typed
-                    self.payloads.unlock(frame.archive)
+                    unverified = typed
                 } catch let ArchiveError.tool(message) where Tar.looksEncrypted(message) {
                     guard attempt == 0,
                           let typed = await self.askPassword(for: frame.archive,
@@ -1126,8 +1132,7 @@ final class ArchiveModel {
                         return .failed("密码错误或已取消")
                     }
                     passphrase = typed
-                    self.passwords[frame.archive.path] = typed
-                    self.payloads.unlock(frame.archive)
+                    unverified = typed
                 } catch {
                     self.errorMessage = error.localizedDescription
                     self.status = "解压失败"
@@ -1140,27 +1145,40 @@ final class ArchiveModel {
 
     // MARK: - 拖出到访达的载荷来源
 
-    /// 一次拖拽的固定来源：创建 `NSItemProvider` 时就把帧与当时的密码绑死。
+    /// 一次拖拽的固定来源：创建 `NSItemProvider` 时就把帧、当时可用的密码、
+    /// 锁定代次和磁盘文件身份一起绑死。
     ///
-    /// 访达要文件是「以后」的事——那会儿窗口里可能已经开了另一个归档，
-    /// 或者加密包已经被锁定。按当前归档导出会把同名文件换成别的包里的内容，
-    /// 按锁定后的密码导出就是明文泄漏，所以来源只能绑，不能事后再查。
+    /// 访达要文件是「以后」的事——那会儿窗口里可能已经开了另一个归档、
+    /// 同一路径上的文件被换成了另一个包、或者加密归档被锁定过又解锁。
+    /// 按当前归档导出会把同名文件换成别的包里的内容，沿用锁前的密码
+    /// 就是明文泄漏，所以来源只能绑，不能事后再查。
     struct PayloadSource {
         let frame: Frame
         let password: String?
+        /// 创建时的锁定代次：之后锁定过（哪怕又解锁）就不能再用了
+        let lockGeneration: UInt64
+        /// 创建时磁盘文件的身份：路径上换了文件就不能再用了
+        let identity: PayloadCache.SourceIdentity
     }
 
-    /// 取当前的来源帧与密码，给拖拽创建载荷用。没有打开的归档返回 nil。
+    /// 取当前的来源帧、密码、锁定代次与文件身份，给拖拽创建载荷用。
+    /// 没有打开的归档返回 nil。
     func makePayloadSource() -> PayloadSource? {
         guard let frame = current else { return nil }
-        return PayloadSource(frame: frame, password: passwords[frame.archive.path])
+        return PayloadSource(
+            frame: frame,
+            password: passwords[frame.archive.path],
+            lockGeneration: payloads.generation(for: frame.archive),
+            identity: PayloadCache.SourceIdentity.capture(frame.archive)
+        )
     }
 
-    /// 按固定来源导出，切包不会退回当前归档，锁定也会明确失败。
+    /// 按固定来源导出：切包、同路径换包、锁过又解锁都会明确失败。
     func payloadURL(for entry: ArchiveEntry, source: PayloadSource,
                     completion: @escaping (URL?, PayloadCache.Failure?) -> Void) {
         guard !windowClosed else { return completion(nil, .closed) }
         payloads.url(for: entry, in: source.frame, password: source.password,
+                     identity: source.identity, lockGeneration: source.lockGeneration,
                      retaining: { self.retainedArchives(plus: source.frame.archive) },
                      completion: completion)
     }
@@ -1169,9 +1187,15 @@ final class ArchiveModel {
     /// 用户看到的就是「拖了一半什么都没出来」。
     func noteExportFailure(_ failure: PayloadCache.Failure, entry: ArchiveEntry) {
         switch failure {
-        case .locked, .lockedDuringExtraction:
+        case .locked:
             status = "已锁定 · 未导出 \(entry.name)"
             notice = "「\(entry.name)」所在的加密存档已锁定，重新输入密码后再拖出"
+        case .lockChanged:
+            status = "已锁定过 · 未导出 \(entry.name)"
+            notice = "「\(entry.name)」所在的加密存档在拖出期间被锁定过，请从列表里重新拖出"
+        case .sourceChanged:
+            status = "来源已更换 · 未导出 \(entry.name)"
+            notice = "「\(entry.name)」所在的压缩包已被替换或移动，请从列表里重新拖出"
         case .closed:
             status = "窗口已关闭 · 未导出 \(entry.name)"
         case .extractionFailed:

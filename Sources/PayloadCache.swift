@@ -9,12 +9,47 @@ final class PayloadCache {
     enum Failure: Error, Equatable {
         /// 请求发起时来源归档已经锁定：密钥不在内存里，明文一个字节都不能出
         case locked
-        /// 解压途中来源归档被锁定：旧请求的结果作废，不发布
-        case lockedDuringExtraction
+        /// 创建 provider 之后来源归档被锁定过（哪怕又重新解锁）：
+        /// 旧 provider 不得再复用当时捕获的密码
+        case lockChanged
+        /// 同一路径上的文件已经不是创建 provider 时那个：不得解压、不得交付
+        case sourceChanged
         /// 窗口已关闭
         case closed
         /// 解压本身失败（条目不存在、密码不对等）
         case extractionFailed
+    }
+
+    /// 创建 provider 时磁盘上那个文件的身份。访达来要文件可能是很久以后：
+    /// 同一路径上的文件可能已经被换成了另一个（同名、甚至同大小同修改时间），
+    /// 只按路径解压就会把别的包的字节交出去。
+    struct SourceIdentity: Equatable, Sendable {
+        /// 文件系统标识（inode + 设备号）。取不到时为 nil，退化成 size + mtime
+        let identifier: Data?
+        let size: Int64?
+        let modified: Date?
+
+        static func capture(_ url: URL) -> SourceIdentity {
+            let values = try? url.resourceValues(forKeys: [
+                .fileResourceIdentifierKey, .fileSizeKey, .contentModificationDateKey,
+            ])
+            return SourceIdentity(
+                identifier: values?.fileResourceIdentifier as? Data,
+                size: values?.fileSize.map(Int64.init),
+                modified: values?.contentModificationDate
+            )
+        }
+
+        /// 这个路径上还是不是当初那个文件。
+        /// 两边都有文件系统标识就按标识比：同大小、同修改时间的换包也认得出来；
+        /// 取不到标识（部分网络卷 / 合成文件系统）才退化成 size + 修改时间。
+        func matches(_ url: URL) -> Bool {
+            // 文件没了（换包时先删后拷的空窗也算）就是来源失效
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            let current = Self.capture(url)
+            if let identifier, let theirs = current.identifier { return identifier == theirs }
+            return size == current.size && modified == current.modified
+        }
     }
 
     /// 一份已解出的临时副本。记住它归属哪个归档：锁定时要按归档整批失效。
@@ -39,6 +74,10 @@ final class PayloadCache {
     private var lockGenerations: [String: UInt64] = [:]
     /// 当前处于锁定状态的归档。只有被锁过的归档会进来，普通包永远不在。
     private var lockedArchives: Set<String> = []
+    /// 副本目录（一次解压的顶层目录）→ 来源归档。
+    /// `discardPayload` 只把副本从索引里摘掉，目录还在磁盘上，所以必须单独记着
+    /// 它是哪个归档解出来的：锁定时要连它一起退休，不能只看索引。
+    private var payloadOwners: [String: String] = [:]
     private var directory: URL?
     private var closed = false
 
@@ -71,7 +110,13 @@ final class PayloadCache {
     func close() {
         closed = true
         payloadCache.removeAll()
+        payloadOwners.removeAll()
         if let directory { ScratchUsage.shared.retire(directory) }
+    }
+
+    /// 归档的当前锁定代次（创建来源时记下来，导出时要求它没变过）
+    func generation(for archive: URL) -> UInt64 {
+        lockGenerations[archive.path] ?? 0
     }
 
     /// 来源归档被锁定：密钥已经从内存里清掉，锁定前解出的明文副本、
@@ -86,11 +131,13 @@ final class PayloadCache {
 
         for (key, cached) in payloadCache where cached.archive == path {
             payloadCache[key] = nil
-            // 明文留在缓存目录里同样算泄漏。retire 会立刻删，
-            // 正被快速查看读着就等它放手再删。
-            if let dir = unit(of: cached.url) {
-                ScratchUsage.shared.retire(URL(fileURLWithPath: dir))
-            }
+        }
+        // 退休该归档的全部副本目录，而不只是索引里还在的：
+        // discardPayload 之后目录仍在磁盘上，那里同样有明文。
+        // 还在被快速查看读着就等它放手再删。
+        for dir in payloadOwners.filter({ $0.value == path }).map(\.key) {
+            payloadOwners[dir] = nil
+            ScratchUsage.shared.retire(URL(fileURLWithPath: dir))
         }
         for (key, pending) in payloadWaiters where pending.archive == path {
             payloadWaiters[key] = nil
@@ -114,9 +161,28 @@ final class PayloadCache {
         }
     }
 
-    /// 这次请求的锁定代次还对得上吗（锁过、关窗都算对不上）
-    private func isCurrent(archive: String, generation: UInt64) -> Bool {
-        !closed && !lockedArchives.contains(archive) && (lockGenerations[archive] ?? 0) == generation
+    /// 只放走「这一次请求」的等待者。同一个 key 在解锁后可能已经有新请求
+    /// 在排队（旧代次的任务还没跑完），不能把别人的等待者一起杀掉。
+    private func failOwnPending(key: String, generation: UInt64, with failure: Failure) {
+        guard payloadWaiters[key]?.generation == generation else { return }
+        failPending(key: key, with: failure)
+    }
+
+    /// 这次请求的目录没人要了：从归属表里摘掉，并退休（没人占用就立刻删）
+    private func retireDirectory(_ destination: URL) {
+        payloadOwners[ScratchUsage.canonical(destination.path)] = nil
+        ScratchUsage.shared.retire(destination)
+    }
+
+    /// 这次请求还能不能继续 / 结果能不能发布。nil = 可以，否则是失败原因。
+    /// 锁定、锁后解锁（代次变了）、换包、关窗都算不行。
+    private func invalidation(archive: String, generation: UInt64,
+                              identity: SourceIdentity?, file: URL) -> Failure? {
+        if closed { return .closed }
+        if lockedArchives.contains(archive) { return .locked }
+        if (lockGenerations[archive] ?? 0) != generation { return .lockChanged }
+        if let identity, !identity.matches(file) { return .sourceChanged }
+        return nil
     }
 
     private func freshScratch(_ name: String = UUID().uuidString) -> URL {
@@ -139,7 +205,14 @@ final class PayloadCache {
         guard !report.blocked else { return report }
 
         payloadCache.removeAll()
+        prunePayloadOwners()
         return report
+    }
+
+    /// 副本目录真被删掉的才从归属表里摘掉：被占着暂时没删的还要留着，
+    /// 否则锁定时就找不到它了。
+    private func prunePayloadOwners() {
+        payloadOwners = payloadOwners.filter { FileManager.default.fileExists(atPath: $0.key) }
     }
 
     /// 拖拽导出 / 预览用的临时文件（带缓存，同一份文件不重复解压）
@@ -162,16 +235,20 @@ final class PayloadCache {
     }
 
     func url(for entry: ArchiveEntry, in frame: ArchiveModel.Frame, password: String?,
+             identity: SourceIdentity? = nil, lockGeneration: UInt64? = nil,
              retaining retainedArchives: @escaping () -> [URL],
              completion: @escaping (URL?, Failure?) -> Void) {
         if closed { return completion(nil, .closed) }
         let archive = frame.archive.path
-        // 锁定检查必须排在缓存命中之前：锁包之前解出的明文副本，
-        // 不能借缓存再交付一次
-        guard !lockedArchives.contains(archive) else { return completion(nil, .locked) }
+        // 代次与身份都要排在缓存命中之前：锁前解出的明文不能借缓存再交付，
+        // 同一路径换了包也不能把旧内容当新来源交出去
+        let generation = lockGeneration ?? lockGenerations[archive] ?? 0
+        if let failure = invalidation(archive: archive, generation: generation,
+                                     identity: identity, file: frame.archive) {
+            return completion(nil, failure)
+        }
 
         let key = cacheKey(entry, in: frame)
-        let generation = lockGenerations[archive] ?? 0
         if let cached = payloadCache[key], FileManager.default.fileExists(atPath: cached.url.path) {
             markUsed(cached.url)
             return completion(cached.url, nil)
@@ -187,6 +264,9 @@ final class PayloadCache {
                                       waiters: [completion])
 
         let destination = freshScratch()
+        // 记下这次解压的目录属于哪个归档：discardPayload 之后索引里看不到它了，
+        // 锁定时仍然要能把这份明文退休
+        payloadOwners[ScratchUsage.canonical(destination.path)] = archive
         let engine = frame.engine
         // 预览解压不走任务队列，清缓存看不到它。先在这里登记，
         // 再派任务——顺序反了就没用：调用方紧接着清缓存会漏判。
@@ -196,41 +276,43 @@ final class PayloadCache {
             defer { ScratchUsage.shared.endWork(on: destination.path) }
 
             var url: URL?
-            // 第一道闸：排队期间被锁定（或窗口已关）就根本不解压
-            if isCurrent(archive: archive, generation: generation) {
-                extractingPayloadCount += 1
-                url = try? await Task.detached { () -> URL in
-                    // 先验路径、再解压：这条路径同时给预览和导出用，
-                    // 恶意条目不该先写进暂存目录再被发现
-                    try ArchivePathGuard.validateRelative(entry.path)
-                    let file = destination.appendingPathComponent(entry.path)
-                    try ArchivePathGuard.validateContained(file, within: destination)
-                    switch engine {
-                    case .libarchive:
-                        try Tar.extract(frame.archive, entries: [entry.path], to: destination, passphrase: password)
-                    case .sevenZip:
-                        try SevenZip.extract(frame.archive, entries: [entry.path], to: destination, password: password)
-                    }
-                    guard FileManager.default.fileExists(atPath: file.path) else {
-                        throw ArchiveError.tool("导出失败")
-                    }
-                    return file
-                }.value
-                extractingPayloadCount -= 1
-            }
-
-            // 第二道闸：解压途中归档被锁定（lock() 已经把等待者放走），
-            // 或者窗口被关掉：这份明文一律不许发布。
-            let pending = payloadWaiters[key]
-            guard let pending, pending.generation == generation else {
-                // 这次请求已经被 lock() 作废：结果丢掉，等着收尾删明文
-                ScratchUsage.shared.retire(destination)
+            // 第一道闸：排队期间被锁定 / 换包 / 关窗就根本不解压
+            if let failure = invalidation(archive: archive, generation: generation,
+                                           identity: identity, file: frame.archive) {
+                failOwnPending(key: key, generation: generation, with: failure)
+                retireDirectory(destination)
                 return
             }
-            guard isCurrent(archive: archive, generation: generation) else {
-                failPending(key: key, with: lockedArchives.contains(archive)
-                            ? .lockedDuringExtraction : .closed)
-                ScratchUsage.shared.retire(destination)
+            extractingPayloadCount += 1
+            url = try? await Task.detached { () -> URL in
+                // 先验路径、再解压：这条路径同时给预览和导出用，
+                // 恶意条目不该先写进暂存目录再被发现
+                try ArchivePathGuard.validateRelative(entry.path)
+                let file = destination.appendingPathComponent(entry.path)
+                try ArchivePathGuard.validateContained(file, within: destination)
+                switch engine {
+                case .libarchive:
+                    try Tar.extract(frame.archive, entries: [entry.path], to: destination, passphrase: password)
+                case .sevenZip:
+                    try SevenZip.extract(frame.archive, entries: [entry.path], to: destination, password: password)
+                }
+                guard FileManager.default.fileExists(atPath: file.path) else {
+                    throw ArchiveError.tool("导出失败")
+                }
+                return file
+            }.value
+            extractingPayloadCount -= 1
+
+            // 第二道闸：解压途中被锁定 / 换包 / 关窗：这份明文一律不许发布。
+            if let failure = invalidation(archive: archive, generation: generation,
+                                           identity: identity, file: frame.archive) {
+                failOwnPending(key: key, generation: generation, with: failure)
+                retireDirectory(destination)
+                return
+            }
+            // lock() 已经把等待者放走的情形：结果直接丢掉，收尾时删明文
+            guard let pending = payloadWaiters[key], pending.generation == generation else {
+                retireDirectory(destination)
                 return
             }
             payloadWaiters[key] = nil
@@ -248,7 +330,7 @@ final class PayloadCache {
                 waiter(delivered, failure)
             }
             // 没发布出去的明文（失败、关窗）当场退休，别留在缓存目录里
-            if delivered == nil { ScratchUsage.shared.retire(destination) }
+            if delivered == nil { retireDirectory(destination) }
         }
     }
 
@@ -264,6 +346,7 @@ final class PayloadCache {
     /// 索引只留还真实存在的副本。每次回收顺带跑一遍，开销是一次 stat。
     private func prunePayloadIndex() {
         payloadCache = payloadCache.filter { FileManager.default.fileExists(atPath: $0.value.url.path) }
+        prunePayloadOwners()
     }
 
     /// 丢掉一份不再需要的临时副本：从索引里摘掉，并标记为「优先回收」。
