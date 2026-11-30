@@ -15,6 +15,7 @@ func runDragTests() {
     testPromiseItemExposesNoPayload()
     testTokenIdentifiesInternalDrops()
     testExternalFilesStillResolve()
+    testStashBarOnlyAcceptsTokenDrops()
     testDirectoryExport()
     testPromiseDeliversIndependentCopy()
     testPromiseWritesDirectoryTree()
@@ -44,15 +45,25 @@ func runDragTests() {
 // MARK: - 测试脚手架
 
 /// 像访达落盘时那样向承诺要文件：同步等结果。
-/// 返回目标目录与结果盒；`directory` 给了就像拖进同一个文件夹。
-private func fulfill(_ promise: EntryDrag.Promise, into directory: URL? = nil) -> (URL, DeliveryBox) {
-    let directory = directory ?? dropDirectory()
+/// 访达给的是**最终要写的那个路径**（`fileNameForType` 选好的名字已经拼上，
+/// 重名也由访达处理过）；不指定时按访达的做法在临时目录里拼出来。
+/// 返回访达给的那个路径与结果盒。
+@MainActor
+private func fulfill(_ promise: EntryDrag.Promise, to target: URL? = nil) -> (URL, DeliveryBox) {
+    let target = target ?? dropDirectory().appendingPathComponent(promisedName(of: promise))
     let box = DeliveryBox()
     Task { @MainActor in
-        let error = await promise.fulfill(into: directory)
+        let error = await promise.fulfill(to: target)
         box.set(error)
     }
-    return (directory, box)
+    return (target, box)
+}
+
+/// 访达选默认名用的就是这个回调
+@MainActor
+private func promisedName(of promise: EntryDrag.Promise) -> String {
+    let provider = NSFilePromiseProvider(fileType: UTType.data.identifier, delegate: promise)
+    return promise.filePromiseProvider(provider, fileNameForType: provider.fileType)
 }
 
 /// 访达给承诺的目标目录
@@ -239,23 +250,31 @@ private func testFilePromiseProvider() {
 
         // 4. 兑现：访达落盘时才来要文件，字节逐一致
         let fm = FileManager.default
-        let (dest, box) = fulfill(drag.promise)
+        let (target, box) = fulfill(drag.promise)
         expect(waitUntil(30) { box.isFinished }, "承诺兑现完成")
         expect(box.error == nil, "兑现没有报错", box.error.map { "\($0)" } ?? "")
-        expect(fm.contents(atPath: dest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
-               "落盘字节与归档一致")
+        let dest = target.deletingLastPathComponent()
+        expect(target.lastPathComponent == "说明.txt", "访达给的路径就是 fileNameForType 的名字")
+        expect(fm.contents(atPath: target.path) == Data("hello\n".utf8), "落盘字节与归档一致")
+        var isDir: ObjCBool = false
+        expect(fm.fileExists(atPath: target.path, isDirectory: &isDir) && !isDir.boolValue,
+               "访达给的那个路径就是文件本体，不是目录")
+        expect(!fm.fileExists(atPath: target.appendingPathComponent("说明.txt").path),
+               "没有多写出一层「说明.txt/说明.txt」")
         expect(children(of: dest) == ["说明.txt"], "目标目录里只有承诺的那一个文件", "\(children(of: dest))")
         expect(model.cachedPayloadCount == 1, "兑现后副本进了缓存索引（下次直接命中）", "\(model.cachedPayloadCount)")
 
-        // 5. 目标里已有同名文件：不覆盖，另起「说明 2.txt」
-        try? Data("别人的".utf8).write(to: dest.appendingPathComponent("说明.txt"))
-        let (again, againBox) = fulfill(drag.promise, into: dest)
-        expect(waitUntil(30) { againBox.isFinished } && againBox.error == nil, "重名时也能兑现",
-               againBox.error.map { "\($0)" } ?? "")
-        expect(fm.contents(atPath: again.appendingPathComponent("说明.txt").path) == Data("别人的".utf8),
-               "不覆盖已有文件")
-        expect(fm.contents(atPath: again.appendingPathComponent("说明 2.txt").path) == Data("hello\n".utf8),
-               "重名按序号另存", "\(children(of: again))")
+        // 5. 目标路径已被占着（理论上访达已处理重名，这里是兜底）：不覆盖，同目录另存，
+        //    并且如实报错——访达只认它给的那个路径，不能报告成功却写到了别处
+        try? Data("别人的".utf8).write(to: target)
+        let (sameTarget, againBox) = fulfill(drag.promise, to: target)
+        expect(waitUntil(30) { againBox.isFinished }, "兜底兑现回调来了")
+        expect(againBox.error != nil, "另存时如实报错（不是报告成功）")
+        expect(sameTarget == target, "给承诺的仍是原路径")
+        expect(fm.contents(atPath: target.path) == Data("别人的".utf8), "不覆盖已有文件")
+        expect(fm.contents(atPath: dest.appendingPathComponent("说明 2.txt").path) == Data("hello\n".utf8),
+               "按序号另存到同目录", "\(children(of: dest))")
+        expect(model.notice?.contains("另存") == true, "应用内提示说明了另存", model.notice ?? "nil")
 
         // 6. 没有打开的归档：装配不出承诺（这次拖不出去，而不是拖一个交付不了的东西）
         let empty = ArchiveModel()
@@ -271,7 +290,7 @@ private func testFilePromiseProvider() {
         let (lateDest, lateBox) = fulfill(late.promise)
         expect(waitUntil(30) { lateBox.isFinished } && lateBox.error == nil, "会话结束后承诺仍能兑现",
                lateBox.error.map { "\($0)" } ?? "")
-        expect(fm.contents(atPath: lateDest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+        expect(lateDest.lastPathComponent == "说明.txt" && fm.contents(atPath: lateDest.path) == Data("hello\n".utf8),
                "会话结束后兑现的字节一致")
     }
 }
@@ -495,6 +514,61 @@ private func testExternalFilesStillResolve() {
     }
 }
 
+/// 暂存条的拖入目标只认令牌：外部文件拖到暂存条区域不会被它接住（上一版
+/// `onDrop(of: [.fileURL])` 又无条件 `return true`，把拖到暂存条区域的外部文件
+/// 静默吞掉了），而是落到窗口整体的拖入处理；即便 SwiftUI 把外部 provider 递过来也不接。
+private func testStashBarOnlyAcceptsTokenDrops() {
+    print("拖拽 · 暂存条不吞外部文件")
+    MainActor.assumeIsolated {
+        ScratchUsage.shared.reset()
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-stash-drop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        guard let (model, _, entry, _) = openHelloZip(label: "暂存条会话") else { return }
+        let plain = work.appendingPathComponent("普通文件.txt")
+        try? Data("plain".utf8).write(to: plain)
+
+        // 1. 暂存条声明的拖入类型只有令牌：外部文件（public.file-url）匹配不上
+        expect(EntryDrag.stashDropTypes == [EntryDrag.tokenType], "暂存条只声明令牌类型",
+               "\(EntryDrag.stashDropTypes.map(\.identifier))")
+        expect(!EntryDrag.stashDropTypes.contains(.fileURL) && !EntryDrag.stashDropTypes.contains(.data)
+               && !EntryDrag.stashDropTypes.contains(.item),
+               "外部文件不会匹配暂存条的拖入目标")
+
+        // 2. 同步判定：外部 provider 不接（不 return true 吞掉），交给窗口整体处理
+        let finder = NSItemProvider(contentsOf: plain)!
+        expect(!EntryDrag.stashAccepts([finder]), "外部文件：暂存条不接")
+        expect(!EntryDrag.stashAccepts([fileURLProvider(plain)]), "只有 public.file-url 数据的 provider 也不接")
+        guard let drag = EntryDrag.makeDrag(for: entry, model: model) else {
+            expect(false, "装配承诺")
+            return
+        }
+        expect(EntryDrag.stashAccepts([tokenProvider(drag.token)]), "自己的条目：接")
+        expect(EntryDrag.stashAccepts([finder, tokenProvider(drag.token)]), "混着外部文件：接（外部那份不进暂存）")
+
+        // 3. 即便外部 provider 被递进来：暂存不变、不解压；只有带令牌的条目进暂存
+        var done = false
+        Task { @MainActor in
+            await EntryDrag.receiveStashDrop([finder], model: model)
+            done = true
+        }
+        expect(waitUntil(5) { done }, "外部文件的那次 drop 处理完")
+        expect(model.stash.isEmpty && model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0,
+               "外部文件进暂存条：不登记、不解压（由窗口整体的拖入处理）")
+        done = false
+        Task { @MainActor in
+            await EntryDrag.receiveStashDrop([tokenProvider(drag.token), finder], model: model)
+            done = true
+        }
+        expect(waitUntil(5) { done }, "混合 drop 处理完")
+        expect(model.stash.count == 1 && model.stash.first?.path == "说明.txt", "只有带令牌的条目进了暂存",
+               "\(model.stash.map(\.path))")
+        expect(model.isStashVisible, "暂存条自动显示")
+        expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0, "进暂存不解压")
+    }
+}
+
 /// 目录拖出：必须连后代一起导出。
 ///
 /// 界面里的目录有两种：归档里真有的目录记录（显式），以及按文件路径推导出来的
@@ -625,12 +699,12 @@ private func testPromiseDeliversIndependentCopy() {
             expect(false, "装配承诺")
             return
         }
-        guard let dest = expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现") else { return }
+        guard let delivered = expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现") else { return }
         expect(model.cachedPayloadCount == 1, "缓存里留了一份可复用的副本", "\(model.cachedPayloadCount)")
         let report = model.clearCaches()
         expect(report.succeeded, "没有占用时清缓存成功", report.text)
         expect(model.cachedPayloadCount == 0, "缓存副本已清")
-        expect(fm.contents(atPath: dest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+        expect(fm.contents(atPath: delivered.path) == Data("hello\n".utf8),
                "访达那份不受清缓存影响")
         expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "清缓存后再次兑现（重新解压）")
     }
@@ -665,10 +739,11 @@ private func testPromiseWritesDirectoryTree() {
                 return
             }
             expect(drag.provider.fileType == UTType.folder.identifier, "\(label)：承诺类型是文件夹", drag.provider.fileType)
-            let (dest, box) = fulfill(drag.promise)
+            let (delivered, box) = fulfill(drag.promise)
             expect(waitUntil(30) { box.isFinished }, "\(label)：兑现回调来了")
             expect(box.error == nil, "\(label)：兑现成功", box.error.map { "\($0)" } ?? "")
-            let delivered = dest.appendingPathComponent(entry.name)
+            let dest = delivered.deletingLastPathComponent()
+            expect(delivered.lastPathComponent == entry.name, "\(label)：访达给的路径就是目录本身")
             var isDir: ObjCBool = false
             expect(FileManager.default.fileExists(atPath: delivered.path, isDirectory: &isDir) && isDir.boolValue,
                    "\(label)：交付的是目录，不是文件")
@@ -676,6 +751,8 @@ private func testPromiseWritesDirectoryTree() {
                 expect(FileManager.default.fileExists(atPath: delivered.appendingPathComponent(child).path),
                        "\(label)：\(child) 在交付的目录里")
             }
+            expect(!FileManager.default.fileExists(atPath: delivered.appendingPathComponent(entry.name).path),
+                   "\(label)：没有多写出一层「照片/照片」")
             expect(children(of: dest) == [entry.name], "\(label)：目标目录里只有承诺的那一个目录", "\(children(of: dest))")
         }
         for (zip, label, explicit) in [(implicitZip, "隐式目录", false), (explicitZip, "显式目录", true)] {
@@ -1022,12 +1099,12 @@ private func testCacheClearDuringDeliveryKeepsDeliveredCopy() {
             survived = fm.fileExists(atPath: copy.path)
         }
         defer { EntryDrag.Promise.testingCopyStarted = nil }
-        guard let dest = expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现") else { return }
+        guard let delivered = expectFulfillDelivers(drag.promise, name: "说明.txt", bytes: Data("hello\n".utf8), "兑现") else { return }
         expect(reports.count == 1, "兑现期间确实执行了一次清理", "\(reports.count)")
         expect(reports.first?.inUse == 1, "清理缓存跳过了正在交付的副本", reports.first?.text ?? "nil")
         expect(survived, "正在交付的副本没被删")
         expect(model.cachedPayloadCount == 0, "索引已清（副本目录等放手后再收）", "\(model.cachedPayloadCount)")
-        expect(children(of: dest) == ["说明.txt"], "访达拿到的文件完整落在目标里")
+        expect(children(of: delivered.deletingLastPathComponent()) == ["说明.txt"], "访达拿到的文件完整落在目标里")
 
         // 2. 拖出去之后、兑现之前清理缓存：副本没了，兑现时重新解压，字节照旧
         let report = model.clearCaches()
@@ -1037,7 +1114,7 @@ private func testCacheClearDuringDeliveryKeepsDeliveredCopy() {
 
         // 3. 交付出去的文件不属于缓存：再清缓存，访达那份不受影响
         model.clearCaches()
-        expect(fm.contents(atPath: dest.appendingPathComponent("说明.txt").path) == Data("hello\n".utf8),
+        expect(fm.contents(atPath: delivered.path) == Data("hello\n".utf8),
                "已交付的文件不受清缓存影响")
     }
 }
@@ -1061,11 +1138,13 @@ private func testLockDuringDeliveryWithdrawsCopy() {
             model.lockCurrent()
         }
         defer { EntryDrag.Promise.testingCopyStarted = nil }
-        let (dest, box) = fulfill(drag.promise)
+        let (target, box) = fulfill(drag.promise)
         expect(waitUntil(30) { box.isFinished }, "兑现回调来了")
         expect(held != nil, "拷贝确实开始过")
         expect(box.error != nil, "拷贝期间被锁定：兑现失败")
-        expect(children(of: dest).isEmpty, "刚写出去的明文被撤回", "\(children(of: dest))")
+        expect(!FileManager.default.fileExists(atPath: target.path)
+               && children(of: target.deletingLastPathComponent()).isEmpty,
+               "刚写出去的明文被撤回", "\(children(of: target.deletingLastPathComponent()))")
         expect(model.isPayloadLocked(secret), "锁定已生效")
         expect(model.status.contains("锁定"), "应用内状态说明了原因", model.status)
         expect(waitUntil(5) { model.cacheSizeOnDisk() == 0 }, "锁定的明文副本在放手后被退休",
@@ -1101,12 +1180,19 @@ private func testInternalDragAndCancelDoNotExtract() {
                "拖回自己窗口：不打开、不排批量任务、不弹错误")
         expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0, "拖回自己窗口不解压")
 
-        // 3. 拖进暂存条：登记成功，仍然不解压
+        // 3. 拖进暂存条：登记成功，仍然不解压（走视图用的同一条路径）
+        expect(EntryDrag.stashAccepts([dropSide]), "暂存条接住带令牌的 drop")
         guard let item = lookup(dropSide) else {
             expect(false, "暂存条按令牌识别")
             return
         }
-        model.addToStash(archive: item.archive, path: item.path, size: item.size)
+        var received = false
+        Task { @MainActor in
+            await EntryDrag.receiveStashDrop([dropSide], model: model)
+            received = true
+        }
+        expect(waitUntil(5) { received }, "暂存条处理完 drop")
+        expect(item.path == "说明.txt", "按令牌识别出条目")
         expect(model.stash.count == 1 && model.stash.first?.path == "说明.txt", "暂存条登记了这条")
         expect(model.isStashVisible, "暂存条自动显示")
         expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
@@ -1514,33 +1600,41 @@ private func testInPlaceOverwriteKeepingTimestampsInvalidatesSource() {
     }
 }
 
-/// 承诺兑现成功：目标目录里出现同名字节一致的文件
+/// 承诺兑现成功：访达给的那个路径上就是文件本体，字节一致，不多出一层目录。
+/// 返回写出的那个路径。
+@MainActor
 @discardableResult
 private func expectFulfillDelivers(_ promise: EntryDrag.Promise, name: String, bytes: Data, _ label: String) -> URL? {
-    let (dest, box) = fulfill(promise)
+    let (target, box) = fulfill(promise, to: dropDirectory().appendingPathComponent(name))
     guard waitUntil(30, { box.isFinished }) else {
         expect(false, "\(label)：兑现回调来了")
         return nil
     }
     expect(box.error == nil, "\(label)：兑现成功", box.error.map { "\($0)" } ?? "")
-    let delivered = FileManager.default.contents(atPath: dest.appendingPathComponent(name).path)
+    let fm = FileManager.default
+    let delivered = fm.contents(atPath: target.path)
     expect(delivered == bytes, "\(label)：交付的字节逐字节正确",
            "实际 \(delivered.map { "\($0.count) 字节" } ?? "nil")")
-    return dest
+    var isDir: ObjCBool = false
+    expect(fm.fileExists(atPath: target.path, isDirectory: &isDir) && !isDir.boolValue, "\(label)：写出的路径就是文件本体")
+    expect(!fm.fileExists(atPath: target.appendingPathComponent(name).path), "\(label)：没有多写出一层同名目录")
+    return target
 }
 
 /// 承诺兑现失败：明确报错，目标目录里没有写任何文件
+@MainActor
 @discardableResult
 private func expectFulfillFails(_ promise: EntryDrag.Promise, _ label: String) -> URL? {
-    let (dest, box) = fulfill(promise)
+    let (target, box) = fulfill(promise)
     guard waitUntil(30, { box.isFinished }) else {
         expect(false, "\(label)：兑现回调来了")
         return nil
     }
     expect(box.error != nil, "\(label)：明确报错")
-    let written = children(of: dest)
+    expect(!FileManager.default.fileExists(atPath: target.path), "\(label)：访达给的路径上没有写出任何东西")
+    let written = children(of: target.deletingLastPathComponent())
     expect(written.isEmpty, "\(label)：目标目录里没有写任何文件", "\(written)")
-    return dest
+    return target
 }
 
 /// 同键合并的等待者：交付前逐个复核各自的路径。

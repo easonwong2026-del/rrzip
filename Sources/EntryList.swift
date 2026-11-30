@@ -510,12 +510,11 @@ extension ContentView {
         // 暂存条只收自己的条目拖拽：按拖拽暂存板上的一次性令牌识别，
         // 不读文件 URL、不兑现文件承诺——所以进暂存永远不解压。
         // 外部文件（访达拖进来的）不匹配这个类型，落到窗口整体的拖入处理上。
-        .onDrop(of: [EntryDrag.tokenType], isTargeted: $stashTargeted) { providers in
+        .onDrop(of: EntryDrag.stashDropTypes, isTargeted: $stashTargeted) { providers in
+            // 没有令牌的 provider（外部文件）不接：别像上一版那样 return true 把它吞掉
+            guard EntryDrag.stashAccepts(providers) else { return false }
             Task { @MainActor in
-                for provider in providers {
-                    guard let item = await EntryDrag.draggedEntry(for: provider) else { continue }
-                    model.addToStash(archive: item.archive, path: item.path, size: item.size)
-                }
+                await EntryDrag.receiveStashDrop(providers, model: model)
             }
             return true
         }

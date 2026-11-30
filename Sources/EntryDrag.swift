@@ -114,6 +114,26 @@ enum EntryDrag {
         return draggedEntry(forToken: token)
     }
 
+    // MARK: - 暂存条（应用内的拖入目标）
+
+    /// 暂存条的 `onDrop(of:)` 只认令牌类型：外部文件（访达拖进来的）不匹配，
+    /// 落到窗口整体的拖入处理上。上一版这里写成 `[.fileURL]` 又无条件 return true，
+    /// 把拖到暂存条区域的外部文件静默吞掉了。
+    @MainActor static let stashDropTypes: [UTType] = [tokenType]
+
+    /// 同步判定：没有令牌类型的 provider 一律不接——即便 SwiftUI 把它递过来也不吞。
+    static func stashAccepts(_ providers: [NSItemProvider]) -> Bool {
+        providers.contains { $0.hasItemConformingToTypeIdentifier(tokenPasteboardType.rawValue) }
+    }
+
+    /// 暂存条收到 drop：按令牌反查登记进暂存。不解压、不兑现承诺。
+    @MainActor static func receiveStashDrop(_ providers: [NSItemProvider], model: ArchiveModel) async {
+        for provider in providers {
+            guard let item = await draggedEntry(for: provider) else { continue }
+            model.addToStash(archive: item.archive, path: item.path, size: item.size)
+        }
+    }
+
     /// 把令牌写到拖拽暂存板的第一项上（`draggingSession(_:willBeginAt:)` 里调用）。
     /// 只追加一个类型，不动文件承诺那些项。
     @discardableResult
@@ -224,50 +244,61 @@ enum EntryDrag {
                                  completionHandler: @escaping (Error?) -> Void) {
             let done = CompletionBox(completionHandler)
             Task { @MainActor in
-                done.body(await fulfill(into: url))
+                done.body(await fulfill(to: url))
             }
         }
 
-        /// 访达给了目标目录，把承诺的文件写进去。每一步都是 fail-closed：
-        /// 校验不过不写字节；写了之后被锁定就撤回。
-        @MainActor func fulfill(into directory: URL) async -> Error? {
+        /// 访达给了**最终要写的那个路径**（已含 `fileNameForType` 选好、重名也由
+        /// 访达处理过的名字），把承诺的文件/目录写到那个路径上。每一步都是
+        /// fail-closed：校验不过不写字节；写了之后被锁定就撤回。
+        ///
+        /// `url` 不是目标目录：再往里 `appendingPathComponent(fileName)` 会写到
+        /// 一个不存在的路径上（`…/dest/说明.txt/说明.txt`），落盘必败。
+        @MainActor func fulfill(to destination: URL) async -> Error? {
             guard let model else {
                 return ArchiveError.tool("导出 \(entry.name) 失败：窗口已关闭")
             }
             // 1. 最终校验在这里：来源身份 + 锁定代次 + 窗口未关 + 当前未锁定。
             //    通过之后才拿到副本（命中缓存或此刻解压），之前不存在任何交付物
             let outcome = await model.heldPayloadURL(for: entry, source: source)
-            guard let url = outcome.url else {
+            guard let payload = outcome.url else {
                 if let failure = outcome.failure { model.noteExportFailure(failure, entry: entry) }
                 return ArchiveError.tool("导出 \(entry.name) 失败：来源已失效")
             }
             // 2. 副本持有到拷贝结束：清理缓存 / 淘汰 / 锁定退休都得等它放手
-            defer { ScratchUsage.shared.release(url) }
-            Self.testingCopyStarted?(url)
+            defer { ScratchUsage.shared.release(payload) }
+            Self.testingCopyStarted?(payload)
 
-            // 3. 拷进访达给的目录（后台）。重名不覆盖别人的文件
-            let target = directory.appendingPathComponent(fileName, isDirectory: entry.isDirectory)
-            let destination = entry.isDirectory ? UniquePath.directory(target) : UniquePath.file(target)
+            // 3. 写到访达给的那个路径（后台）。万一目标已被占着：不覆盖，同目录
+            //    另存——但访达只认它给的那个路径，所以另存必须如实报错，不能
+            //    「报告成功却写到了别的路径」
+            let written = entry.isDirectory ? UniquePath.directory(destination) : UniquePath.file(destination)
+            let relocated = written.path != destination.path
             let copy: Result<Void, Error> = await Task.detached {
                 do {
-                    try FileManager.default.copyItem(at: url, to: destination)
+                    try FileManager.default.copyItem(at: payload, to: written)
                     return .success(())
                 } catch {
-                    try? FileManager.default.removeItem(at: destination)
+                    try? FileManager.default.removeItem(at: written)
                     return .failure(error)
                 }
             }.value
             if case .failure(let error) = copy {
-                // 不是解压失败：是往访达给的目录里写不进去（磁盘满 / 权限），照实说
+                // 不是解压失败：是往访达给的路径写不进去（磁盘满 / 权限），照实说
                 model.status = "导出失败 · \(entry.name)"
                 model.notice = "「\(entry.name)」写入目标文件夹失败，未能拖出"
                 return error
             }
             // 4. 拷贝期间被锁定 / 换包：撤回刚写出的字节，不能让锁后的明文留在访达
             if let failure = model.validatePayloadSource(source) {
-                try? FileManager.default.removeItem(at: destination)
+                try? FileManager.default.removeItem(at: written)
                 model.noteExportFailure(failure, entry: entry)
                 return ArchiveError.tool("导出 \(entry.name) 失败：来源在拷贝期间失效")
+            }
+            if relocated {
+                model.status = "已另存 · \(entry.name)"
+                model.notice = "目标已有同名文件，「\(entry.name)」已另存为 \(written.lastPathComponent)"
+                return ArchiveError.tool("导出 \(entry.name) 失败：目标已被占用，已另存为 \(written.lastPathComponent)")
             }
             return nil
         }
