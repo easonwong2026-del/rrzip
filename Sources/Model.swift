@@ -681,13 +681,6 @@ final class ArchiveModel {
             return
         }
 
-        if let passphrase {
-            passwords[url.path] = passphrase
-            stashStore.remember(passphrase, for: url)
-            unlocked.insert(url.path)
-            // 重新拿到密钥，之前因锁定被作废的请求可以再解压了
-            payloads.unlock(url)
-        }
         // 列表产生时的文件身份在这里一次取全（设备号 / inode / 大小 / mtime /
         // ctime / 采样指纹）：它就是拖拽来源的「期望版本」。列表解出来之后
         // 同路径换包或原地覆盖，靠它对得出来；顺便把大小与修改时间带给详情栏
@@ -713,6 +706,16 @@ final class ArchiveModel {
             return
         default:
             break
+        }
+        // 密码与解锁状态只在确认「列表还是这个文件版本」之后才生效：
+        // 版本对不上说明这次列表讲的是另一个文件，密码不能留着——
+        // 否则换包后用旧密码去解新文件，或者在同路径重新打开时直接跳过提示。
+        if let passphrase {
+            passwords[url.path] = passphrase
+            stashStore.remember(passphrase, for: url)
+            unlocked.insert(url.path)
+            // 重新拿到密钥，之前因锁定被作废的请求可以再解压了
+            payloads.unlock(url)
         }
         let frame = Frame(
             archive: url, entries: entries, engine: engine, detection: detection,

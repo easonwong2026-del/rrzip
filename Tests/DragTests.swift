@@ -29,6 +29,7 @@ func runDragTests() {
     testSamePathVersionsDoNotShareWaiters()
     testPayloadOwnersAreBounded()
     testLoadRejectsArchiveReplacedDuringListing()
+    testRejectedLoadDoesNotKeepPassword()
 }
 
 private func testDragOutProvider() {
@@ -1477,17 +1478,79 @@ private func testLoadRejectsArchiveReplacedDuringListing() {
 
         // 列表刚解完就把同路径原地覆盖成 B（同 inode、内容已变）
         let model = ArchiveModel()
-        model.testingAfterListing = { try? bBytes.write(to: aZip) }
+        var replaced = false
+        model.testingAfterListing = {
+            replaced = (try? bBytes.write(to: aZip)) != nil
+        }
         model.open(url: aZip)
         expect(waitUntil(20, { model.current != nil || model.errorMessage != nil }),
                "读取有结论")
+        expect(replaced, "注入点确实完成了同路径覆盖")
         expect(model.current == nil, "列表期间换包不得建立 Frame")
         expect(model.errorMessage?.contains("重新打开") == true,
                "提示要求重新打开该压缩包", "实际 \(model.errorMessage ?? "nil")")
 
-        // 不换包时照常打开：拒绝来自版本核对，而不是这段逻辑本身
+        // 不换包时照常打开，且交付的是替换后的真实内容：拒绝来自版本核对，
+        // 不是这段逻辑把好包也挡了
         model.testingAfterListing = nil
         model.open(url: aZip)
-        expect(waitUntil(20, { model.current != nil }), "稳定归档仍可打开")
+        guard waitUntil(20, { model.current != nil }),
+              let entry = model.current?.entries.first(where: { $0.path == "same.txt" }) else {
+            expect(false, "稳定归档仍可打开")
+            return
+        }
+        expect(true, "稳定归档仍可打开")
+        var exported: URL?
+        model.payloadURL(for: entry) { exported = $0 }
+        expect(waitUntil(20, { exported != nil }), "重开后能导出")
+        let text = FileManager.default.contents(atPath: exported?.path ?? "")
+            .flatMap { String(data: $0, encoding: .utf8) }
+        expect(text == "B", "重开后交付的是替换后的内容", "实际 \(text ?? "nil")")
+    }
+}
+
+/// 身份核对失败时不得留下密码与解锁状态：那份密码属于列表时的文件版本，
+/// 换包之后再去解新文件或者绕过提示都是错的。
+private func testRejectedLoadDoesNotKeepPassword() {
+    print("拖拽 · 打开失败不留下密码")
+    guard let secret = encryptedFixture() else { return }
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("rrzip-drag-reject-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        let copy = work.appendingPathComponent("secret.7z")
+        guard (try? fm.copyItem(at: secret, to: copy)) != nil else {
+            expect(false, "复制加密样例")
+            return
+        }
+        let srcDir = work.appendingPathComponent("src", isDirectory: true)
+        try? fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try? Data("B".utf8).write(to: srcDir.appendingPathComponent("same.txt"))
+        let plain = work.appendingPathComponent("plain.zip")
+        let zip = runTool("/usr/bin/zip", ["-X", "-q", plain.path, "same.txt"], cwd: srcDir)
+        expect(zip == 0, "失败用例的替换包生成成功")
+        guard zip == 0, let replacement = try? Data(contentsOf: plain) else { return }
+
+        let model = ArchiveModel()
+        var replaced = false
+        model.testingAfterListing = {
+            replaced = (try? replacement.write(to: copy)) != nil
+        }
+        model.open(url: copy)
+        guard waitUntil(20, { model.passwordRequest != nil }),
+              let request = model.passwordRequest else {
+            expect(false, "加密包弹出密码提示")
+            return
+        }
+        model.submitPassword("pw123", requestID: request.id)
+        expect(waitUntil(20, { model.current != nil || model.errorMessage != nil }), "有结论")
+        expect(replaced, "注入点完成了同路径覆盖")
+        expect(model.current == nil, "版本对不上时不建立 Frame")
+        expect(model.passwords[copy.path] == nil, "失败后不缓存密码",
+               "实际 \(model.passwords[copy.path] ?? "nil")")
+        expect(!model.unlocked.contains(copy.path), "失败后不标记为已解锁")
     }
 }
