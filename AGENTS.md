@@ -36,17 +36,18 @@ Entitlements/  扩展签名用；Assets/ 图标与 7zz；vendor/Catalog.json 格
 | 语言 | `-swift-version 5`（Swift 5 语言模式，工具链可以是 swiftc 6.x） |
 | 并发 | 三个目标都必须通过 `-strict-concurrency=complete -warnings-as-errors`，零警告 |
 | 许可头 | 每个 `.swift` 首行 `// SPDX-License-Identifier: GPL-3.0-or-later`，次行 `// Copyright (C) 2026 rrzip contributors`；Python 用 `#` 形式 |
-| 新增文件 | 主程序自动通配；**只有被扩展或测试复用的实现**才需要登记进 `scripts/sources.sh`（见下） |
+| 新增文件 | 主程序自动通配；**只有被扩展或测试复用的实现**才需要登记进 `scripts/sources.sh`（三处消费者，见下） |
 | 签名 | `strip -x` 在 `codesign` 之前；主 app 用 `codesign --force --sign -`，**不加 `--deep`** |
 | 7zz | `Assets/7zz` 是 gitignore 的第三方二进制；**绝不给 7zz 签 `app-sandbox`** |
 | 界面 | 不新增魔法数字：颜色/字号/间距取 `Sources/Palette.swift` 的 token，判定标准见 `DESIGN.md` |
 
-登记规则（`scripts/sources.sh`）——它只服务两个消费者：`build.sh` 里的两个扩展，和 `scripts/test.sh` 的测试可执行文件。
+登记规则（`scripts/sources.sh`）——它有三个消费者：`build.sh` 的两个扩展、`scripts/check-targets.sh` 的三目标 `-typecheck`、`scripts/test.sh` 的测试可执行文件。
 
-- 主程序走 `Sources/*.swift` 通配，**纯 app 代码不用登记**；`Tests/*.swift` 也由测试脚本通配，但新测试文件必须在 `Tests/main.swift` 接上 `runXxxTests()`。
+- 主程序走 `Sources/*.swift` 通配，**纯 app 代码不用登记**。
+- `Tests/*.swift` 也由测试脚本通配；`Tests/Support.swift` 是共享脚手架（断言计数、样例包路径、夹具生成），不是测试组。新用例放进已有主题文件即可，只有**新增独立测试组**时才需要在 `Tests/main.swift` 加一行 `runXxxTests()`。
 - `ARCHIVE_CORE`：解析 / 列表 / 创建引擎层 → 三目标 + 测试
 - `SHARED_STATE`：扩展与主程序之间的跨进程状态（含 `UniquePath.swift`）→ 主程序 + 访达扩展 + 测试
-- `APP_ONLY`：主程序与测试共用的模型、界面流程与写入协调，扩展不编入
+- `APP_ONLY`：主程序与测试共用、**扩展不编入**的模型 / 界面流程 / 写入协调
 - `FINDER_CORE`：访达菜单判定（`FinderSync/MenuBuilder.swift`）
 - `QUICKLOOK_CORE`：快速查看入口（测试也用真实控制器）
 - `scripts/test.sh` 另有一处硬编码清单（`Model` / `Palette` / `Batch` / `Thumbnails` / `SaveAs`），改这几个文件名要同步
@@ -63,9 +64,9 @@ Entitlements/  扩展签名用；Assets/ 图标与 7zz；vendor/Catalog.json 格
 多窗口与访达接线（Sprint 8 / #37，改这块先读 `Sources/WindowSessions.swift` 与 `Sources/App.swift`）：
 
 - `WindowGroup` 里的 `ArchiveWindow` 每窗各持独立 `ArchiveModel`（`@State = sessions.makeModel()`），窗口之间不共享模型。
-- `WindowSessionRegistry` 是唯一的会话路由与退出协调者：`route(_:preferred:newlyCreated:)` 依次给出 `.focus`（同一个包已打开 → 聚焦复用）、`.reuse`（空闲首页窗 → 接管）、`.newWindow`；它同时持有跨窗共享的 `StashStore`，并用 `pendingJobCount` / 正式写入账本支撑退出等待。
-- 系统 open 事件先缓存进 `pendingOpen`，**首个原生窗口注册（`hasRegisteredMainWindow`）之后**才 `drainPendingOpen()`，随后 `installOpenDocumentHandler()` 接管后续 AppleEvent；提前接管会拿不到可用的 `OpenWindowAction`。
-- `FinderTaskWorker` 全程序唯一（`AppDelegate` 的 static 实例 + `FinderTaskQueue.acquireWorker()` 的 flock 执行者锁）：`claimNext()` 在锁内把 `inbox/<UUID>.json` 原子移入 `claimed/` 才算受理；启动时 `recover()` 把遗留的已领取任务写成 `interrupted` 回执，同一 UUID 只受理一次。
+- `WindowSessionRegistry` 负责会话路由，并作为 `TerminationHost` 向 `TerminationCoordinator.shared` 提供 `pendingJobCount` / `formalWrites` / `isWritingScratch`、接收退出状态迁移；**退出状态机在 `TerminationCoordinator`**，AppDelegate 只管弹窗与回答系统。`route(_:preferred:newlyCreated:)` 依次给出 `.focus`（同一个包已打开 → 聚焦复用）、`.reuse`（空闲首页窗 → 接管）、`.newWindow`；registry 同时持有跨窗共享的 `StashStore`。
+- 首个原生窗口注册（`register()` 末尾的 `DispatchQueue.main.async`）后**先** `installOpenDocumentHandler()` 接管后续 AppleEvent，**再** `drainPendingOpen()`；后者要求 `hasRegisteredMainWindow` **且** `FormalWriteLedger.shared.currentGate == .idle` 才放行。提前接管会拿不到可用的 `OpenWindowAction`。
+- `FinderTaskWorker` 全程序唯一（`AppDelegate` 的 static 实例）：`start()` 先 `acquireWorker()` 拿到 flock 执行者锁，**再** `recover()`；`claimNext()` 在队列锁内用 `renamex_np(..., RENAME_EXCL)` 把 `inbox/<UUID>.json` 原子移入 `claimed/` 才算受理，去重范围是 `claimed/` 里的同 UUID 与仍保留的终态回执；`recover()` **只**给「没有终态回执的遗留 claimed」写 `interrupted` 回执。
 
 ## 3. 准备引擎 → 必跑门禁（提交前三条全绿）
 
@@ -95,7 +96,7 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 | `check-targets.sh` | `CreateArchiveSheet` / `BatchSheet` / `TaskCard` 都有调用点；`rrzip`、`ArchivePreview`、`ArchiveFinder` 三目标 `-typecheck` 零警告 |
 | `check-tests.sh` | 输出 `全部通过（N 项）` 且 `N ≥ minimum` |
 | `build.sh` | 产出 `build/rrzip.app` 与 `build/rrzip-<版本>.dmg`，两个 appex 已嵌入并单独签名 |
-| `verify-bundle.sh` | 可执行文件齐、三个 `Info.plist` 合法、三处版本号一致、`codesign --verify --deep --strict` 通过、按包内版本定位到 `build/rrzip-<版本>.dmg` 且 `hdiutil imageinfo` 通过（**不挂载镜像核对内部 app**）、当前版本发布说明存在、CLI 冒烟（`--help` `--version` `--create` `--verify` `--extract`）通过 |
+| `verify-bundle.sh` | 可执行文件齐、三个 `Info.plist` 合法、三处版本号一致、`codesign --verify --deep --strict` 通过、按包内版本定位到 `build/rrzip-<版本>.dmg` 且 `hdiutil imageinfo` 通过（**不挂载镜像核对内部 app**）、`release-notes.sh v<包内版本>` 能取到段落、CLI 冒烟（`--help` `--version` `--create` `--verify` `--extract`）通过 |
 
 断言基线规则：
 
@@ -108,14 +109,14 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 ## 4. 发版对齐清单（顺序不能乱）
 
 1. `build.sh`：改 `APP_VERSION`（`X.Y.Z`）与 `APP_BUILD`（递增整数）。三个 plist 都由脚本生成，不要手改。
-2. `RELEASE_NOTES.md`：顶部加 `### X.Y.Z 主题`（形如 `### 2.15.0 退出前先收尾`：版本号不带 `v`，后接空格与主题）。`scripts/release-notes.sh` 靠 `### ` + 版本号 + 非数字字符定位段落，入参带不带 `v` 都接受（`KEY=${VERSION#v}`）；`verify-bundle.sh` 会用当前版本实跑一次，缺段落直接红。
+2. `RELEASE_NOTES.md`：顶部加 `### X.Y.Z 主题`（形如 `### 2.15.0 退出前先收尾`：版本号不带 `v`，后接空格与主题）。`scripts/release-notes.sh` 的匹配是 `### ` + 版本号，且版本号之后必须**不是数字、不是点，或已到行尾**（查 `2.15.0` 时，标题 `### 2.150` 不算命中）；入参带不带 `v` 都接受（`KEY=${VERSION#v}`）。`verify-bundle.sh` 会用当前版本实跑一次，缺段落直接红。
 3. 需要单版附件时再写 `RELEASE_NOTES-vX.Y.Z.md`（历史惯例，可选）。
 4. `README.md`：功能表、命令行、断言数、已知限制与实现对齐。
 5. 本机全绿：`check-targets.sh`、`check-tests.sh`、`build.sh && verify-bundle.sh`。
-6. 打 tag 前确认 `CFBundleShortVersionString` 与 `vX.Y.Z` 完全一致：`release.yml` 硬校验 `[ "v${VERSION}" = "${GITHUB_REF_NAME}" ]`，不一致直接失败。
+6. 打 tag 前确认 tag 名与 **`v` + 包内 `CFBundleShortVersionString`** 完全一致：`release.yml` 比较 `[ "v${VERSION}" = "${GITHUB_REF_NAME}" ]`，不一致直接失败。
 7. `git tag vX.Y.Z` 与推送由维护者执行；`release.yml` 负责 `rrzip-vX.Y.Z.dmg` + `.sha256` + Release 正文（取自 `build/notes.md`）。
 
-CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `workflow_dispatch`，顺序一致：`fetch-7zz.sh` → `check-tests.sh` → `check-targets.sh` → `build.sh` → `verify-bundle.sh`，均在 `macos-15` runner 上跑。本地与 CI 用同一批脚本，但工具链 / SDK 版本可能不同，**冲突时以 CI 结果为准**。
+CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `workflow_dispatch`，步骤顺序相同：`fetch-7zz.sh` → `check-tests.sh` → `check-targets.sh` → `build.sh` → `verify-bundle.sh`，均在 `macos-15` runner 上执行。交付前本地必须把同一组脚本跑到全绿。
 
 ## 5. Orca Worktree 协作约定
 
@@ -132,7 +133,7 @@ CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `wor
 - DMG 失败要删半截镜像：`build.sh` 用 `status=$?` 接住 `hdiutil` 退出码，别改回裸调用（`set -e` 会跳过清理）。
 - 扩展 entitlements 两套：ad-hoc 用 `Entitlements/ArchiveFinder-adhoc.entitlements`，正式公证由 `scripts/notarize.sh` 切到最小权限版；给扩展加权限前先读 `Docs/finder-ipc-design.md` 的收敛计划。
 - 新增或调整格式：改数据源 `vendor/Catalog.json`（或把新版 Catalog 路径传给脚本）后跑 `./scripts/gen-catalog.py` **重新生成** `Sources/FormatCatalog.swift`——直接手改生成物会在下次生成时被覆盖；随后按需调 `FormatDetector` 的后缀 / 魔数与 `ArchiveService` 的引擎选择。目录数据来自 MacPacker，许可见 `NOTICE`。
-- 密码只由主程序交互获取：`FinderTaskQueue` 的请求 / 回执与 `finder-jobs.log` 一律不写密码。公开 CLI 的 `--pass` 是既有用法（`--list` / `--verify` / `--extract` / `--create` / `--add` / `--remove` / `--thumb`）；libarchive 走进程内 API，但 `tar` / `7zz` 子进程的密码参数仍可能出现在进程参数里（已知限制，见 README）。
+- 密码：**Finder 任务需要密码时由主程序交互获取**，`FinderTaskQueue` 的请求 / 回执与 `finder-jobs.log` 一律不写密码；公开 CLI 的 `--pass` 是既有用法（`--list` / `--verify` / `--extract` / `--create` / `--add` / `--remove` / `--thumb`）。列目录走进程内 libarchive（`InProcessArchive`），但解压的 bsdtar 分支会 spawn `/usr/bin/tar --passphrase`、7z 分支是 `7zz -p`，密码仍可能出现在子进程参数里（已知限制，见 README）。
 
 ## 参考
 
