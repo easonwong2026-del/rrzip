@@ -154,7 +154,10 @@ private func testCloseReleasesInflightWaitersImmediately() {
 
         // 3. 子进程被终止，收尾干净：占位释放、active 归零、目录删除
         expect(waitUntil(10) { engine.allTerminated }, "在途子进程被终止（没等它自己退出）")
-        expect(engine.sawCancellation == [true], "引擎看到的是取消", "\(engine.sawCancellation)")
+        // 进程退出与「取消标记」之间有一瞬间的先后（termination handler 运行时机），
+        // 这里必须等，直接比较会在 CI 上偶发读到空数组。
+        expect(waitUntil(10) { engine.sawCancellation == [true] }, "引擎看到的是取消",
+               "\(engine.sawCancellation)")
         expect(waitUntil(10) { cache.inFlightJobIDs.isEmpty }, "在途登记已收尾")
         expect(jobID.map { !TaskRegistry.hasProcess(for: $0) } ?? false, "TaskRegistry 里的进程归属已释放")
         expect(!ScratchUsage.shared.isWorking && !ScratchUsage.shared.isActive(cache.scratch.path),
@@ -234,7 +237,8 @@ private func testExtractionTimeoutFailsWaitersAndTerminatesEngine() {
         expect(elapsed >= 0.09 && elapsed < 10, "放走发生在时限之后、远早于子进程自然退出的 30 秒",
                String(format: "%.2f 秒", elapsed))
         expect(waitUntil(10) { engine.allTerminated }, "子进程被终止")
-        expect(engine.sawCancellation == [true], "引擎看到的是取消", "\(engine.sawCancellation)")
+        expect(waitUntil(10) { engine.sawCancellation == [true] }, "引擎看到的是取消",
+               "\(engine.sawCancellation)")
         expect(waitUntil(10) { cache.inFlightJobIDs.isEmpty && !TaskRegistry.hasProcess(for: jobID!) },
                "占位与进程归属已释放")
         expect(!ScratchUsage.shared.isWorking && !ScratchUsage.shared.isActive(cache.scratch.path),
