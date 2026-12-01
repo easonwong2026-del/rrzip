@@ -75,6 +75,8 @@ enum AppInstaller {
     static let defaultDestination = URL(fileURLWithPath: "/Applications", isDirectory: true)
     private static let installLock = NSLock()
     private static var fm: FileManager { .default }
+    private static let runningAppExitStatus: Int32 = 42
+    private enum AuthorizationError: Error { case targetRunning }
 
     static func inspectMountedDMG(at mountPoint: URL) -> DMGContentPlan {
         let items = (try? fm.contentsOfDirectory(at: mountPoint, includingPropertiesForKeys: [.isSymbolicLinkKey],
@@ -180,10 +182,9 @@ enum AppInstaller {
             let target = directory.appendingPathComponent(app.name, isDirectory: true)
             let existing = inspectExistingApp(named: app.name, in: directory)
             let bundleID = existing?.bundleIdentifier ?? app.bundleIdentifier
+            let runningError = InstallError.appIsRunning(name: app.displayName, bundleID: bundleID)
             func checkTargetIsIdle() throws {
-                guard checkRunning(bundleID, target).isEmpty else {
-                    throw InstallError.appIsRunning(name: app.displayName, bundleID: bundleID)
-                }
+                guard checkRunning(bundleID, target).isEmpty else { throw runningError }
             }
             try checkTargetIsIdle()
             let targetType = (try? fm.attributesOfItem(atPath: target.path)[.type]) as? FileAttributeType
@@ -198,7 +199,11 @@ enum AppInstaller {
             } else {
                 guard options.allowAdminAuthorization else { throw InstallError.destinationNotWritable(target.path) }
                 try TaskRegistry.checkCancellation(jobID)
-                try authorize(authorizationScript(source: app.sourceURL, destination: target))
+                do {
+                    try authorize(authorizationScript(source: app.sourceURL, destination: target))
+                } catch AuthorizationError.targetRunning {
+                    throw runningError
+                }
             }
             return target
         }
@@ -378,6 +383,19 @@ enum AppInstaller {
         /usr/bin/ditto --rsrc --extattr --qtn --acl -- "$src" "$new"
         [ ! -L "$dst" ]
         if [ -e "$dst" ]; then
+            macos="$dst/Contents/MacOS"
+            if [ -d "$macos" ]; then
+                physical=$(cd -P -- "$macos" && /bin/pwd -P)
+                # 只比较可执行路径，排除参数里碰巧引用目标应用的进程。
+                executables=$(LC_ALL=en_US.UTF-8 /bin/ps -axww -o comm=)
+                running=$(printf '%s\\n' "$executables" | RRZIP_MACOS="$macos/" RRZIP_PHYSICAL="$physical/" /usr/bin/awk '
+                    index($0, ENVIRON["RRZIP_MACOS"]) == 1 || index($0, ENVIRON["RRZIP_PHYSICAL"]) == 1 {
+                        print 1
+                        exit
+                    }
+                ')
+                [ -z "$running" ] || exit \(runningAppExitStatus)
+            fi
             /bin/mv -fh -- "$dst" "$work/backup/"
         fi
         /bin/mv -fh -- "$new" "$dir/"
@@ -397,6 +415,9 @@ enum AppInstaller {
         end run
         """, script])
         guard result.status == 0 else {
+            if result.status == runningAppExitStatus || result.message.hasSuffix("(\(runningAppExitStatus))") {
+                throw AuthorizationError.targetRunning
+            }
             if result.message.contains("(-128)") || result.message.localizedCaseInsensitiveContains("user canceled")
                 || result.message.localizedCaseInsensitiveContains("user cancelled") {
                 throw InstallError.authorizationCancelled

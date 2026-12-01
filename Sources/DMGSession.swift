@@ -3,6 +3,7 @@
 
 import Darwin
 import Foundation
+import os
 
 enum DMGError: LocalizedError, Equatable {
     case hasLicenseAgreement
@@ -71,9 +72,13 @@ final class DMGMountRegistry: @unchecked Sendable {
     static let shared = DMGMountRegistry()
 
     private let lock = NSLock()
+    private let closed = OSAllocatedUnfairLock(initialState: false)
     private var mounts: [MountedDMG: URL] = [:]
 
     var count: Int { lock.withLock { mounts.count } }
+    var isClosed: Bool { closed.withLock { $0 } }
+
+    fileprivate func close() { closed.withLock { $0 = true } }
 
     func contains(source: URL) -> Bool {
         let path = source.resolvingSymlinksInPath().path
@@ -104,6 +109,8 @@ enum DMGSession {
 
     static func mount(_ url: URL, password: String? = nil, jobID: UUID? = nil,
                       run: CommandRunner = { try runWithInput($0, $1) }) throws -> MountedDMG {
+        let registry = DMGMountRegistry.shared
+        guard !registry.isClosed else { throw ArchiveError.cancelled }
         try TaskRegistry.checkCancellation(jobID)
         let source = url.standardizedFileURL
         let info = try probe(source)
@@ -118,7 +125,8 @@ enum DMGSession {
             throw DMGError.hasLicenseAgreement
         }
 
-        return try DMGMountRegistry.shared.withMounts { mounts in
+        return try registry.withMounts { mounts in
+            guard !registry.isClosed else { throw ArchiveError.cancelled }
             try TaskRegistry.checkCancellation(jobID)
             let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
                 .appendingPathComponent("rrzip-dmg-\(UUID().uuidString)", isDirectory: true)
@@ -149,7 +157,7 @@ enum DMGSession {
             }
             keepRoot = true
             mounts[mounted] = root
-            if let jobID, TaskRegistry.wasCancelled(jobID) {
+            if registry.isClosed || jobID.map(TaskRegistry.wasCancelled) == true {
                 detachRegistered(mounted, from: &mounts)
                 throw ArchiveError.cancelled
             }
@@ -162,7 +170,10 @@ enum DMGSession {
     }
 
     static func detachAll() {
-        DMGMountRegistry.shared.withMounts { mounts in
+        let registry = DMGMountRegistry.shared
+        // 先关闭准入，再等待进行中的 attach 和卸载归还操作锁。
+        registry.close()
+        registry.withMounts { mounts in
             for mount in Array(mounts.keys) { detachRegistered(mount, from: &mounts) }
         }
     }

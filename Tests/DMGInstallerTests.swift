@@ -170,22 +170,49 @@ private func testNativeDMGInstall() {
         }
         expect(AppInstaller.compareVersions(installed: existing, candidate: newApp) == .upgrade(from: "1.9", to: "1.10"),
                "版本数字段自然排序")
+        let mountedAttribute = try fixture.run("/usr/bin/xattr", ["-p", "com.apple.quarantine", newApp.sourceURL.path])
+        expect(!String(decoding: mountedAttribute, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               "挂载卷提供有效的 quarantine")
         try AppInstaller.installApp(from: newApp.sourceURL, options: fixture.option(destination))
         let current = AppInstaller.inspectExistingApp(named: initialApp.name, in: destination)
         expect(current?.shortVersion == "1.10" && current?.bundleVersion == "2", "原子替换发布新版本")
         expect(!fixture.fm.fileExists(atPath: installed.appendingPathComponent("old-version-only").path),
                "替换没有混入旧版文件")
         let attribute = try fixture.run("/usr/bin/xattr", ["-p", "com.apple.quarantine", installed.path])
-        expect(String(decoding: attribute, as: UTF8.self).trimmingCharacters(in: .newlines) == quarantine,
-               "替换保留新版应用的 quarantine")
+        expect(attribute == mountedAttribute, "替换保留挂载卷上新版应用的 quarantine")
         let remaining = try fixture.fm.contentsOfDirectory(atPath: destination.path)
         expect(remaining == ["Example.app"], "直接安装清理同卷临时目录")
         DMGSession.detach(mountedUpdate)
         expect(!fixture.fm.fileExists(atPath: mountedUpdate.mountPoint.path), "APFS 整盘卸载后挂载点消失")
         expect(DMGMountRegistry.shared.count == 1, "单次卸载注销对应会话")
-        DMGSession.detachAll()
+
+        let didDetach = DispatchSemaphore(value: 0)
+        var lateMountPoint: URL?
+        expectInstallerFailure("退出开始后拒绝登记已经 attach 的卷", {
+            if case ArchiveError.cancelled = $0 { return true }
+            return false
+        }) {
+            _ = try DMGSession.mount(update) { arguments, input in
+                let result = try InstallerProcess.run("/usr/bin/hdiutil", arguments, stdin: input)
+                lateMountPoint = (try? MountedDMG.parseAttachOutput(result.stdout, source: update))?.mountPoint
+                DispatchQueue.global(qos: .utility).async {
+                    DMGSession.detachAll()
+                    didDetach.signal()
+                }
+                expect(waitUntil(5) { DMGMountRegistry.shared.isClosed }, "退出在 in-flight attach 完成前关闭准入")
+                return result
+            }
+        }
+        expect(didDetach.wait(timeout: .now() + 5) == .success, "退出等待在途挂载清理")
+        expect(lateMountPoint.map { !fixture.fm.fileExists(atPath: $0.path) } == true, "被拒绝的挂载已就地卸载")
         expect(!fixture.fm.fileExists(atPath: mounted.mountPoint.path), "退出兜底卸载 HFS+")
         expect(DMGMountRegistry.shared.count == 0, "卸载后注册表归零")
+        expectInstallerFailure("退出后拒绝新挂载", {
+            if case ArchiveError.cancelled = $0 { return true }
+            return false
+        }) {
+            _ = try DMGSession.mount(update)
+        }
     }
 }
 
@@ -425,7 +452,7 @@ private func testAuthorizedInstall() {
     installerScenario("Authorization") { fixture in
         let source = try fixture.directory("source")
         let directory = try fixture.directory("dest ' $ \u{60}")
-        let name = "Example ' $ \u{60}.app"
+        let name = "Example 中文 [test] ' $ \u{60}.app"
         let app = try fixture.app(name, in: source, version: "2.0")
         let target = try fixture.app(name, in: directory)
         let denied = try fixture.directory("denied")
@@ -441,6 +468,26 @@ private func testAuthorizedInstall() {
         let roundTrip = try fixture.run("/bin/sh", ["-c", "printf '%s' \(quoted)"])
         expect(String(decoding: roundTrip, as: UTF8.self) == target.path, "shell 路径转义保留空格、引号、美元与反引号")
         let script = try AppInstaller.authorizationScript(source: app, destination: target)
+        do {
+            let executable = target.appendingPathComponent("Contents/MacOS/demo")
+            try fixture.fm.removeItem(at: executable)
+            try fixture.fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
+            try fixture.run("/usr/bin/codesign", ["--force", "--sign", "-", executable.path])
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = ["30"]
+            try process.run()
+            defer {
+                if process.isRunning { process.terminate() }
+                process.waitUntilExit()
+            }
+            let result = try InstallerProcess.run("/usr/bin/env", ["LC_ALL=C", "/bin/sh", "-c", script])
+            expect(result.status == 42 && process.isRunning, "提权脚本在替换前识别正在运行的目标", result.message)
+            expect(AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "1.9",
+                   "提权脚本因应用仍在运行而退出时保留旧版")
+            expect(try fixture.fm.contentsOfDirectory(atPath: directory.path) == [name],
+                   "复检拦截清理提权暂存")
+        }
         let failingScript = script.replacingOccurrences(of: #"/bin/mv -fh -- "$new" "$dir/""#, with: "/usr/bin/false")
         expectInstallerFailure("提权脚本发布动作失败时回滚", { $0 is ArchiveError }) {
             try fixture.run("/bin/sh", ["-c", failingScript])
@@ -458,6 +505,17 @@ private func testAuthorizedInstall() {
             ($0 as? InstallError) == .destinationNotWritable(deniedApp)
         }) {
             try AppInstaller.installApp(from: app, options: fixture.option(denied))
+        }
+        let displayName = "测试 " + app.deletingPathExtension().lastPathComponent
+        expectInstallerFailure("提权脚本退出码 42 映射为正在运行的应用", {
+            ($0 as? InstallError) == .appIsRunning(name: displayName, bundleID: "test.rrzip.installer")
+        }) {
+            try AppInstaller.installApp(from: app, options: InstallOptions(destinationDirectory: denied),
+                                        authorize: { script in
+                try AppInstaller.runAuthorizedScript(script) { _, _ in
+                    (Data(), "execution error: 该命令退出时状态为非零。 (42)", 1)
+                }
+            }, checkRunning: { _, _ in [] })
         }
         let escapedSource = try AppInstaller.shellQuote(app.path)
         expectInstallerFailure("系统取消管理员授权的错误映射", {
@@ -481,11 +539,12 @@ private func testAuthorizedInstall() {
 func runDMGInstallerTests() {
     print("DMG 挂载与应用安装")
     testDMGPlists()
-    testNativeDMGInstall()
     testDMGContentPlans()
     testEncryptedDMG()
     testSingleAppZip()
     testInstallVersionAndGuards()
     testInstallDrainsBeforeQuit()
     testAuthorizedInstall()
+    // 模拟进程退出后，注册表永久关闭。
+    testNativeDMGInstall()
 }
