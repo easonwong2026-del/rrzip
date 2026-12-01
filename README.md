@@ -47,7 +47,8 @@ macOS 原生压缩包工作台。SwiftUI + 系统 libarchive（`/usr/bin/tar`）
 | **快捷操作条** | 选中后浮出「解压到… / 导出…」 |
 | **格式识别** | 先看后缀，后缀不认识就读内容（magic number），改名/无后缀的文件也能打开 |
 | **原地编辑** | 往压缩包里加文件（`⋯ → 添加文件…`，或直接从访达拖进列表区，落点为当前目录，搜索态下也写进进入搜索前的那一层并清空搜索词）、删条目，保存后直接写回原包。同名项先弹「覆盖 / 取消」并说清会覆盖几个，文件 ↔ 目录同名直接拒绝。只对带后缀的可写 ZIP / 7Z 开放（嵌套包、只读、锁定、被外部替换、正在修改时拦下并说明原因）；加密包必须已解锁，新条目沿用原强度：ZIP 走 AES-256，7Z 加密头不降级；失效 / 循环软链、FIFO、把包自己或其所在文件夹加进自己，都在启动 7-Zip 之前拒绝 |
-| **磁盘映像** | DMG、ISO、VHD/VHDX、VDI、VMDK、QCOW2、WIM 等交给内置 7-Zip 打开 |
+| **DMG 与应用安装** | 原生 `hdiutil` 后台只读挂载 APFS / HFS+ / 加密 DMG（`com.apple.disk-image-udif` Alternate 注册）；单/多 `.app` 居中安装卡片与版本对比、`.pkg` 交接、EULA 显式移交系统挂载器、纯数据直进浏览；单 `.app` `.zip` 顶部安装横幅；`ditto --qtn` 原子替换保留 quarantine、运行中礼貌退出确认、管理员提权回滚及可选安装后移至废纸篓 |
+| **磁盘映像** | ISO、VHD/VHDX、VDI、VMDK、QCOW2、WIM 等交给内置 7-Zip 打开；DMG 走系统原生只读挂载 |
 | **命令行** | 归档创建、解压、校验、列表、识别、编辑和缩略图 |
 
 ## 命令行
@@ -83,7 +84,8 @@ macOS 原生压缩包工作台。SwiftUI + 系统 libarchive（`/usr/bin/tar`）
 | 场景 | 引擎 |
 |---|---|
 | 常规 zip / tar / gz / rar / iso 等读取 | 系统 `bsdtar`（libarchive 3.7.4） |
-| 磁盘映像（dmg / vhd / vhdx / vdi / vmdk / qcow2 / wim / chm / msi） | 内置 `7zz` |
+| DMG 只读挂载与 `.app` 安装 | 系统 `hdiutil` + `ditto`（原生支持 APFS / HFS+ / 加密 DMG） |
+| 磁盘映像（vhd / vhdx / vdi / vmdk / qcow2 / wim / chm / msi） | 内置 `7zz` |
 | 创建 7z、加密、分卷 | 内置 `7zz` |
 | 原地增删 | 内置 `7zz` |
 | 加密头 7z（libarchive 不支持） | 内置 `7zz` |
