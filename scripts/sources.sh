@@ -40,6 +40,8 @@ APP_ONLY=(
     Sources/WindowSessions.swift
     # 正式写入账本：原地编辑与访达服务靠它被退出协调看见
     Sources/FormalWriteLedger.swift
+    Sources/DMGSession.swift
+    Sources/AppInstaller.swift
     # 访达服务执行体：测试直接调，验证它进账本、走原子写
     Sources/FinderService.swift
     Sources/FinderJobKit.swift

@@ -147,10 +147,11 @@ final class TerminationCoordinator {
         var finderServices = 0
         var batchExtracts = 0
         var batchVerifications = 0
+        var appInstalls = 0
         /// 可丢弃的预览缓存写入
         var previewWrites = false
 
-        var formalWrites: Int { inPlaceEdits + finderServices + batchExtracts }
+        var formalWrites: Int { inPlaceEdits + finderServices + batchExtracts + appInstalls }
         var hasTasks: Bool { jobs > 0 || formalWrites > 0 || batchVerifications > 0 }
 
         var isEmpty: Bool { !hasTasks && !previewWrites }
@@ -175,6 +176,9 @@ final class TerminationCoordinator {
             if batchVerifications > 0 {
                 lines.append("有 \(batchVerifications) 批校验正在进行，可以等待完成或取消。")
             }
+            if appInstalls > 0 {
+                lines.append("有 \(appInstalls) 项应用安装正在进行，退出会等待安装收尾。")
+            }
             if jobs > 0 {
                 lines.append("「取消任务并退出」会取消队列里的压缩 / 解压，并等待它们收尾。")
             }
@@ -196,6 +200,7 @@ final class TerminationCoordinator {
                         finderServices: formal.finderServices,
                         batchExtracts: formal.batchExtracts,
                         batchVerifications: formal.batchVerifications,
+                        appInstalls: formal.appInstalls,
                         previewWrites: host?.isWritingScratch ?? false)
     }
 

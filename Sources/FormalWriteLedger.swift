@@ -5,7 +5,7 @@
 //  rrzip
 //
 //  跟踪队列之外、需要退出协调等待的操作。
-//  原地编辑和访达服务必须等写完，批量任务可以取消后清理。
+//  原地编辑、应用安装和访达服务必须等写完，批量任务可以取消后清理。
 //  登记要发生在派发之前，防止 ⌘Q 漏掉刚提交的任务。
 //
 
@@ -34,8 +34,9 @@ struct FormalWriteSummary: Equatable, Sendable {
     var finderServices = 0
     var batchExtracts = 0
     var batchVerifications = 0
+    var appInstalls = 0
 
-    var total: Int { inPlaceEdits + finderServices + batchExtracts + batchVerifications }
+    var total: Int { inPlaceEdits + finderServices + batchExtracts + batchVerifications + appInstalls }
     var isEmpty: Bool { total == 0 }
 }
 
@@ -48,6 +49,7 @@ struct FormalWrite: Equatable, Sendable {
         case finderService
         case batchExtract
         case batchVerify
+        case appInstall
 
         var title: String {
             switch self {
@@ -55,6 +57,7 @@ struct FormalWrite: Equatable, Sendable {
             case .finderService: return "访达服务"
             case .batchExtract: return "批量解压"
             case .batchVerify: return "批量校验"
+            case .appInstall: return "安装应用"
             }
         }
     }
@@ -156,6 +159,7 @@ final class FormalWriteLedger: @unchecked Sendable {
             case .finderService: result.finderServices += 1
             case .batchExtract: result.batchExtracts += 1
             case .batchVerify: result.batchVerifications += 1
+            case .appInstall: result.appInstalls += 1
             }
         }
         return result

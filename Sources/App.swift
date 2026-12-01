@@ -430,6 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         Self.finderTaskWorker.stopWatching()
+        DMGSession.detachAll()
     }
 
     /// 激活时补扫队列，也取旧版扩展可能留下的通知。

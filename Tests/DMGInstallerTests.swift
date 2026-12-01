@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 rrzip contributors
+
+import Darwin
+import Foundation
+
+private struct InstallerFixture {
+    let root: URL
+    let fm = FileManager.default
+
+    func directory(_ name: String) throws -> URL {
+        let url = root.appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @discardableResult
+    func app(_ name: String, in directory: URL, version: String = "1.9",
+             build: String = "1", packageType: String = "APPL", executableMode: Int = 0o755) throws -> URL {
+        let app = directory.appendingPathComponent(name, isDirectory: true)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try plist(["CFBundleDisplayName": "测试 \(app.deletingPathExtension().lastPathComponent)",
+                   "CFBundleIdentifier": "test.rrzip.installer",
+                   "CFBundleShortVersionString": version, "CFBundleVersion": build,
+                   "CFBundlePackageType": packageType, "CFBundleExecutable": "demo"])
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = macOS.appendingPathComponent("demo")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        try fm.setAttributes([.posixPermissions: executableMode], ofItemAtPath: executable.path)
+        return app
+    }
+
+    func image(_ name: String, from source: URL, fs: String = "HFS+", password: String? = nil) throws -> URL {
+        let image = root.appendingPathComponent(name + ".dmg")
+        var arguments = ["create", "-fs", fs, "-format", "UDZO", "-srcfolder", source.path,
+                         "-volname", "rrzip-\(name)-\(UUID().uuidString.prefix(8))"]
+        if password != nil { arguments += ["-encryption", "AES-128", "-stdinpass"] }
+        arguments.append(image.path)
+        try run("/usr/bin/hdiutil", arguments, input: password.map { Data(($0 + "\0").utf8) })
+        return image
+    }
+
+    @discardableResult
+    func run(_ executable: String, _ arguments: [String], input: Data? = nil) throws -> Data {
+        let result = try InstallerProcess.run(executable, arguments, stdin: input)
+        guard result.status == 0 else { throw ArchiveError.tool(result.message) }
+        return result.stdout
+    }
+
+    func option(_ destination: URL) -> InstallOptions {
+        InstallOptions(destinationDirectory: destination, allowAdminAuthorization: false)
+    }
+}
+
+private func plist(_ dictionary: [String: Any]) throws -> Data {
+    try PropertyListSerialization.data(fromPropertyList: dictionary, format: .xml, options: 0)
+}
+
+private func installerScenario(_ name: String, _ body: (InstallerFixture) throws -> Void) {
+    let root = fixtures.appendingPathComponent("installer-" + name, isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try body(InstallerFixture(root: root))
+    } catch {
+        expect(false, name, error.localizedDescription)
+    }
+}
+
+private func expectInstallerFailure(_ name: String, _ matches: (Error) -> Bool, _ operation: () throws -> Void) {
+    do {
+        try operation()
+        expect(false, name, "操作意外成功")
+    } catch {
+        expect(matches(error), name, error.localizedDescription)
+    }
+}
+
+private func needsDMGPassword(_ error: Error) -> Bool {
+    if case ArchiveError.needsPassword = error { return true }
+    return false
+}
+
+private func testDMGPlists() {
+    installerScenario("DMG plist") { fixture in
+        for (encrypted, license) in [(false, false), (true, false), (false, true), (true, true)] {
+            let data = try plist(["Format": "UDZO", "Properties": [
+                "Encrypted": encrypted, "Software License Agreement": license
+            ]])
+            let info = try DMGImageInfo.parseImageInfo(data)
+            expect(info == DMGImageInfo(isEncrypted: encrypted, hasLicenseAgreement: license, format: "UDZO"),
+                   "解析映像属性（加密 \(encrypted)，许可 \(license)）")
+        }
+        expectInstallerFailure("缺少 Properties 的 plist 被拒绝", { $0 is DMGError }) {
+            _ = try DMGImageInfo.parseImageInfo(plist(["Format": "UDZO"]))
+        }
+        let source = fixture.root.appendingPathComponent("示例.dmg")
+        let single = try MountedDMG.parseAttachOutput(
+            plist(["system-entities": [["dev-entry": "/dev/disk4s1", "mount-point": "/Volumes/Sample"]]]),
+            source: source
+        )
+        expect(single.source == source && single.deviceNode == "/dev/disk4s1", "单分区无根设备时使用挂载分区")
+        expect(single.mountPoint.path == "/Volumes/Sample", "读出单分区挂载路径")
+        let multiple = try MountedDMG.parseAttachOutput(plist(["system-entities": [
+            ["dev-entry": "/dev/disk5"],
+            ["dev-entry": "/dev/disk4", "content-hint": "GUID_partition_scheme"],
+            ["dev-entry": "/dev/disk4s1"],
+            ["dev-entry": "/dev/disk5s1", "mount-point": "/private/tmp/rrzip mount/测试卷"],
+            ["dev-entry": "/dev/disk5s2", "mount-point": "/private/tmp/rrzip mount/第二卷"]
+        ]]), source: source)
+        expect(multiple.deviceNode == "/dev/disk4", "APFS 选择物理根设备用于卸载")
+        expect(multiple.mountPoint.path == "/private/tmp/rrzip mount/测试卷", "保留首个嵌套挂载路径与空格")
+        expectInstallerFailure("无挂载卷的 attach 输出被拒绝", { $0 is DMGError }) {
+            _ = try MountedDMG.parseAttachOutput(plist(["system-entities": [["dev-entry": "/dev/disk4"]]]),
+                                                 source: source)
+        }
+    }
+}
+
+private func testNativeDMGInstall() {
+    installerScenario("DMG install") { fixture in
+        let initial = try fixture.directory("initial")
+        let updated = try fixture.directory("updated")
+        let destination = try fixture.directory("Applications")
+        let sourceApp = try fixture.app("Example.app", in: initial)
+        let nextApp = try fixture.app("Example.app", in: updated, version: "1.10", build: "2")
+        try Data("old".utf8).write(to: sourceApp.appendingPathComponent("old-version-only"))
+        try Data().write(to: initial.appendingPathComponent(".DS_Store"))
+        try fixture.fm.createSymbolicLink(atPath: initial.appendingPathComponent("Applications").path,
+                                         withDestinationPath: "/Applications")
+        let quarantine = "0083;00000000;rrzip-tests;"
+        try fixture.run("/usr/bin/xattr", ["-w", "com.apple.quarantine", quarantine, nextApp.path])
+        let image = try fixture.image("example", from: initial)
+        let update = try fixture.image("example-update", from: updated, fs: "APFS")
+        let info = try DMGSession.probe(image)
+        expect(info.format == "UDZO" && !info.isEncrypted && !info.hasLicenseAgreement, "真实 HFS+ 映像预检")
+        let mounted = try DMGSession.mount(image)
+        defer { DMGSession.detach(mounted) }
+        expect(DMGMountRegistry.shared.count == 1, "挂载进入进程注册表")
+        let readOnly = try mounted.mountPoint.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly
+        expect(readOnly == true, "真实磁盘映像以只读方式挂载")
+        let entries = try DMGSession.listEntries(in: mounted.mountPoint)
+        expect(entries.contains { $0.path == "Example.app/Contents/MacOS/demo" && $0.size > 0 && $0.modifiedDate != nil },
+               "列出映像内应用文件的相对路径、大小与日期", "\(entries.map(\.path))")
+        expect(entries.contains { $0.path == "Applications" && $0.symlinkTarget == "/Applications" },
+               "浏览仍列出 Applications 软链")
+        expect(!entries.contains { $0.path.contains(".DS_Store") || $0.path.hasPrefix(".fseventsd") },
+               "浏览过滤系统卷元数据")
+        guard case .singleApp(let initialApp) = AppInstaller.inspectMountedDMG(at: mounted.mountPoint) else {
+            return expect(false, "真实 HFS+ DMG 识别单应用")
+        }
+        expect(initialApp.displayName == "测试 Example" && initialApp.bundleIdentifier == "test.rrzip.installer",
+               "从挂载应用读取显示名和标识")
+        expect(AppInstaller.inspectExistingApp(named: initialApp.name, in: destination) == nil, "安装前没有同名应用")
+        expect(AppInstaller.compareVersions(installed: nil, candidate: initialApp) == .freshInstall, "首次安装")
+        let installed = try AppInstaller.installApp(from: initialApp.sourceURL, options: fixture.option(destination))
+        expect(installed == destination.resolvingSymlinksInPath().appendingPathComponent(initialApp.name, isDirectory: true),
+               "应用落盘到目标目录")
+        let existing = AppInstaller.inspectExistingApp(named: initialApp.name, in: destination)
+        expect(existing?.shortVersion == "1.9" && existing?.bundleVersion == "1", "读取旧版应用版本")
+        expect(fixture.fm.isExecutableFile(atPath: installed.appendingPathComponent("Contents/MacOS/demo").path),
+               "复制保留可执行权限")
+
+        let mountedUpdate = try DMGSession.mount(update)
+        defer { DMGSession.detach(mountedUpdate) }
+        expect(DMGMountRegistry.shared.count == 2, "APFS 与 HFS+ 挂载会话独立")
+        guard case .singleApp(let newApp) = AppInstaller.inspectMountedDMG(at: mountedUpdate.mountPoint) else {
+            return expect(false, "真实 APFS DMG 识别单应用")
+        }
+        expect(AppInstaller.compareVersions(installed: existing, candidate: newApp) == .upgrade(from: "1.9", to: "1.10"),
+               "版本数字段自然排序")
+        try AppInstaller.installApp(from: newApp.sourceURL, options: fixture.option(destination))
+        let current = AppInstaller.inspectExistingApp(named: initialApp.name, in: destination)
+        expect(current?.shortVersion == "1.10" && current?.bundleVersion == "2", "原子替换发布新版本")
+        expect(!fixture.fm.fileExists(atPath: installed.appendingPathComponent("old-version-only").path),
+               "替换没有混入旧版文件")
+        let attribute = try fixture.run("/usr/bin/xattr", ["-p", "com.apple.quarantine", installed.path])
+        expect(String(decoding: attribute, as: UTF8.self).trimmingCharacters(in: .newlines) == quarantine,
+               "替换保留新版应用的 quarantine")
+        let remaining = try fixture.fm.contentsOfDirectory(atPath: destination.path)
+        expect(remaining == ["Example.app"], "直接安装清理同卷临时目录")
+        DMGSession.detach(mountedUpdate)
+        expect(!fixture.fm.fileExists(atPath: mountedUpdate.mountPoint.path), "APFS 整盘卸载后挂载点消失")
+        expect(DMGMountRegistry.shared.count == 1, "单次卸载注销对应会话")
+        DMGSession.detachAll()
+        expect(!fixture.fm.fileExists(atPath: mounted.mountPoint.path), "退出兜底卸载 HFS+")
+        expect(DMGMountRegistry.shared.count == 0, "卸载后注册表归零")
+    }
+}
+
+private func testDMGContentPlans() {
+    installerScenario("DMG plans") { fixture in
+        let packages = try fixture.directory("packages")
+        try fixture.app("Main.app", in: packages)
+        try Data().write(to: packages.appendingPathComponent("Install.pkg"))
+        try fixture.fm.createDirectory(at: packages.appendingPathComponent("Tools.mpkg"),
+                                       withIntermediateDirectories: true)
+        let packageImage = try DMGSession.mount(fixture.image("packages", from: packages))
+        defer { DMGSession.detach(packageImage) }
+        if case .installerPackages(let urls) = AppInstaller.inspectMountedDMG(at: packageImage.mountPoint) {
+            expect(urls.map(\.lastPathComponent) == ["Install.pkg", "Tools.mpkg"], "顶层 pkg 和 mpkg 优先于应用")
+        } else {
+            expect(false, "真实安装器 DMG 分类")
+        }
+
+        let multiple = try fixture.directory("multiple")
+        for name in ["A.app", "B.APP", "Uninstall.app", "Some Helper.app", "Updater.app", ".Hidden.app"] {
+            try fixture.app(name, in: multiple)
+        }
+        try fixture.app("NoExecute.app", in: multiple, executableMode: 0o644)
+        try fixture.app("WrongType.app", in: multiple, packageType: "BNDL")
+        try fixture.fm.createSymbolicLink(atPath: multiple.appendingPathComponent("Alias.app").path,
+                                         withDestinationPath: "A.app")
+        let multipleImage = try DMGSession.mount(fixture.image("multi", from: multiple))
+        defer { DMGSession.detach(multipleImage) }
+        if case .multipleApps(let apps) = AppInstaller.inspectMountedDMG(at: multipleImage.mountPoint) {
+            expect(apps.map(\.name) == ["A.app", "B.APP"], "多应用 DMG 排除隐藏、软链、辅助和无效应用")
+        } else {
+            expect(false, "真实多应用 DMG 分类")
+        }
+
+        let plain = try fixture.directory("plain")
+        try Data().write(to: plain.appendingPathComponent("Data.txt"))
+        let plainImage = try DMGSession.mount(fixture.image("data", from: plain))
+        defer { DMGSession.detach(plainImage) }
+        expect(AppInstaller.inspectMountedDMG(at: plainImage.mountPoint) == .plainFiles, "真实纯数据 DMG 分类")
+        let entries = try DMGSession.listEntries(in: plainImage.mountPoint)
+        expect(entries.contains { $0.path == "Data.txt" }, "可以浏览纯数据 DMG")
+
+        let helpers = try fixture.directory("helpers")
+        try fixture.app("Updater.app", in: helpers)
+        if case .singleApp(let app) = AppInstaller.inspectMountedDMG(at: helpers) {
+            expect(app.name == "Updater.app", "只有辅助应用时保留候选")
+        } else {
+            expect(false, "只有辅助应用时仍可安装")
+        }
+    }
+}
+
+private func testEncryptedDMG() {
+    installerScenario("Encrypted DMG") { fixture in
+        let plain = try fixture.directory("source")
+        try Data("encrypted".utf8).write(to: plain.appendingPathComponent("secret.txt"))
+        let password = "测试 pipe ' $ " + UUID().uuidString
+        let image = try fixture.image("encrypted", from: plain, password: password)
+        let info = try DMGSession.probe(image)
+        expect(info.isEncrypted && info.format == nil, "无密码时探测真实 AES-128 DMG")
+        expectInstallerFailure("加密 DMG 缺密码", needsDMGPassword) { _ = try DMGSession.mount(image) }
+        expectInstallerFailure("加密 DMG 错密码", needsDMGPassword) {
+            _ = try DMGSession.mount(image, password: "incorrect")
+        }
+        let licensed = try plist(["Properties": ["Encrypted": true, "Software License Agreement": true]])
+        expectInstallerFailure("加密 DMG 解锁后仍会拒绝带许可协议的挂载", {
+            ($0 as? DMGError) == .hasLicenseAgreement
+        }) {
+            _ = try DMGSession.mount(image, password: password) { arguments, _ in
+                expect(arguments.first == "imageinfo", "发现许可协议前只查询映像属性")
+                return (licensed, "", 0)
+            }
+        }
+        var commands: [String] = []
+        let mounted = try DMGSession.mount(image, password: password) { arguments, input in
+            commands.append(arguments[0])
+            expect(arguments.contains("-stdinpass") && !arguments.contains { $0.contains(password) },
+                   "\(arguments[0]) 参数包含 -stdinpass，密码只走管道")
+            expect(input == Data((password + "\0").utf8), "\(arguments[0]) 的标准输入以 NUL 结束")
+            return try InstallerProcess.run("/usr/bin/hdiutil", arguments, stdin: input)
+        }
+        defer { DMGSession.detach(mounted) }
+        expect(commands == ["imageinfo", "attach"], "用密码先预检许可协议再挂载")
+        let entries = try DMGSession.listEntries(in: mounted.mountPoint)
+        expect(entries.contains { $0.path == "secret.txt" }, "通过 stdin 密码挂载并列出加密映像")
+        DMGSession.detach(mounted)
+        expect(DMGMountRegistry.shared.count == 0, "加密映像挂载清理完毕")
+    }
+}
+
+private func testSingleAppZip() {
+    let plistEntry = ArchiveEntry(path: "Example.app/Contents/Info.plist", size: 100, modified: "", mode: "-")
+    let executable = ArchiveEntry(path: "Example.app/Contents/MacOS/demo", size: 42, modified: "", mode: "-")
+    let noise = ["__MACOSX/._Example.app", ".DS_Store", "._Example.app"].map {
+        ArchiveEntry(path: $0, size: 1, modified: "", mode: "-")
+    }
+    let entries = [plistEntry, executable]
+    expect(AppInstaller.inspectZipEntries(entries + noise) ==
+           ZipAppCandidate(name: "Example.app", entryPrefix: "Example.app/", displayName: "Example", estimatedSize: 142),
+           "ZIP 索引允许 macOS 元数据")
+    for path in ["Second.app/", "readme.txt", "folder/readme.txt", "/Example.app/extra", "Example.app/../extra"] {
+        let extra = ArchiveEntry(path: path, size: 0, modified: "", mode: "-")
+        expect(AppInstaller.inspectZipEntries(entries + [extra]) == nil, "ZIP 拒绝附加条目 \(path)")
+    }
+    expect(AppInstaller.inspectZipEntries([executable]) == nil, "ZIP 应用必须有 Info.plist")
+    expect(AppInstaller.inspectZipEntries([plistEntry]) == nil, "ZIP 应用必须有 MacOS 文件")
+
+    installerScenario("ZIP install") { fixture in
+        let source = try fixture.directory("source")
+        let destination = try fixture.directory("Applications")
+        let app = try fixture.app("Example.app", in: source)
+        let link = app.appendingPathComponent("Contents/demo-link")
+        try fixture.fm.createSymbolicLink(atPath: link.path, withDestinationPath: "MacOS/demo")
+        let zip = fixture.root.appendingPathComponent("signed app.zip")
+        try fixture.run("/usr/bin/ditto", ["-ck", "--sequesterRsrc", "--keepParent", "--", app.path, zip.path])
+        let listed = try ArchiveService.list(zip, password: nil)
+        guard let candidate = AppInstaller.inspectZipEntries(listed) else {
+            return expect(false, "真实 ditto 单应用 ZIP 识别")
+        }
+        expect(candidate.name == "Example.app" && candidate.estimatedSize > 0, "真实 ZIP 候选包含名称与估算大小")
+        let installed = try AppInstaller.installAppFromZip(archive: zip, candidate: candidate,
+                                                         options: fixture.option(destination))
+        expect(fixture.fm.isExecutableFile(atPath: installed.appendingPathComponent("Contents/MacOS/demo").path),
+               "ditto 解压安装保留执行权限")
+        let installedLink = try fixture.fm.destinationOfSymbolicLink(
+            atPath: installed.appendingPathComponent("Contents/demo-link").path)
+        expect(installedLink == "MacOS/demo", "ditto 解压安装保留应用内部软链")
+        expect(AppInstaller.inspectExistingApp(named: candidate.name, in: destination)?.shortVersion == "1.9",
+               "从 ZIP 安装真实合法应用")
+
+        try fixture.fm.removeItem(at: link)
+        try fixture.fm.createSymbolicLink(atPath: link.path, withDestinationPath: "../../../outside")
+        let unsafe = fixture.root.appendingPathComponent("unsafe.zip")
+        try fixture.run("/usr/bin/ditto", ["-ck", "--keepParent", "--", app.path, unsafe.path])
+        expectInstallerFailure("ZIP 解压前拒绝逃逸软链", {
+            if case ArchiveError.unsafePath = $0 { return true }
+            return false
+        }) {
+            _ = try AppInstaller.installAppFromZip(archive: unsafe, candidate: candidate,
+                                                  options: fixture.option(destination))
+        }
+    }
+}
+
+private func testInstallVersionAndGuards() {
+    installerScenario("Install guards") { fixture in
+        let source = try fixture.directory("source")
+        let directory = try fixture.directory("Applications")
+        let app = try fixture.app("Example.app", in: source, version: "2.0", build: "10")
+        let target = try fixture.app("Example.app", in: directory, version: "1.0")
+        guard case .singleApp(let candidate) = AppInstaller.inspectMountedDMG(at: source) else {
+            return expect(false, "测试应用合法")
+        }
+        for (version, build, expected): (String?, String?, VersionRelation) in [
+            ("2.1", "1", .downgrade(from: "2.1", to: "2.0")),
+            ("2.0", "9", .upgrade(from: "9", to: "10")),
+            ("2.0", "11", .downgrade(from: "11", to: "10")),
+            ("2.0", "10", .reinstall(version: "2.0")),
+            ("2.0", nil, .reinstall(version: "2.0")),
+            (nil, nil, .replaceExisting)
+        ] {
+            let existing = ExistingAppInfo(url: target, bundleIdentifier: nil, shortVersion: version, bundleVersion: build)
+            expect(AppInstaller.compareVersions(installed: existing, candidate: candidate) == expected,
+                   "版本判定 \(version ?? "无短版本")/\(build ?? "无构建号")")
+        }
+        let ledger = FormalWriteLedger.shared
+        expectInstallerFailure("运行中的应用拒绝替换", {
+            ($0 as? InstallError) == .appIsRunning(name: candidate.displayName, bundleID: candidate.bundleIdentifier)
+        }) {
+            try AppInstaller.installApp(from: app, options: fixture.option(directory), checkRunning: { id, url in
+                expect(id == candidate.bundleIdentifier && url.lastPathComponent == target.lastPathComponent,
+                       "查运行状态同时提供 bundle ID 和目标路径")
+                expect(ledger.summary() == FormalWriteSummary(appInstalls: 1), "检查运行状态前已登记安装")
+                return [12345]
+            })
+        }
+        expect(ledger.isEmpty, "安装失败仍注销账本")
+        expect(AppInstaller.inspectExistingApp(named: candidate.name, in: directory)?.shortVersion == "1.0",
+               "运行中拦截保留旧应用")
+        let jobID = UUID()
+        try TaskRegistry.claim(jobID)
+        defer { TaskRegistry.release(jobID) }
+        var runningChecks = 0
+        expectInstallerFailure("复制后取消仍保留旧应用", {
+            if case ArchiveError.cancelled = $0 { return true }
+            return false
+        }) {
+            try AppInstaller.installApp(from: app, options: fixture.option(directory), jobID: jobID,
+                                        checkRunning: { _, _ in
+                runningChecks += 1
+                if runningChecks == 2 { TaskRegistry.cancel(jobID) }
+                return []
+            })
+        }
+        expect(AppInstaller.inspectExistingApp(named: candidate.name, in: directory)?.shortVersion == "1.0",
+               "取消没有发布新应用")
+        let remaining = try fixture.fm.contentsOfDirectory(atPath: directory.path)
+        expect(remaining == ["Example.app"], "取消清理安装暂存")
+
+        defer { ledger.setGate(.idle) }
+        for gate in [FormalWriteGate.waiting, .cancelling] {
+            ledger.setGate(gate)
+            expectInstallerFailure("退出闸门 \(gate.rawValue) 拒绝安装", {
+                ($0 as? InstallError) == .rejectedByTermination
+            }) {
+                try AppInstaller.installApp(from: app, options: fixture.option(directory), checkRunning: { _, _ in
+                    expect(false, "退出来临时不得进行安装预检查")
+                    return []
+                })
+            }
+        }
+    }
+}
+
+private func testInstallDrainsBeforeQuit() {
+    MainActor.assumeIsolated {
+        let ledger = FormalWriteLedger.shared
+        guard let token = ledger.begin(.appInstall, label: "Example.app") else {
+            return expect(false, "退出前登记应用安装")
+        }
+        defer { ledger.reset() }
+        let coordinator = TerminationCoordinator()
+        coordinator.defersPrompt = false
+        coordinator.ask = { .cancelAndQuit }
+        expect(coordinator.workload.appInstalls == 1 && coordinator.workload.formalWrites == 1,
+               "退出协调将应用安装计入必须等待的写入")
+        expect(coordinator.requestTermination() == .terminateLater, "应用安装进行中请求退出会挂起")
+        expect(coordinator.state == .cancelling && coordinator.terminateCount == 0,
+               "取消并退出等待应用安装完成")
+        ledger.end(token)
+        coordinator.noteWorkDrained()
+        expect(coordinator.terminateCount == 1, "应用安装收尾后才退出")
+    }
+}
+
+private func testAuthorizedInstall() {
+    installerScenario("Authorization") { fixture in
+        let source = try fixture.directory("source")
+        let directory = try fixture.directory("dest ' $ \u{60}")
+        let name = "Example ' $ \u{60}.app"
+        let app = try fixture.app(name, in: source, version: "2.0")
+        let target = try fixture.app(name, in: directory)
+        let denied = try fixture.directory("denied")
+        try fixture.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: denied.path)
+        defer { try? fixture.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: denied.path) }
+
+        for path in ["relative.app", "/absolute\0path.app"] {
+            expectInstallerFailure("拒绝无效的 shell 路径", { $0 is InstallError }) {
+                _ = try AppInstaller.shellQuote(path)
+            }
+        }
+        let quoted = try AppInstaller.shellQuote(target.path)
+        let roundTrip = try fixture.run("/bin/sh", ["-c", "printf '%s' \(quoted)"])
+        expect(String(decoding: roundTrip, as: UTF8.self) == target.path, "shell 路径转义保留空格、引号、美元与反引号")
+        let script = try AppInstaller.authorizationScript(source: app, destination: target)
+        let failingScript = script.replacingOccurrences(of: #"/bin/mv -fh -- "$new" "$dir/""#, with: "/usr/bin/false")
+        expectInstallerFailure("提权脚本发布动作失败时回滚", { $0 is ArchiveError }) {
+            try fixture.run("/bin/sh", ["-c", failingScript])
+        }
+        expect(AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "1.9",
+               "提权脚本回滚保留原应用")
+        try fixture.run("/bin/sh", ["-c", script])
+        expect(AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "2.0",
+               "提权脚本按字面路径完成替换")
+        let remaining = try fixture.fm.contentsOfDirectory(atPath: directory.path)
+        expect(remaining == [name], "提权成功与回滚后均清理暂存与备份")
+
+        let deniedApp = denied.resolvingSymlinksInPath().appendingPathComponent(name).path
+        expectInstallerFailure("禁止提权时报告目录不可写", {
+            ($0 as? InstallError) == .destinationNotWritable(deniedApp)
+        }) {
+            try AppInstaller.installApp(from: app, options: fixture.option(denied))
+        }
+        let escapedSource = try AppInstaller.shellQuote(app.path)
+        expectInstallerFailure("系统取消管理员授权的错误映射", {
+            ($0 as? InstallError) == .authorizationCancelled
+        }) {
+            try AppInstaller.installApp(from: app, options: InstallOptions(destinationDirectory: denied),
+                                        authorize: { script in
+                try AppInstaller.runAuthorizedScript(script) { executable, args in
+                    expect(executable == "/usr/bin/osascript" && args[1].contains("with administrator privileges"),
+                           "目录不可写时选择管理员授权")
+                    expect(args.last == script && script.contains(escapedSource),
+                           "shell 脚本通过 AppleScript 参数按原样传入")
+                    return (Data(), "execution error: 用户已取消。 (-128)", 1)
+                }
+            })
+        }
+        expect(FormalWriteLedger.shared.isEmpty, "取消管理员授权后账本归零")
+    }
+}
+
+func runDMGInstallerTests() {
+    print("DMG 挂载与应用安装")
+    testDMGPlists()
+    testNativeDMGInstall()
+    testDMGContentPlans()
+    testEncryptedDMG()
+    testSingleAppZip()
+    testInstallVersionAndGuards()
+    testInstallDrainsBeforeQuit()
+    testAuthorizedInstall()
+}
