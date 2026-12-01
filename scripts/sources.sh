@@ -56,6 +56,8 @@ APP_ONLY=(
     Sources/EntryDragSource.swift
     # 原地添加的门禁与预检：纯逻辑，测试直接构造输入逐条断言
     Sources/InPlaceAdd.swift
+    # 「在访达中显示」的唯一出口：测试要验抑制开关与注入点
+    Sources/FinderReveal.swift
     # 拖入分区路由、悬停高亮状态与松手执行：纯逻辑，测试逐块断言
     Sources/DropRouter.swift
 )

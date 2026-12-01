@@ -130,6 +130,7 @@ CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `wor
 ## 6. 常见坑
 
 - 顺序：`strip` → `codesign`。反过来签名当场失效。
+- 「在访达中显示」只有一个出口：`FinderReveal.reveal(...)`（`Sources/FinderReveal.swift`）。`NSWorkspace.activateFileViewerSelecting` 每调一次就新开一个访达窗口、不复用，测试套件一轮会在临时目录里开好几个；`scripts/test.sh` 已 `export RRZIP_SUPPRESS_REVEAL=1` 关掉测试期的唤起，新增唤起点不要再直接调 NSWorkspace。
 - DMG 失败要删半截镜像：`build.sh` 用 `status=$?` 接住 `hdiutil` 退出码，别改回裸调用（`set -e` 会跳过清理）。
 - 扩展 entitlements 两套：ad-hoc 用 `Entitlements/ArchiveFinder-adhoc.entitlements`，正式公证由 `scripts/notarize.sh` 切到最小权限版；给扩展加权限前先读 `Docs/finder-ipc-design.md` 的收敛计划。
 - 新增或调整格式：改数据源 `vendor/Catalog.json`（或把新版 Catalog 路径传给脚本）后跑 `./scripts/gen-catalog.py` **重新生成** `Sources/FormatCatalog.swift`——直接手改生成物会在下次生成时被覆盖；随后按需调 `FormatDetector` 的后缀 / 魔数与 `ArchiveService` 的引擎选择。目录数据来自 MacPacker，许可见 `NOTICE`。

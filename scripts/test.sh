@@ -4,6 +4,12 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+# 测试期止血："在访达中显示"每调一次就新开一个访达窗口（不复用），一轮完整套件会在
+# 临时目录里唤起好几次，跑几轮累积几十个窗口后 Finder 常驻内存与 CPU 都下不来。
+# 只关测试进程里的唤起，真实用户不设这个变量，行为不变。
+# 开关与注入点在 Sources/FinderReveal.swift。
+export RRZIP_SUPPRESS_REVEAL=1
+
 FIX=$(mktemp -d)
 # 清理失败不能改写测试结果：Finder 在测试期间生成的 .DS_Store 会让 rm -rf 报
 # "Directory not empty"，trap 的退出码会顶掉真正的结果（CI 上已复现）。

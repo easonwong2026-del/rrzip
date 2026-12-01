@@ -477,7 +477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 退出流程已接管：这次请求根本没执行，不弹窗、不报错
             guard !result.rejected else { return }
             if let output = result.output {
-                NSWorkspace.shared.activateFileViewerSelecting([output])
+                FinderReveal.reveal(output)
             } else {
                 let alert = NSAlert()
                 alert.messageText = "压缩失败"
@@ -501,9 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !outcome.rejected else { return }
             let failed = outcome.failed
             if failed.isEmpty {
-                NSWorkspace.shared.activateFileViewerSelecting(
-                    urls.map { $0.deletingLastPathComponent() }
-                )
+                FinderReveal.reveal(urls.map { $0.deletingLastPathComponent() })
             } else {
                 let alert = NSAlert()
                 alert.messageText = "有 \(failed.count) 个包没能解压"
@@ -524,7 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let outcome = await task.value
             guard !outcome.rejected else { return }
             if !outcome.made.isEmpty {
-                NSWorkspace.shared.activateFileViewerSelecting(outcome.made)
+                FinderReveal.reveal(outcome.made)
             }
             // 以前单个失败被 try? 吞掉，界面只显示成功的那几个。
             // 服务入口没有进度，至少要如实说清哪些没成。
