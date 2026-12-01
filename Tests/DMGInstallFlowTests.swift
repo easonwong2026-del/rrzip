@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 rrzip contributors
+
+import Foundation
+import os
+
+@MainActor
+private func installFlowScenario(_ name: String, _ body: (InstallerFixture, ArchiveModel) throws -> Void) {
+    let root = fixtures.appendingPathComponent("install-flow-" + name, isDirectory: true)
+    let model = ArchiveModel()
+    let firstMountCount = DMGMountRegistry.shared.count
+    defer {
+        model.closeWindow()
+        expect(waitUntil { DMGMountRegistry.shared.count == firstMountCount }, "\(name) 清理了挂载")
+    }
+    do {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try body(InstallerFixture(root: root), model)
+    } catch {
+        expect(false, name, error.localizedDescription)
+    }
+}
+
+@MainActor
+private func openInstallArchive(_ url: URL, in model: ArchiveModel) -> Bool {
+    model.openInSession(url)
+    let opened = waitUntil { !model.isLoading && model.current?.archive == url }
+    expect(opened, "窗口打开 \(url.lastPathComponent)", model.errorMessage ?? model.status)
+    return opened
+}
+
+@MainActor
+private func testNativeDiskImageBrowsing() {
+    installFlowScenario("APFS 单应用与浏览") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source, version: "2.3")
+        let folder = source.appendingPathComponent("Docs", isDirectory: true)
+        try fixture.fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let data = Data("镜像文件".utf8)
+        try data.write(to: folder.appendingPathComponent("说明.txt"))
+        let external = source.appendingPathComponent("External")
+        try fixture.fm.createSymbolicLink(atPath: external.path, withDestinationPath: "/Applications")
+        let image = try fixture.image("single-apfs", from: source, fs: "APFS")
+        guard openInstallArchive(image, in: model),
+              case let .dmg(volume, .singleApp(app))? = model.installation?.content else {
+            return expect(false, "APFS 镜像进入单应用流程")
+        }
+        expect(model.showsDMGInstallCard && !model.canBrowseArchive, "单应用 DMG 默认展示居中安装卡")
+        expect(app.displayName == "测试 Example" && app.shortVersion == "2.3" && (app.size ?? 0) > 0,
+               "单应用卡片拿到真实名称、版本和体积")
+        expect(DMGMountRegistry.shared.count == 1, "窗口持有一个挂载")
+        model.browseDiskImage()
+        expect(model.canBrowseArchive && model.installation?.canReturnToCard == true, "切换到浏览列表并可返回卡片")
+        model.returnToInstallCard()
+        expect(model.showsDMGInstallCard, "从浏览列表返回安装卡")
+        model.browseDiskImage()
+        guard let docs = model.visibleEntries.first(where: { $0.path == "Docs/" }) else {
+            return expect(false, "APFS 列表包含标准目录路径")
+        }
+        model.activate(docs)
+        guard let frame = model.current, let file = model.visibleEntries.first(where: { $0.name == "说明.txt" }),
+              let externalEntry = frame.entries.first(where: { $0.path == "External" }),
+              let payloadSource = model.makePayloadSource() else {
+            return expect(false, "子目录帧保留了镜像上下文")
+        }
+        expect(frame.installation?.volume === volume, "子目录共用当前挂载")
+        var preview: URL?
+        model.payloadURL(for: file) { preview = $0 }
+        let mountedFile = volume.mounted.mountPoint.appendingPathComponent(file.path).resolvingSymlinksInPath()
+        expect(preview?.path == mountedFile.path && (preview.flatMap { try? Data(contentsOf: $0) }) == data,
+               "预览从挂载卷直接读取 APFS 文件", "预览路径 \(preview?.path ?? "无")，预期 \(mountedFile.path)")
+        expect(model.cachedPayloadCount == 0, "镜像预览无需调用归档载荷缓存")
+        model.payloadURL(for: externalEntry) { preview = $0 }
+        expect(preview == nil, "禁止从只读卷读取指向卷外的链接")
+        expect((try? DMGSession.entryURL("../outside", in: volume.mounted)) == nil, "禁止镜像路径穿越")
+
+        guard let drag = EntryDrag.makeDrag(for: file, model: model) else {
+            return expect(false, "镜像文件可创建访达拖出承诺")
+        }
+        let exported = fixture.root.appendingPathComponent("dragged.txt")
+        let saved = fixture.root.appendingPathComponent("saved.txt")
+        var copiesFinished = false
+        Task {
+            let dragError = await drag.promise.fulfill(to: exported)
+            expect(dragError == nil && (try? Data(contentsOf: exported)) == data, "访达承诺直接复制 APFS 文件")
+            if let payload = await model.heldPayloadURL(for: file, source: payloadSource).url {
+                defer { model.releaseHeldPayload(payload, source: payloadSource) }
+                let outcome: Void? = try? await SafeSave.commitInBackground(payload, to: saved)
+                expect(outcome != nil && (try? Data(contentsOf: saved)) == data, "另存为使用挂载载荷安全提交")
+            } else {
+                expect(false, "另存为取得可读载荷")
+            }
+            copiesFinished = true
+        }
+        expect(waitUntil { copiesFinished }, "镜像另存与拖出均收尾")
+        let defaults = UserDefaults.standard
+        let revealKey = "rrzip.revealAfterExtract"
+        let priorSetting = defaults.object(forKey: revealKey)
+        defaults.set(false, forKey: revealKey)
+        defer { defaults.set(priorSetting, forKey: revealKey) }
+        let extraction = try fixture.directory("extraction")
+        let extracted = extraction.appendingPathComponent(file.path)
+        model.extract(entries: ["Docs/"], from: frame, to: extraction)
+        expect(waitUntil { model.pendingJobCount == 0 }, "原生镜像提取任务收尾")
+        expect((try? Data(contentsOf: extracted)) == data && model.errorMessage == nil, "选中目录原生提取成功")
+        model.closeWindow()
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "关闭子目录窗口后释放 APFS 挂载")
+    }
+}
+
+@MainActor
+private func testImagePresentationPlans() {
+    installFlowScenario("多应用、安装包和纯数据") { fixture, model in
+        let multiple = try fixture.directory("multiple")
+        _ = try fixture.app("Alpha.app", in: multiple)
+        _ = try fixture.app("Beta.app", in: multiple)
+        guard openInstallArchive(try fixture.image("multiple", from: multiple), in: model),
+              let flow = model.installation, case .dmg(_, .multipleApps(let candidates)) = flow.content else {
+            return expect(false, "真实多应用 DMG 进入多选安装卡")
+        }
+        expect(flow.showsCard && candidates.map(\.name) == ["Alpha.app", "Beta.app"], "多应用卡列出全部候选")
+        expect(flow.selectedApps == Set(candidates.map(\.id)), "多应用默认全选")
+        flow.select(candidates[0], false)
+        expect(flow.selectedApps == [candidates[1].id], "多应用可取消勾选")
+        flow.select(candidates[0], true)
+        expect(flow.selectedApps.count == 2, "多应用可再次勾选")
+        let packages = try fixture.directory("packages")
+        for path in ["Alpha.pkg", "Beta.mpkg"] { try Data().write(to: packages.appendingPathComponent(path)) }
+        guard openInstallArchive(try fixture.image("packages", from: packages), in: model),
+              case .dmg(let volume, .installerPackages(let urls))? = model.installation?.content else {
+            return expect(false, "真实 pkg/mpkg DMG 进入安装程序卡")
+        }
+        expect(model.showsDMGInstallCard && urls.map(\.lastPathComponent) == ["Alpha.pkg", "Beta.mpkg"],
+               "安装程序卡显示每个安装包")
+        var detachCommands: [[String]] = []
+        let busy: DMGSession.CommandRunner = { arguments, _ in
+            detachCommands.append(arguments)
+            return (stdout: Data(), message: "resource busy", status: 1)
+        }
+        DMGSession.detach(volume.mounted, force: false, run: busy)
+        expect(detachCommands == [["detach", volume.mounted.deviceNode]], "温和卸载失败后不尝试强制卸载")
+        detachCommands.removeAll()
+        DMGSession.detach(volume.mounted, run: busy)
+        expect(detachCommands == [["detach", volume.mounted.deviceNode], ["detach", "-force", volume.mounted.deviceNode]],
+               "尚未打开安装程序时保留默认卸载行为")
+        volume.markExternalInstallerOpened()
+        detachCommands.removeAll()
+        DMGSession.detach(volume.mounted, run: busy)
+        expect(detachCommands == [["detach", volume.mounted.deviceNode]],
+               "交接给 Installer 后，默认清理路径也只尝试温和卸载")
+        expect(DMGMountRegistry.shared.contains(source: volume.mounted.source)
+               && urls.allSatisfy { fixture.fm.fileExists(atPath: $0.path) }, "占用中的安装包与挂载登记保留")
+        model.browseDiskImage()
+        expect(model.canBrowseArchive && volume.isAvailable, "浏览安装包镜像时仍可读取安装程序")
+        expect(waitUntil { DMGMountRegistry.shared.count == 1 }, "打开另一镜像释放前一挂载")
+        model.returnHome()
+        expect(model.current == nil && model.rootArchive == nil, "返回首页撤下窗口帧")
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "离开安装包镜像释放挂载")
+
+        let plain = try fixture.directory("plain")
+        try Data("data".utf8).write(to: plain.appendingPathComponent("File.txt"))
+        try fixture.fm.createSymbolicLink(atPath: plain.appendingPathComponent("Applications").path,
+                                          withDestinationPath: "/Applications")
+        let disk = try fixture.image("plain", from: plain)
+        guard openInstallArchive(disk, in: model) else { return }
+        expect(model.canBrowseArchive && !model.showsDMGInstallCard && model.installation?.canReturnToCard == false,
+               "纯数据 DMG 直接浏览且无返回卡片入口")
+        expect(model.visibleEntries.contains { $0.path == "File.txt" }, "纯数据镜像内容可见")
+        if let frame = model.current {
+            let destination = try fixture.directory("extract-all")
+            let defaults = UserDefaults.standard
+            let revealKey = "rrzip.revealAfterExtract"
+            let previous = defaults.object(forKey: revealKey)
+            defaults.set(false, forKey: revealKey)
+            defer { defaults.set(previous, forKey: revealKey) }
+            model.extract(entries: [], from: frame, to: destination)
+            expect(waitUntil { model.pendingJobCount == 0 }, "全部提取任务结束")
+            expect((try? fixture.fm.contentsOfDirectory(atPath: destination.path)) == ["File.txt"],
+                   "全部提取复制实际文件，跳过指向系统的安装快捷方式")
+        }
+        let zip = fixtures.appendingPathComponent("basic.zip")
+        guard openInstallArchive(zip, in: model) else { return }
+        expect(model.installation == nil && model.canBrowseArchive, "普通多文件 ZIP 只有文件浏览")
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "换成普通归档卸载镜像")
+
+        model.mountDMG = { _, _ in throw DMGError.hasLicenseAgreement }
+        guard openInstallArchive(disk, in: model) else { return }
+        if case .license? = model.installation?.content {
+            expect(model.showsDMGInstallCard && model.errorMessage == nil, "EULA 用居中回退卡，无通用错误")
+        } else {
+            expect(false, "许可协议挂载错误转入 EULA 回退态")
+        }
+        expect(ArchiveInstallFlow.diskImageMounterURL.path == "/System/Library/CoreServices/DiskImageMounter.app",
+               "许可协议回退显式指定系统挂载器")
+        expect(DMGMountRegistry.shared.count == 0, "EULA 回退不持有挂载")
+    }
+}
+
+@MainActor
+private func testLateMountAfterClose() {
+    installFlowScenario("挂载完成前关窗") { fixture, model in
+        let source = try fixture.directory("source")
+        try Data().write(to: source.appendingPathComponent("Data.txt"))
+        let image = try fixture.image("late", from: source)
+        let finishMount = DispatchSemaphore(value: 0)
+        defer { finishMount.signal() }
+        model.mountDMG = { source, password in
+            let mounted = try DMGSession.mount(source, password: password)
+            if finishMount.wait(timeout: .now() + 15) != .success {
+                DMGSession.detach(mounted)
+                throw ArchiveError.cancelled
+            }
+            return mounted
+        }
+        model.openInSession(image)
+        expect(waitUntil { DMGMountRegistry.shared.count == 1 }, "读帧提交前已挂载")
+        model.closeWindow()
+        finishMount.signal()
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "过期挂载回执仍卸载原设备")
+        expect(model.current == nil && model.windowClosed, "过期挂载结果不覆盖已关闭窗口")
+    }
+}
+
+@MainActor
+private func testEncryptedImagePrompt() {
+    installFlowScenario("加密镜像") { fixture, model in
+        let source = try fixture.directory("source")
+        let password = "rrzip-test"
+        try Data("locked".utf8).write(to: source.appendingPathComponent("File.txt"))
+        let image = try fixture.image("encrypted", from: source, password: password)
+        model.openInSession(image)
+        expect(waitUntil { model.passwordRequest?.archive == image }, "真实加密镜像复用密码请求")
+        model.submitPassword(nil)
+        expect(waitUntil { !model.isLoading && model.passwordRequest == nil }, "取消密钥请求结束加载")
+        expect(model.current == nil && DMGMountRegistry.shared.count == 0, "取消解锁保持未打开态")
+        model.openInSession(image)
+        expect(waitUntil { model.passwordRequest != nil }, "可重新打开加密镜像")
+        model.submitPassword("incorrect")
+        expect(waitUntil { model.passwordRequest?.isRetry == true }, "错误密码触发重试请求")
+        model.submitPassword(password)
+        expect(waitUntil { !model.isLoading && model.current?.archive == image }, "正确密码解锁并浏览")
+        expect(model.isEncrypted && model.visibleEntries.contains { $0.path == "File.txt" }, "加密状态和只读条目已提交")
+        model.lockCurrent()
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "重新锁定卸载已解密的卷")
+    }
+}
+
+private func testInstallVersionLabels() {
+    let choices: [(VersionRelation, String, String?)] = [
+        (.freshInstall, "安装到应用程序", nil),
+        (.upgrade(from: "1.1", to: "2.0"), "更新到应用程序", "当前 1.1 → 新版 2.0"),
+        (.downgrade(from: "2.1", to: "1.3"), "替换为旧版本", "当前 2.1 → 镜像 1.3"),
+        (.reinstall(version: "1.2"), "重新安装", "已安装 1.2"),
+        (.replaceExisting, "替换应用程序", "已存在")
+    ]
+    for (relation, title, detail) in choices {
+        expect(relation.installTitle == title, "版本按钮 · \(title)")
+        expect(relation.installDetail == detail, "版本说明 · \(title)")
+    }
+}
+
+@MainActor
+private func testDMGInstallTransitions() {
+    installFlowScenario("运行中应用与安装完成") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source)
+        let image = try fixture.image("install", from: source)
+        guard openInstallArchive(image, in: model), let flow = model.installation, let volume = flow.volume else { return }
+        let mountPoint = volume.mounted.mountPoint
+        let destination = try fixture.directory("applications")
+        let installed = destination.appendingPathComponent("Example.app")
+        let trace = OSAllocatedUnfairLock(initialState: [String]())
+        var hooks = ArchiveInstallFlow.Hooks()
+        hooks.install = { input, options, admission in
+            let stopped = trace.withLock {
+                $0.append("install")
+                return $0.contains("exit")
+            }
+            guard stopped else { throw InstallError.appIsRunning(name: "Example", bundleID: "test.rrzip.installer") }
+            guard case .app(let candidate) = input else { throw InstallError.invalidAppBundle(input.name) }
+            return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission)
+        }
+        hooks.exitApp = { _, _ in
+            trace.withLock { $0.append("unexpected-exit") }
+            return false
+        }
+        hooks.trash = { source in
+            let exists = FileManager.default.fileExists(atPath: mountPoint.path)
+            trace.withLock { $0.append(exists ? "trash-before-detach" : "trash-after-detach") }
+            try FileManager.default.removeItem(at: source)
+        }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { flow.runningAppName == "Example" }, "运行中应用显示退出确认")
+        expect(flow.isInstalling && model.formalWrites.appInstalls == 1, "确认期间安装保持进行态且计入收尾")
+        flow.answerRunningApp(false)
+        expect(waitUntil { model.activeInstallation == nil }, "取消确认结束当次安装")
+        expect(flow.phase == .ready && trace.withLock { $0 } == ["install"], "取消后不请求退出、不重试、不卸载")
+        expect(DMGMountRegistry.shared.count == 1 && fixture.fm.fileExists(atPath: image.path), "取消保留挂载与源镜像")
+
+        hooks.confirmExit = { _ in true }
+        hooks.exitApp = { _, _ in false }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { model.activeInstallation == nil }, "应用拒绝退出时结束当次安装")
+        expect(model.notice?.contains("未退出，请手动退出后重试") == true && flow.phase == .ready,
+               "未退出提示手动处理并允许重试")
+        expect(trace.withLock { $0 } == ["install", "install"], "应用未退出不执行替换")
+
+        hooks.confirmExit = { name in trace.withLock { $0.append("confirm-\(name)") }; return true }
+        hooks.exitApp = { bundleID, url in
+            if bundleID == "test.rrzip.installer", url.path == installed.path {
+                trace.withLock { $0.append("exit") }
+                return true
+            }
+            return false
+        }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { model.activeInstallation == nil }, "确认退出后重试并收尾")
+        expect(trace.withLock { $0 } == ["install", "install", "install", "confirm-Example", "exit",
+                                        "install", "trash-after-detach"], "确认、礼貌退出、安装、卸载、移废纸篓顺序正确")
+        expect(flow.result?.applications.map(\.path) == [installed.path] && flow.result?.sourceTrashed == true,
+               "安装完成态保存应用路径和源归档清理结果")
+        expect(fixture.fm.fileExists(atPath: installed.appendingPathComponent("Contents/MacOS/demo").path),
+               "再次安装真实拷贝了应用")
+        expect(!fixture.fm.fileExists(atPath: image.path) && model.showsDMGInstallCard, "源镜像已移走、保留完成卡")
+    }
+}
+
+@MainActor
+private func testReopenFinishedDMG() {
+    installFlowScenario("完成卡片重新打开") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source)
+        let image = try fixture.image("reopen", from: source)
+        let destination = try fixture.directory("applications")
+        let registry = WindowSessionRegistry()
+        registry.register(model)
+        defer { registry.unregister(model.sessionID) }
+
+        guard openInstallArchive(image, in: model), let initialFlow = model.installation else { return }
+        expect(registry.route(image) == .focus(model.sessionID), "已挂载的同一 DMG 聚焦到当前窗口")
+        model.installCurrentApp(trashSource: false, options: fixture.option(destination))
+        expect(waitUntil { model.activeInstallation == nil && initialFlow.result != nil }, "保留源镜像的安装已完成")
+        expect(DMGMountRegistry.shared.count == 0 && fixture.fm.fileExists(atPath: image.path),
+               "完成卡片下设备已卸载，源镜像仍可重新打开")
+
+        let route = registry.route(image)
+        expect(route == .reuse(model.sessionID), "系统再次打开同一 DMG 时复用完成卡的窗口")
+        guard case .reuse(let id) = route, let reopened = registry.model(id) else { return }
+        reopened.openInSession(image)
+        expect(registry.route(image) == .focus(model.sessionID), "重新挂载期间合并重复打开请求")
+        expect(waitUntil { !reopened.isLoading && reopened.installation?.volume?.isAvailable == true },
+               "复用窗口重新挂载 DMG")
+        expect(reopened.installation !== initialFlow && reopened.installation?.phase == .ready,
+               "重新打开提供可再次安装的卡片")
+        reopened.browseDiskImage()
+        expect(reopened.canBrowseArchive, "重新打开的镜像可以浏览")
+        reopened.returnToInstallCard()
+        reopened.installCurrentApp(trashSource: false, options: fixture.option(destination))
+        expect(waitUntil { reopened.activeInstallation == nil && reopened.installation?.result != nil },
+               "重新打开后可以完成替换安装")
+        reopened.returnHome()
+        expect(reopened.current == nil && reopened.rootArchive == nil, "从完成卡片返回首页释放窗口")
+        expect(registry.route(image) == .reuse(model.sessionID), "回到首页的窗口也能再次打开源 DMG")
+    }
+}
+
+@MainActor
+private func testWindowLeavesDuringCopy() {
+    for closesWindow in [true, false] {
+        installFlowScenario(closesWindow ? "拷贝中关窗" : "拷贝中换包") { fixture, model in
+            let source = try fixture.directory("source")
+            _ = try fixture.app("Example.app", in: source)
+            let image = try fixture.image("copy", from: source)
+            guard openInstallArchive(image, in: model), let flow = model.installation, let volume = flow.volume else { return }
+            let destination = try fixture.directory("applications")
+            let copying = OSAllocatedUnfairLock(initialState: false)
+            let finishCopy = DispatchSemaphore(value: 0)
+            defer { finishCopy.signal() }
+            var hooks = ArchiveInstallFlow.Hooks()
+            hooks.install = { input, options, admission in
+                copying.withLock { $0 = true }
+                guard case .app(let candidate) = input, finishCopy.wait(timeout: .now() + 15) == .success else {
+                    throw InstallError.copyFailed("测试等待超时")
+                }
+                return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission)
+            }
+            model.installCurrentApp(trashSource: false, options: fixture.option(destination), hooks: hooks)
+            expect(waitUntil { copying.withLock { $0 } }, "已开始读取安装来源")
+            if closesWindow {
+                model.closeWindow()
+            } else {
+                guard openInstallArchive(fixtures.appendingPathComponent("basic.zip"), in: model) else { return }
+            }
+            expect(DMGMountRegistry.shared.count == 1 && !volume.isAvailable, "离开镜像后不接新读取，现有拷贝保持挂载")
+            expect(model.formalWrites.appInstalls == 1, "离开窗口后退出协调仍能看到安装")
+            FormalWriteLedger.shared.setGate(.waiting)
+            defer { FormalWriteLedger.shared.setGate(.idle) }
+            finishCopy.signal()
+            expect(waitUntil { !model.hasPendingWindowWork && DMGMountRegistry.shared.count == 0 }, "拷贝完成后统一卸载")
+            expect(flow.result?.applications.count == 1 && fixture.fm.fileExists(atPath: image.path),
+                   "离开未中断拷贝，未勾选则保留源 DMG")
+            expect(model.installation == nil, "旧安装完成态不会覆盖新窗口内容")
+        }
+    }
+}
+
+@MainActor
+private func testZipInstallBanner() {
+    installFlowScenario("ZIP 横幅和回收失败") { fixture, model in
+        let source = try fixture.directory("source")
+        let app = try fixture.app("Example.app", in: source)
+        let archive = fixture.root.appendingPathComponent("app.zip")
+        try fixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, archive.path])
+        guard openInstallArchive(archive, in: model),
+              let flow = model.installation, case .zip(let candidate) = flow.content else {
+            return expect(false, "真实单应用 ZIP 产生安装横幅候选")
+        }
+        expect(candidate.name == "Example.app" && candidate.estimatedSize > 0, "ZIP 横幅候选包含名称和估算体积")
+        expect(model.canBrowseArchive && !flow.bannerDismissed, "ZIP 默认浏览且横幅可见")
+        model.dismissZipInstallBanner()
+        expect(flow.bannerDismissed && model.canBrowseArchive, "关闭当前 ZIP 横幅保留列表")
+        guard openInstallArchive(archive, in: model), let reopened = model.installation else { return }
+        expect(reopened !== flow && !reopened.bannerDismissed, "重新打开 ZIP 恢复横幅")
+        let destination = try fixture.directory("applications")
+        var hooks = ArchiveInstallFlow.Hooks()
+        hooks.trash = { _ in throw ArchiveError.tool("测试废纸篓不可用") }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { model.activeInstallation == nil }, "真实 ZIP 安装完成")
+        expect(fixture.fm.fileExists(atPath: destination.appendingPathComponent("Example.app/Contents/MacOS/demo").path),
+               "ZIP 通过应用安装器解包并落盘")
+        expect(reopened.result?.applications.count == 1 && reopened.result?.sourceTrashed == false,
+               "移废纸篓失败不覆盖已完成状态")
+        expect(reopened.result?.notice?.contains("测试废纸篓不可用") == true && model.errorMessage == nil,
+               "移废纸篓失败以柔和提示反馈")
+        expect(model.canBrowseArchive && fixture.fm.fileExists(atPath: archive.path), "回收失败保留 ZIP 和文件浏览")
+
+        guard openInstallArchive(archive, in: model), let finalFlow = model.installation else { return }
+        hooks.trash = { try FileManager.default.removeItem(at: $0) }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { model.activeInstallation == nil }, "ZIP 替换安装及源归档清理收尾")
+        expect(finalFlow.result?.sourceTrashed == true && !model.canBrowseArchive && model.installation === finalFlow,
+               "移走 ZIP 后停用归档列表并保留完成横幅")
+        expect(!model.recentArchives.contains { $0.url == archive }, "清理近期列表中的已回收归档")
+        model.dismissZipInstallBanner()
+        expect(model.current == nil, "关闭已回收归档的完成横幅回到首页")
+    }
+}
+
+@MainActor
+private func testNestedZipKeepsSource() {
+    installFlowScenario("嵌套 ZIP 禁用回收") { fixture, model in
+        let source = try fixture.directory("source")
+        let app = try fixture.app("Nested.app", in: source)
+        let zip = fixture.root.appendingPathComponent("nested.zip")
+        try fixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
+        let outer = fixture.root.appendingPathComponent("outer.tar")
+        try Tar.create(at: outer, from: [zip], format: "tar")
+        guard openInstallArchive(outer, in: model),
+              let entry = model.visibleEntries.first(where: { $0.name == "nested.zip" }) else {
+            return expect(false, "外层归档含有单应用 ZIP")
+        }
+        model.enter(entry)
+        expect(waitUntil { model.isNested && !model.isLoading }, "从外层归档进入嵌套 ZIP")
+        guard let nested = model.current, let flow = model.installation, case .zip = flow.content else {
+            return expect(false, "嵌套 ZIP 仍识别安装候选")
+        }
+        expect(!model.canTrashInstallSource && nested.archive != zip, "嵌套 ZIP 横幅隐藏废纸篓选项")
+        guard let appFolder = model.visibleEntries.first(where: \.isDirectory) else {
+            return expect(false, "嵌套 ZIP 含有应用目录")
+        }
+        model.activate(appFolder)
+        expect(model.isNested && !model.canTrashInstallSource && model.installation === flow,
+               "进入嵌套 ZIP 的子目录后仍禁用废纸篓选项")
+        let didTrash = OSAllocatedUnfairLock(initialState: false)
+        var hooks = ArchiveInstallFlow.Hooks()
+        hooks.trash = { _ in didTrash.withLock { $0 = true } }
+        let destination = try fixture.directory("applications")
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { model.activeInstallation == nil && flow.result != nil }, "嵌套 ZIP 完成真实安装")
+        expect(!didTrash.withLock { $0 } && flow.result?.sourceTrashed == false, "嵌套 ZIP 忽略开启的废纸篓偏好")
+        expect(fixture.fm.fileExists(atPath: nested.archive.path) && model.canBrowseArchive,
+               "安装完成后内部副本仍可继续浏览")
+    }
+}
+
+func runDMGInstallFlowTests() {
+    print("DMG 安装卡、ZIP 横幅与窗口生命周期")
+    MainActor.assumeIsolated {
+        testNativeDiskImageBrowsing()
+        testImagePresentationPlans()
+        testLateMountAfterClose()
+        testEncryptedImagePrompt()
+        testInstallVersionLabels()
+        testDMGInstallTransitions()
+        testReopenFinishedDMG()
+        testWindowLeavesDuringCopy()
+        testZipInstallBanner()
+        testNestedZipKeepsSource()
+    }
+}

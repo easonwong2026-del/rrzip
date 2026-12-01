@@ -66,7 +66,7 @@ final class WindowSessionRegistry: TerminationHost {
         closing[id] = model
         model.onClosedJobDrained = { [weak self] in self?.closing.removeValue(forKey: id) }
         model.closeWindow()
-        if model.pendingJobCount == 0 { closing[id] = nil }
+        if !model.hasPendingWindowWork { closing[id] = nil }
         onWorkDrained?()
     }
 
@@ -75,7 +75,7 @@ final class WindowSessionRegistry: TerminationHost {
         if let match = focusOrder.first(where: {
             sessions[$0]?.rootArchive.map { ScratchUsage.canonical($0.path) } == key
         }) {
-            return .focus(match)
+            return sessions[match]?.shouldReopenRootArchive == true ? .reuse(match) : .focus(match)
         }
         if let preferred, sessions[preferred]?.canReuseWindow == true { return .reuse(preferred) }
         let idle = focusOrder.filter { sessions[$0]?.canReuseWindow == true }

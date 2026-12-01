@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 rrzip contributors
+
+import AppKit
+import Observation
+
+extension DMGSession {
+    static func entryURL(_ path: String, in mounted: MountedDMG) throws -> URL {
+        try ArchivePathGuard.validateRelative(path)
+        let root = mounted.mountPoint.resolvingSymlinksInPath()
+        let url = root.appendingPathComponent(path).resolvingSymlinksInPath()
+        try ArchivePathGuard.validateContained(url, within: root)
+        guard url != root else { throw ArchiveError.unsafePath(path) }
+        return url
+    }
+
+    static func validateDirectoryExport(_ directory: String, entries: [ArchiveEntry], in mounted: MountedDMG) throws {
+        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+        let root = try entryURL(directory, in: mounted)
+        for entry in entries where entry.path.hasPrefix(prefix) {
+            guard let target = entry.symlinkTarget else { continue }
+            let relative = String(entry.path.dropFirst(prefix.count))
+            try ArchivePathGuard.validateSymlink(target, at: relative)
+            try ArchivePathGuard.validateContained(entryURL(entry.path, in: mounted), within: root)
+        }
+    }
+
+    static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,
+                            to destination: URL, jobID: UUID, progress: (Double) -> Void) throws {
+        try paths.forEach { try ArchivePathGuard.validateRelative($0) }
+        let selected = Set(paths.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
+        let items = entries.filter { entry in
+            if selected.isEmpty {
+                // The conventional drag-to-install shortcut points outside the volume.
+                return entry.path != "Applications" || entry.symlinkTarget != "/Applications"
+            }
+            var path = entry.path
+            if path.hasSuffix("/") { path.removeLast() }
+            while !path.isEmpty {
+                if selected.contains(path) { return true }
+                guard let slash = path.lastIndex(of: "/") else { break }
+                path = String(path[..<slash])
+            }
+            return false
+        }
+        if !paths.isEmpty, items.isEmpty { throw ArchiveError.tool("镜像中未找到选中的项目") }
+        try ArchivePathGuard.validateSymlinks(items.compactMap { entry in
+            entry.symlinkTarget.map { (entry.path, $0) }
+        }, entryPaths: items.map(\.path))
+
+        let manager = FileManager.default
+        try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+        let root = destination.resolvingSymlinksInPath().standardizedFileURL
+        for (index, entry) in items.enumerated() {
+            try TaskRegistry.checkCancellation(jobID)
+            let source = try entryURL(entry.path, in: mounted)
+            let target = root.appendingPathComponent(entry.path).standardizedFileURL
+            try ArchivePathGuard.validateContained(target.resolvingSymlinksInPath(), within: root)
+            let parent = target.deletingLastPathComponent()
+            guard parent.resolvingSymlinksInPath().path == parent.path else {
+                throw ArchiveError.unsafePath(entry.path)
+            }
+            if entry.isDirectory {
+                guard target.resolvingSymlinksInPath().path == target.path else {
+                    throw ArchiveError.unsafePath(entry.path)
+                }
+                try manager.createDirectory(at: target, withIntermediateDirectories: true)
+            } else {
+                try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+                if let link = entry.symlinkTarget {
+                    // Keep safe relative links as links and leave existing destinations intact.
+                    if (try? manager.attributesOfItem(atPath: target.path)) == nil {
+                        try manager.createSymbolicLink(atPath: target.path, withDestinationPath: link)
+                    }
+                } else {
+                    guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                        throw ArchiveError.unsafePath(entry.path)
+                    }
+                    if (try? manager.attributesOfItem(atPath: target.path)) != nil {
+                        try SafeSave.commit(source, to: target)
+                    } else {
+                        try manager.copyItem(at: source, to: target)
+                    }
+                }
+            }
+            progress(Double(index + 1) / Double(items.count))
+        }
+    }
+}
+
+/// One read-only volume shared by all directory frames for this image.
+@MainActor
+final class DMGVolume {
+    let mounted: MountedDMG
+    private(set) var isAvailable = true
+    private var readers = 0
+    private var readersDrained: CheckedContinuation<Void, Never>?
+    private var detachTask: Task<Void, Never>?
+
+    init(_ mounted: MountedDMG) { self.mounted = mounted }
+
+    func markExternalInstallerOpened() {
+        guard isAvailable else { return }
+        DMGSession.markExternalInstallerOpened(mounted)
+    }
+
+    func beginReading() -> Bool {
+        guard isAvailable else { return false }
+        readers += 1
+        return true
+    }
+
+    func endReading() {
+        readers -= 1
+        if readers == 0 {
+            readersDrained?.resume()
+            readersDrained = nil
+        }
+    }
+
+    @discardableResult
+    func detachWhenIdle() -> Task<Void, Never> {
+        if let detachTask { return detachTask }
+        isAvailable = false
+        let task = Task {
+            if readers > 0 {
+                await withCheckedContinuation { readersDrained = $0 }
+            }
+            await Task.detached { [mounted] in DMGSession.detach(mounted) }.value
+        }
+        detachTask = task
+        return task
+    }
+}
+
+extension VersionRelation {
+    var installTitle: String {
+        switch self {
+        case .freshInstall: return "安装到应用程序"
+        case .upgrade: return "更新到应用程序"
+        case .downgrade: return "替换为旧版本"
+        case .reinstall: return "重新安装"
+        case .replaceExisting: return "替换应用程序"
+        }
+    }
+
+    var installDetail: String? {
+        switch self {
+        case .freshInstall: return nil
+        case let .upgrade(from, to): return "当前 \(from) → 新版 \(to)"
+        case let .downgrade(from, to): return "当前 \(from) → 镜像 \(to)"
+        case .reinstall(let version): return "已安装 \(version)"
+        case .replaceExisting: return "已存在"
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class ArchiveInstallFlow {
+    static let diskImageMounterURL = URL(fileURLWithPath: "/System/Library/CoreServices/DiskImageMounter.app")
+    static let trashPreference = "rrzip.trashSourceAfterInstall"
+
+    enum Content {
+        case dmg(DMGVolume, DMGContentPlan)
+        case license
+        case zip(ZipAppCandidate)
+    }
+
+    struct Result: Equatable {
+        let applications: [URL]
+        let sourceTrashed: Bool
+        let notice: String?
+
+        var summary: String {
+            applications.count == 1
+                ? "已安装「\(applications[0].deletingPathExtension().lastPathComponent)」"
+                : "已安装 \(applications.count) 个应用"
+        }
+    }
+
+    enum Phase: Equatable {
+        case ready
+        case installing(name: String, completed: Int, total: Int)
+        case finished(Result)
+    }
+
+    enum Input: Sendable {
+        case app(AppBundleCandidate)
+        case zip(URL, ZipAppCandidate, password: String?)
+
+        var name: String {
+            switch self {
+            case .app(let candidate): return candidate.name
+            case .zip(_, let candidate, _): return candidate.name
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .app(let candidate): return candidate.displayName
+            case .zip(_, let candidate, _): return candidate.displayName
+            }
+        }
+    }
+
+    struct Hooks {
+        var confirmExit: (@MainActor (String) async -> Bool)?
+        var exitApp: @MainActor (String?, URL) async -> Bool = {
+            await ArchiveInstallFlow.requestNormalExit(bundleID: $0, destination: $1)
+        }
+        var install: @Sendable (Input, InstallOptions, AppInstaller.Admission) throws -> URL = { input, options, admission in
+            switch input {
+            case .app(let candidate):
+                return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission)
+            case let .zip(archive, candidate, password):
+                return try AppInstaller.installAppFromZip(archive: archive, candidate: candidate,
+                                                          password: password, options: options, admission: admission)
+            }
+        }
+        var trash: @Sendable (URL) throws -> Void = {
+            try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+        }
+    }
+
+    let source: URL
+    let content: Content
+    private(set) var phase = Phase.ready
+    private(set) var installed: [URL] = []
+    private(set) var selectedApps: Set<AppBundleCandidate.ID> = []
+    private(set) var runningAppName: String?
+    var showsCard = false
+    var bannerDismissed = false
+    @ObservationIgnored private var exitConfirmation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var retired = false
+    @ObservationIgnored private var allowsExitConfirmation = true
+
+    init(source: URL, content: Content) {
+        self.source = source
+        self.content = content
+        switch content {
+        case .dmg(_, .singleApp(let app)):
+            selectedApps = [app.id]
+            showsCard = true
+        case .dmg(_, .multipleApps(let apps)):
+            selectedApps = Set(apps.map(\.id))
+            showsCard = true
+        case .dmg(_, .installerPackages), .license:
+            showsCard = true
+        case .dmg(_, .plainFiles), .zip:
+            break
+        }
+    }
+
+    var volume: DMGVolume? {
+        if case .dmg(let volume, _) = content { return volume }
+        return nil
+    }
+
+    var canReturnToCard: Bool {
+        guard volume?.isAvailable == true, !showsCard else { return false }
+        if case .dmg(_, .plainFiles) = content { return false }
+        return true
+    }
+
+    var isInstalling: Bool {
+        if case .installing = phase { return true }
+        return false
+    }
+
+    var result: Result? {
+        if case .finished(let result) = phase { return result }
+        return nil
+    }
+
+    func isInstalled(_ app: AppBundleCandidate) -> Bool {
+        installed.contains { $0.lastPathComponent == app.name }
+    }
+
+    func select(_ app: AppBundleCandidate, _ selected: Bool) {
+        guard phase == .ready, !isInstalled(app) else { return }
+        if selected { selectedApps.insert(app.id) } else { selectedApps.remove(app.id) }
+    }
+
+    func retire() {
+        retired = true
+        stopExitConfirmation()
+        volume?.detachWhenIdle()
+    }
+
+    func stopExitConfirmation() {
+        allowsExitConfirmation = false
+        answerRunningApp(false)
+    }
+
+    func answerRunningApp(_ confirmed: Bool) {
+        runningAppName = nil
+        exitConfirmation?.resume(returning: confirmed)
+        exitConfirmation = nil
+    }
+
+    @discardableResult
+    func install(password: String?, expectedIdentity: PayloadCache.SourceIdentity?,
+                 options: InstallOptions, admission: AppInstaller.Admission, trashSource: Bool,
+                 hooks: Hooks) async -> String? {
+        guard !retired, phase == .ready else { return nil }
+        let inputs: [Input]
+        switch content {
+        case .dmg(_, .singleApp(let app)):
+            inputs = [.app(app)]
+        case .dmg(_, .multipleApps(let apps)):
+            inputs = apps.filter { selectedApps.contains($0.id) }.map(Input.app)
+        case .zip(let candidate):
+            inputs = [.zip(source, candidate, password: password)]
+        case .license, .dmg(_, .installerPackages), .dmg(_, .plainFiles):
+            return nil
+        }
+        guard !inputs.isEmpty, volume?.beginReading() != false else { return nil }
+        var copyOptions = options
+        copyOptions.trashSourceOnSuccess = false
+        phase = .installing(name: inputs[0].displayName, completed: 0, total: inputs.count)
+        let problem = await installInputs(inputs, options: copyOptions, admission: admission,
+                                          expectedIdentity: expectedIdentity, hooks: hooks)
+        volume?.endReading()
+        guard let problem else {
+            // Do not let a reader or a second window lose its backing image when trashing the source.
+            if let volume { await volume.detachWhenIdle().value }
+            let cleanup = trashSource ? await trashAfterInstall(expectedIdentity, using: hooks.trash) : (false, nil)
+            phase = .finished(Result(applications: installed, sourceTrashed: cleanup.0, notice: cleanup.1))
+            return cleanup.1
+        }
+        phase = .ready
+        return installed.isEmpty ? problem : "已安装 \(installed.count) 个应用。\(problem)"
+    }
+
+    private func installInputs(_ inputs: [Input], options: InstallOptions, admission: AppInstaller.Admission,
+                               expectedIdentity: PayloadCache.SourceIdentity?, hooks: Hooks) async -> String? {
+        for (index, input) in inputs.enumerated() {
+            phase = .installing(name: input.displayName, completed: index, total: inputs.count)
+            do {
+                let url = try await installOne(input, options: options, admission: admission,
+                                               expectedIdentity: expectedIdentity, hooks: hooks)
+                installed.append(url)
+                if case .app(let app) = input { selectedApps.remove(app.id) }
+            } catch InstallError.authorizationCancelled {
+                return "已取消安装"
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        return nil
+    }
+
+    private func installOne(_ input: Input, options: InstallOptions, admission: AppInstaller.Admission,
+                            expectedIdentity: PayloadCache.SourceIdentity?, hooks: Hooks) async throws -> URL {
+        let install = hooks.install
+        let perform: @Sendable () throws -> URL = {
+            if case .zip(let archive, _, _) = input,
+               let expectedIdentity, PayloadCache.SourceIdentity.capture(archive) != expectedIdentity {
+                throw ArchiveError.tool("归档已更改，请重新打开后再安装")
+            }
+            return try install(input, options, admission)
+        }
+        do {
+            return try await Task.detached(priority: .userInitiated, operation: perform).value
+        } catch InstallError.appIsRunning(let name, let bundleID) {
+            guard !retired, allowsExitConfirmation else { throw InstallError.authorizationCancelled }
+            let confirmed: Bool
+            if let confirm = hooks.confirmExit {
+                confirmed = await confirm(name)
+            } else {
+                confirmed = await withCheckedContinuation {
+                    exitConfirmation = $0
+                    runningAppName = name
+                }
+            }
+            guard confirmed, !retired, allowsExitConfirmation else { throw InstallError.authorizationCancelled }
+            let destination = options.destinationDirectory.appendingPathComponent(input.name)
+            guard await hooks.exitApp(bundleID, destination) else {
+                throw ArchiveError.tool("「\(name)」未退出，请手动退出后重试")
+            }
+            return try await Task.detached(priority: .userInitiated, operation: perform).value
+        }
+    }
+
+    private func trashAfterInstall(_ identity: PayloadCache.SourceIdentity?,
+                                   using trash: @Sendable @escaping (URL) throws -> Void) async -> (Bool, String?) {
+        await Task.detached { [source] in
+            do {
+                let trashed = try DMGMountRegistry.shared.withUnmountedSource(source) {
+                    guard let identity, identity.matches(source) else {
+                        throw ArchiveError.tool("源归档已更改或移动")
+                    }
+                    try trash(source)
+                }
+                guard trashed else { return (false, "应用已安装。磁盘映像仍在使用，原文件已保留。") }
+                return (true, nil)
+            } catch {
+                return (false, "应用已安装。未能将源归档移至废纸篓：\(error.localizedDescription)")
+            }
+        }.value
+    }
+
+    static func openInDiskImageMounter(_ url: URL) {
+        NSWorkspace.shared.open([url], withApplicationAt: diskImageMounterURL,
+                                configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    }
+
+    private static func requestNormalExit(bundleID: String?, destination: URL) async -> Bool {
+        let apps = AppInstaller.runningProcessIDs(bundleIdentifier: bundleID, destinationURL: destination)
+            .compactMap(NSRunningApplication.init(processIdentifier:))
+        for app in apps where !app.isTerminated { app.terminate() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !apps.allSatisfy(\.isTerminated), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return apps.allSatisfy(\.isTerminated)
+    }
+}

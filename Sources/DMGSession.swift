@@ -73,16 +73,37 @@ final class DMGMountRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private let closed = OSAllocatedUnfairLock(initialState: false)
+    private let externalInstallerMounts = OSAllocatedUnfairLock(initialState: Set<MountedDMG>())
     private var mounts: [MountedDMG: URL] = [:]
 
     var count: Int { lock.withLock { mounts.count } }
     var isClosed: Bool { closed.withLock { $0 } }
 
     fileprivate func close() { closed.withLock { $0 = true } }
+    fileprivate func markExternalInstallerOpened(_ mounted: MountedDMG) {
+        externalInstallerMounts.withLock { _ = $0.insert(mounted) }
+    }
+
+    fileprivate func allowsForcedDetach(_ mounted: MountedDMG) -> Bool {
+        externalInstallerMounts.withLock { !$0.contains(mounted) }
+    }
+
+    fileprivate func didDetach(_ mounted: MountedDMG) {
+        externalInstallerMounts.withLock { _ = $0.remove(mounted) }
+    }
 
     func contains(source: URL) -> Bool {
         let path = source.resolvingSymlinksInPath().path
         return lock.withLock { mounts.keys.contains { $0.source.resolvingSymlinksInPath().path == path } }
+    }
+
+    func withUnmountedSource(_ source: URL, _ body: () throws -> Void) rethrows -> Bool {
+        let path = source.resolvingSymlinksInPath().path
+        return try lock.withLock {
+            guard !mounts.keys.contains(where: { $0.source.resolvingSymlinksInPath().path == path }) else { return false }
+            try body()
+            return true
+        }
     }
 
     // 挂载和卸载一起串行，避免退出清理漏掉已挂载但尚未登记的设备。
@@ -105,6 +126,12 @@ enum DMGSession {
         // 加密映像的格式和许可协议只能在提供密码后读取。
         if encrypted { return DMGImageInfo(isEncrypted: true, hasLicenseAgreement: false, format: nil) }
         return try imageInfo(path, password: nil)
+    }
+
+    static func verify(_ url: URL, password: String?, jobID: UUID) throws {
+        let result = try InstallerProcess.run(hdiutil, ["verify", "-nocache", "-stdinpass", url.standardizedFileURL.path],
+                                              stdin: passwordData(password), jobID: jobID)
+        guard result.status == 0 else { throw DMGError.invalidImage(result.message) }
     }
 
     static func mount(_ url: URL, password: String? = nil, jobID: UUID? = nil,
@@ -165,8 +192,13 @@ enum DMGSession {
         }
     }
 
-    static func detach(_ mounted: MountedDMG) {
-        DMGMountRegistry.shared.withMounts { detachRegistered(mounted, from: &$0) }
+    static func markExternalInstallerOpened(_ mounted: MountedDMG) {
+        DMGMountRegistry.shared.markExternalInstallerOpened(mounted)
+    }
+
+    static func detach(_ mounted: MountedDMG, force: Bool = true,
+                       run: CommandRunner = { try runWithInput($0, $1) }) {
+        DMGMountRegistry.shared.withMounts { detachRegistered(mounted, from: &$0, force: force, run: run) }
     }
 
     static func detachAll() {
@@ -178,20 +210,24 @@ enum DMGSession {
         }
     }
 
-    private static func detachRegistered(_ mounted: MountedDMG, from mounts: inout [MountedDMG: URL]) {
+    private static func detachRegistered(_ mounted: MountedDMG, from mounts: inout [MountedDMG: URL],
+                                         force: Bool = true, run: CommandRunner = { try runWithInput($0, $1) }) {
         guard let root = mounts[mounted] else { return }
         // 用户可能已在系统里卸载，设备编号也可能已分给另一个映像。
         if attachedImages()?.contains(where: {
             hasMount(in: root, entities: $0) && $0.contains { $0["dev-entry"] as? String == mounted.deviceNode }
         }) != false {
-            let detach = try? InstallerProcess.run(hdiutil, ["detach", mounted.deviceNode])
+            let detach = try? run(["detach", mounted.deviceNode], Data())
             if detach?.status != 0 {
-                let forced = try? InstallerProcess.run(hdiutil, ["detach", "-force", mounted.deviceNode])
+                // 关窗和退出兜底都不能强制卸载交给系统安装程序的卷。
+                guard force, DMGMountRegistry.shared.allowsForcedDetach(mounted) else { return }
+                let forced = try? run(["detach", "-force", mounted.deviceNode], Data())
                 // 保留失败的挂载登记，让退出清理可以再次尝试。
                 guard forced?.status == 0 else { return }
             }
         }
         mounts.removeValue(forKey: mounted)
+        DMGMountRegistry.shared.didDetach(mounted)
         _ = rmdir(root.path)
     }
 
@@ -242,7 +278,8 @@ enum DMGSession {
             let isDirectory = !isLink && values.isDirectory == true
             let target = isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: file.path) : nil
             let modified = values.contentModificationDate
-            entries.append(ArchiveEntry(path: path, size: isDirectory ? 0 : Int64(values.fileSize ?? 0),
+            entries.append(ArchiveEntry(path: isDirectory ? path + "/" : path,
+                                        size: isDirectory ? 0 : Int64(values.fileSize ?? 0),
                                         modified: modified.map { formatter.string(from: $0) } ?? "—",
                                         mode: isDirectory ? "d" : isLink ? "l" : "-",
                                         modifiedDate: modified, symlinkTarget: target))

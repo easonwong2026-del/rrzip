@@ -4,7 +4,7 @@
 import Darwin
 import Foundation
 
-private struct InstallerFixture {
+struct InstallerFixture {
     let root: URL
     let fm = FileManager.default
 

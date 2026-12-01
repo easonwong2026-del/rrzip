@@ -73,10 +73,10 @@ private struct ArchiveCommands: Commands {
             Divider()
             Button("全部解压…") { model?.extractAll() }
                 .keyboardShortcut("e")
-                .disabled(model?.current == nil)
+                .disabled(model?.canBrowseArchive != true)
             Button("解压选中项…") { model?.extractSelection() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model?.selection.isEmpty != false)
+                .disabled(model?.canBrowseArchive != true || model?.selection.isEmpty != false)
             Divider()
             Button("返回上一级") { model?.goBack() }
                 .keyboardShortcut("[", modifiers: .command)
@@ -104,7 +104,7 @@ private struct ArchiveCommands: Commands {
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 .disabled(model == nil)
             Button("检查当前压缩包") { model?.verifyCurrent() }
-                .disabled(model?.current == nil)
+                .disabled(model?.hasArchiveContents != true)
             Divider()
             Button(model?.isCompactMode == false ? "收起为简化模式" : "展开为完整模式") {
                 post(.rrzipToggleWorkspaceMode)

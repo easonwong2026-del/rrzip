@@ -90,9 +90,9 @@ extension ContentView {
     /// 没有归档时留一个禁用图标，既不可误触，也不占一整块横向空间。
     @ViewBuilder
     var extractGroup: some View {
-        if model.current == nil {
+        if !model.canBrowseArchive {
             ToolButton(symbol: "tray.and.arrow.down",
-                       help: "先打开一个压缩包",
+                       help: model.showsDMGInstallCard ? "浏览镜像内容后可解压" : "先打开一个压缩包",
                        inactive: true) {}
         } else {
             HStack(spacing: 0) {
@@ -183,7 +183,7 @@ extension ContentView {
                 .font(.system(size: 11.5))
                 .focused($searchFocused)
                 .frame(width: 128)
-                .disabled(model.current == nil)
+                .disabled(!model.canBrowseArchive)
                 // Esc：清掉关键词并把键盘交还列表（跟访达一致）。
                 // 以前只清文字、焦点留在输入框，接着按方向键还在挪光标。
                 .onExitCommand {
@@ -256,13 +256,16 @@ extension ContentView {
             Button("在访达中显示") { model.revealInFinder() }
                 .disabled(model.current == nil)
             Button("检查完整性") { model.verifyCurrent() }
-                .disabled(model.current == nil)
+                .disabled(!model.hasArchiveContents)
             if model.isEncrypted { Button("锁定并清除密码") { model.lockCurrent() } }
+            Button("返回首页") { model.returnHome() }
+                .disabled(model.current == nil)
             Divider()
             Button("添加文件…") { model.addFiles() }
-                .disabled(model.current == nil || model.isNested)
+                .disabled(!model.canBrowseArchive || model.isNested || model.installation?.volume != nil)
             Button("删除选中项…") { model.deleteSelection() }
-                .disabled(model.current == nil || model.selection.isEmpty || model.isNested)
+                .disabled(!model.canBrowseArchive || model.selection.isEmpty || model.isNested
+                          || model.installation?.volume != nil)
             Divider()
             Picker("外观", selection: $model.appearance) {
                 ForEach(AppearanceMode.allCases) { mode in

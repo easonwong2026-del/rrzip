@@ -112,6 +112,7 @@ struct ContentView: View {
                 Text(model.errorMessage ?? "")
             }
             .background(passwordPrompt)
+            .background(runningAppPrompt)
     }
 
     // MARK: 拆出来给类型检查减负
@@ -123,9 +124,14 @@ struct ContentView: View {
     var shell: some View {
         VStack(spacing: 0) {
             topChrome
+            archiveInstallAccessory
 
-            if model.current == nil {
+            if let flow = model.installation, model.showsDMGInstallCard {
+                DMGInstallView(model: model, flow: flow)
+            } else if model.current == nil {
                 HomeView(model: model)
+            } else if !model.hasArchiveContents {
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.isCompactMode {
                 compactWorkspace
             } else {
@@ -158,6 +164,35 @@ struct ContentView: View {
 
             Hairline()
             statusBar
+        }
+    }
+
+    @ViewBuilder var archiveInstallAccessory: some View {
+        if let flow = model.installation {
+            if case .zip(let candidate) = flow.content, !flow.bannerDismissed {
+                ZipInstallBanner(model: model, flow: flow, candidate: candidate)
+            } else if flow.canReturnToCard {
+                Button("返回安装卡片") { model.returnToInstallCard() }
+                    .buttonStyle(.borderless)
+                    .font(TypeScale.bodySmall)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Metrics.gutter)
+                    .padding(.vertical, Space.s)
+            }
+        }
+    }
+
+    var runningAppPrompt: some View {
+        let flow = model.activeInstallation
+        let name = flow?.runningAppName
+        return Color.clear.alert("\(name ?? "") 正在运行", isPresented: Binding(
+            get: { name != nil && flow?.runningAppName == name },
+            set: { if !$0 { flow?.answerRunningApp(false) } }
+        ), presenting: name) { _ in
+            Button("退出并继续安装") { flow?.answerRunningApp(true) }
+            Button("取消", role: .cancel) { flow?.answerRunningApp(false) }
+        } message: { name in
+            Text("请保存「\(name)」中的工作。rrzip 会请求该应用正常退出。")
         }
     }
 

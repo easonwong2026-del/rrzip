@@ -12,6 +12,9 @@ test -x "$APP/Contents/PlugIns/ArchiveFinder.appex/Contents/MacOS/ArchiveFinder"
 plutil -lint "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/PlugIns/ArchivePreview.appex/Contents/Info.plist"
 plutil -lint "$APP/Contents/PlugIns/ArchiveFinder.appex/Contents/Info.plist"
+documentTypes=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSItemContentTypes' "$APP/Contents/Info.plist")
+printf '%s\n' "$documentTypes" | grep -q '^[[:space:]]*com\.apple\.disk-image-udif$'
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSHandlerRank' "$APP/Contents/Info.plist")" = Alternate ]
 # 扩展版本号必须跟着主 app 走
 for key in CFBundleShortVersionString CFBundleVersion; do
   mainValue=$(/usr/libexec/PlistBuddy -c "Print :$key" "$APP/Contents/Info.plist")
