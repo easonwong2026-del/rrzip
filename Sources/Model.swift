@@ -178,6 +178,13 @@ final class ArchiveModel {
     var testingAfterListing: (@MainActor () -> Void)?
     /// 仅测试注入：列表开始之前（第一个 await 之前）调用一次。正式路径上永远是 nil。
     var testingBeforeListing: (@MainActor () -> Void)?
+    /// 仅测试注入：原地添加遇到同名项时代替「覆盖 / 取消」模态框，返回是否覆盖。
+    /// 正式路径上永远是 nil。
+    var testingOverwriteConfirmation: (@MainActor ([String]) -> Bool)?
+    /// 外部文件拖进窗口时的悬停高亮（分区路由见 `DropRouter.swift`）。
+    /// 内容区与打开区各记各的：两块各自的 DropDelegate 只动自己那一块，
+    /// AppKit 先回调外层 entered 再回调内层 exited 的顺序也不会互相抹掉。
+    var dropHighlight = DropHighlightState()
     /// 一次性浮条提示：不打断操作，3 秒后自动消失。
     /// 用于「另有 N 个压缩包未打开」这类需要告知但不需要弹窗的情况。
     var notice: String?

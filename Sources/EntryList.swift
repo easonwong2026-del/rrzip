@@ -26,21 +26,36 @@ extension ContentView {
 
     var compactWorkspace: some View {
         GeometryReader { proxy in
-            entryList
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .overlay(alignment: .trailing) {
-                    // 太窄时浮层会把列表压没，此时只保留空格快速查看
-                    if proxy.size.width >= Layout.overlayPreviewMinWidth,
-                       let entry = model.selectedEntry, !entry.isDirectory {
-                        compactPreview
-                            .padding(.trailing, Space.l)
-                            .padding(.top, Space.l)
-                            // 给底部选中操作条让位，否则浮层压住「解压到文件夹…」
-                            .padding(.bottom, Metrics.flowBarHeight + Space.m)
+            contentDropZone {
+                entryList
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .overlay(alignment: .trailing) {
+                        // 太窄时浮层会把列表压没，此时只保留空格快速查看
+                        if proxy.size.width >= Layout.overlayPreviewMinWidth,
+                           let entry = model.selectedEntry, !entry.isDirectory {
+                            compactPreview
+                                .padding(.trailing, Space.l)
+                                .padding(.top, Space.l)
+                                // 给底部选中操作条让位，否则浮层压住「解压到文件夹…」
+                                .padding(.bottom, Metrics.flowBarHeight + Space.m)
+                        }
                     }
-                }
+            }
         }
         .frame(idealWidth: 720, idealHeight: 460)
+    }
+
+    /// 内容区投放区：列表 / 图标 / 分栏 / 空目录（简化模式下连浮层预览一起）都算「加入当前压缩包」。
+    /// 比外层打开区更深一层，悬停在这里就归它；内部令牌在 delegate 里同步拒绝、不点亮。
+    /// 悬停遮罩只盖内容区，不碰工具栏、面包屑、侧栏、详情栏与状态栏；不吃鼠标事件。
+    func contentDropZone<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .overlay {
+                if let highlight = model.dropHighlight.content {
+                    DropOverlayCard(capsule: highlight.capsule)
+                }
+            }
+            .onDrop(of: dropTypes, delegate: ContentDropDelegate(model: model))
     }
 
     var compactPreview: some View {
