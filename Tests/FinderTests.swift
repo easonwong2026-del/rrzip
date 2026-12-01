@@ -5,6 +5,7 @@
 //  访达扩展：菜单判定、任务计划与执行、转交
 
 import Foundation
+import os
 
 /// 访达菜单判定
 func testFinderMenu() {
@@ -244,10 +245,11 @@ func runFinderTests() {
     testFinderAtomicCompression()
     testFinderServiceAtomicCompression()
     testFinderRevealGuard()
+    testFinderRevealPaths()
+    testFinderRevealResults()
+    testFinderRevealReuse()
 }
 
-/// 测试期止血：唤起访达只有一个出口，抑制开关只挡唤起、不改默认行为。
-/// 注入点让断言数调用，不真的开窗。
 private func testFinderRevealGuard() {
     print("访达 · 在访达中显示的唯一出口与测试期抑制")
     MainActor.assumeIsolated {
@@ -269,6 +271,10 @@ private func testFinderRevealGuard() {
         FinderReveal.reveal(target, in: [:])
         expect(spy.urls == [target], "默认路径仍然唤起，且只唤起一次")
         spy.urls.removeAll()
+        let other = fixtures.appendingPathComponent("bundle.tgz")
+        FinderReveal.reveal([other, target, other, target], in: [:])
+        expect(spy.urls == [other, target], "同步交付去重后的路径，保留首次出现顺序")
+        spy.urls.removeAll()
         FinderReveal.reveal(target, in: [key: "1"])
         FinderReveal.reveal(target, in: [key: "true"])
         FinderReveal.reveal([target, target], in: [key: "yes"])
@@ -285,6 +291,150 @@ private func testFinderRevealGuard() {
 @MainActor
 private final class RevealSpy {
     var urls: [URL] = []
+}
+
+private func testFinderRevealPaths() {
+    print("访达 · 显示路径规范化与共同父目录")
+    let directory = fixtures.appendingPathComponent("src", isDirectory: true)
+    let link = fixtures.appendingPathComponent("reveal-link", isDirectory: true)
+    do {
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
+    } catch {
+        expect(false, "创建显示路径软链夹具", "\(error)")
+        return
+    }
+    defer { try? FileManager.default.removeItem(at: link) }
+
+    let first = directory.appendingPathComponent("说明.txt")
+    let second = directory.appendingPathComponent("readme.txt")
+    let linkedFirst = link.appendingPathComponent(first.lastPathComponent)
+    let other = fixtures.appendingPathComponent("basic.zip")
+    let parent = URL(fileURLWithPath: directory.path, isDirectory: false)
+    expect(FinderReveal.normalize([second, linkedFirst, first, second]) == [second, first],
+           "显示路径解析软链并去重，保留首次出现顺序")
+    expect(FinderReveal.normalize([link, directory, parent]) == [parent],
+           "目录软链与末尾斜杠规范化为同一路径")
+    let root = URL(fileURLWithPath: "/", isDirectory: true)
+    expect(FinderReveal.normalize([root, root]) == [root], "根目录保留末尾斜杠")
+    expect(FinderReveal.commonParentDirectory(of: [first]) == parent, "单文件返回规范化父目录")
+    expect(FinderReveal.commonParentDirectory(of: [linkedFirst, second, first]) == parent,
+           "同目录多文件及软链共享父目录")
+    expect(FinderReveal.commonParentDirectory(of: [directory, root]) == nil, "跨目录返回 nil")
+    expect(FinderReveal.commonParentDirectory(of: [first, other]) == nil, "跨目录文件返回 nil")
+    expect(FinderReveal.commonParentDirectory(of: []) == nil, "空列表返回 nil")
+}
+
+private func testFinderRevealResults() {
+    print("访达 · 复用脚本结果解析")
+    expect(FinderReveal.parseReuseResult(status: 0, stdout: " reused\n", stderr: "") == .reused,
+           "识别成功复用，容许输出首尾空白")
+    expect(FinderReveal.parseReuseResult(status: 0, stdout: "not_found\n", stderr: "") == .notFound,
+           "识别没有匹配窗口")
+    expect(FinderReveal.parseReuseResult(status: 1, stdout: "", stderr: "execution error: (-1743)") == .permissionDenied,
+           "按 Apple Events 错误码识别拒绝授权")
+    expect(FinderReveal.parseReuseResult(status: 1, stdout: "", stderr: "Not authorized to send Apple events") == .permissionDenied,
+           "按 Apple Events 错误消息识别拒绝授权")
+    expect(FinderReveal.parseReuseResult(status: 1, stdout: "reused", stderr: "execution error") == .failed,
+           "非零退出不视为复用成功")
+    expect(FinderReveal.parseReuseResult(status: 0, stdout: "unexpected", stderr: "") == .failed,
+           "无法识别的成功输出视为失败")
+}
+
+private enum RevealEvent: Equatable {
+    case finderRunning
+    case reuse(URL, [URL])
+    case fallback([URL])
+}
+
+private func testFinderRevealReuse() {
+    print("访达 · 复用、回退、权限会话缓存与串行执行")
+    MainActor.assumeIsolated {
+        let originalRunning = FinderReveal.isFinderRunning
+        let originalReuse = FinderReveal.reuseExistingWindow
+        let originalFallback = FinderReveal.fallbackActivate
+        defer {
+            FinderReveal.isFinderRunning = originalRunning
+            FinderReveal.reuseExistingWindow = originalReuse
+            FinderReveal.fallbackActivate = originalFallback
+            FinderReveal.resetAutomationDeniedForTesting()
+        }
+        FinderReveal.resetAutomationDeniedForTesting()
+
+        let first = fixtures.appendingPathComponent("basic.zip")
+        let second = fixtures.appendingPathComponent("bundle.tgz")
+        let other = fixtures.appendingPathComponent("src/说明.txt")
+        let parent = URL(fileURLWithPath: fixtures.path, isDirectory: false)
+        let barrier = [first, other]
+        let events = OSAllocatedUnfairLock(initialState: [RevealEvent]())
+        let fallbackOpenedWindow = OSAllocatedUnfairLock(initialState: false)
+        FinderReveal.isFinderRunning = {
+            events.withLock { $0.append(.finderRunning) }
+            return true
+        }
+        FinderReveal.fallbackActivate = { items in
+            if items == [first] { fallbackOpenedWindow.withLock { $0 = true } }
+            events.withLock { $0.append(.fallback(items)) }
+        }
+
+        @MainActor func expectEvents(_ expected: [RevealEvent], _ name: String) {
+            // 跨目录请求必定回退，作为前面请求全部执行完毕的标记。
+            FinderReveal.reveal(barrier, in: [:])
+            let drained = waitUntil { events.withLock { $0.last == .fallback(barrier) } }
+            let observed = events.withLock { current in
+                defer { current.removeAll() }
+                return current
+            }
+            expect(drained && observed == expected + [.fallback(barrier)], name, "\(observed)")
+        }
+
+        FinderReveal.reuseExistingWindow = { parent, items in
+            events.withLock { $0.append(.reuse(parent, items)) }
+            return .reused
+        }
+        FinderReveal.reveal([first, second], in: [:])
+        expectEvents([.finderRunning, .reuse(parent, [first, second])], "复用成功时只选中同目录产物")
+
+        FinderReveal.reuseExistingWindow = { parent, items in
+            events.withLock { $0.append(.reuse(parent, items)) }
+            if items == [first] { return .notFound }
+            return fallbackOpenedWindow.withLock { $0 } ? .reused : .failed
+        }
+        FinderReveal.reveal(first, in: [:])
+        FinderReveal.reveal(second, in: [:])
+        expectEvents([.finderRunning, .reuse(parent, [first]), .fallback([first]),
+                      .finderRunning, .reuse(parent, [second])],
+                     "无匹配窗口先回退，紧随其后的请求复用第一次打开的窗口")
+
+        FinderReveal.reuseExistingWindow = { parent, items in
+            events.withLock { $0.append(.reuse(parent, items)) }
+            return .failed
+        }
+        FinderReveal.reveal(second, in: [:])
+        expectEvents([.finderRunning, .reuse(parent, [second]), .fallback([second])], "脚本失败时回退")
+
+        FinderReveal.reuseExistingWindow = { parent, items in
+            events.withLock { $0.append(.reuse(parent, items)) }
+            return .permissionDenied
+        }
+        FinderReveal.reveal(first, in: [:])
+        FinderReveal.reveal(second, in: [:])
+        expectEvents([.finderRunning, .reuse(parent, [first]), .fallback([first]), .fallback([second])],
+                     "拒绝自动化权限后回退，会话内跳过后续脚本")
+        FinderReveal.resetAutomationDeniedForTesting()
+
+        FinderReveal.reveal([second, other], in: [:])
+        expectEvents([.fallback([second, other])], "跨目录直接回退")
+
+        FinderReveal.isFinderRunning = {
+            events.withLock { $0.append(.finderRunning) }
+            return false
+        }
+        FinderReveal.reveal(second, in: [:])
+        expectEvents([.finderRunning, .fallback([second])], "访达未运行时直接回退")
+
+        FinderReveal.reveal(second)
+        expectEvents([], "测试进程中的抑制变量跳过运行状态查询、脚本与回退")
+    }
 }
 
 private func testFinderMagicVolumePolicy() {

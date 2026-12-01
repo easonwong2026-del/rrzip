@@ -32,6 +32,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>用于在已打开的访达窗口中选中解压或压缩后的文件，避免重复打开新窗口。</string>
     <key>NSSupportsAutomaticTermination</key><true/>
     <key>NSQuitAlwaysKeepsWindows</key><false/>
     <key>NSServices</key>
