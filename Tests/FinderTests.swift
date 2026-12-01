@@ -242,6 +242,7 @@ func runFinderTests() {
     testPendingHandoff()
     testFinderMagicVolumePolicy()
     testFinderAtomicCompression()
+    testFinderServiceAtomicCompression()
 }
 
 private func testFinderMagicVolumePolicy() {
@@ -300,4 +301,67 @@ private func testFinderAtomicCompression() {
         expect(UniquePath.directory(dir).lastPathComponent == "extract 2", "目录名也避让断开的软链")
         expect(FinderJobRunner.compress([], format: .zip, each: false).succeeded.isEmpty, "空选择安全返回")
     } catch { expect(false, "原子发布测试", "\(error)") }
+}
+
+private func testFinderServiceAtomicCompression() {
+    print("访达服务 · 写盘期间的产物重名")
+    MainActor.assumeIsolated {
+        let fm = FileManager.default
+        let folder = fixtures.appendingPathComponent("finder-service-atomic", isDirectory: true)
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let source = makeNoiseFile(at: folder.appendingPathComponent("报告.bin"), megabytes: 30)
+            let target = folder.appendingPathComponent("报告.zip")
+            let numbered = folder.appendingPathComponent("报告 2.zip")
+            let competingBytes = Data("另一任务的产物".utf8)
+
+            func hasStage() -> Bool {
+                let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+                return names.contains { $0.hasPrefix(".报告-") }
+            }
+
+            @MainActor
+            func checkCollision(_ label: String, compress: @escaping @MainActor () async -> URL?) throws {
+                var output: URL?
+                var done = false
+                Task { @MainActor in
+                    output = await compress()
+                    done = true
+                }
+                expect(waitUntil(10, interval: 0.002) { hasStage() || done } && hasStage(),
+                       "\(label) 写入隐藏暂存文件")
+                try competingBytes.write(to: target, options: .withoutOverwriting)
+                expect(waitUntil(10) { done }, "\(label) 完成")
+                expect((try? Data(contentsOf: target)) == competingBytes, "\(label) 保留竞争者的文件")
+                expect(output == numbered, "\(label) 返回重名避让后的真实路径", "\(String(describing: output))")
+                expect((try? InProcessArchive.list(numbered).map(\.path)) == [source.lastPathComponent],
+                       "\(label) 产出完整 ZIP")
+                expect(!hasStage(), "\(label) 清理隐藏暂存文件")
+                try fm.removeItem(at: target)
+                try fm.removeItem(at: numbered)
+            }
+
+            try checkCollision("分别压缩") {
+                let outcome = await FinderService.compressEach([source]).value
+                return outcome.failed.isEmpty && outcome.made.count == 1 ? outcome.made.first : nil
+            }
+            try checkCollision("合并压缩") {
+                let outcome = await FinderService.compressMerged([source]).value
+                return outcome.failure == nil ? outcome.output : nil
+            }
+
+            let missing = folder.appendingPathComponent("缺失.txt")
+            let existing = folder.appendingPathComponent("缺失.zip")
+            try competingBytes.write(to: existing)
+            var failure: FinderCompressResult?
+            let task = FinderService.compressMerged([missing])
+            Task { failure = await task.value }
+            expect(waitUntil(10) { failure != nil }, "访达服务压缩失败后返回")
+            expect(failure?.failure != nil && failure?.output == nil, "压缩失败报告错误且不返回产物")
+            expect(try Data(contentsOf: existing) == competingBytes, "压缩失败不触碰已有同名文件")
+            let names = try fm.contentsOfDirectory(atPath: folder.path)
+            expect(!names.contains("缺失 2.zip") && !names.contains { $0.hasPrefix(".缺失-") },
+                   "压缩失败后不留下发布文件或隐藏暂存文件")
+        } catch { expect(false, "访达服务原子发布测试", "\(error)") }
+    }
 }

@@ -10,7 +10,7 @@
 //  也没有任何归属，⌘Q 时完全看不见它。现在统一收进 FormalWriteLedger：
 //  调用即登记（同步），结束后注销；退出协调对这类工作只等不杀。
 //
-//  压缩一律走 ArchiveModel.writeArchive：先写隐藏的临时文件，成功后再换上正式名，
+//  压缩一律走 ArchiveWriter.writeArchive：先写隐藏的临时文件，成功后再原子发布到可用的名称，
 //  所以中途失败 / 退出不会在用户目录里留下半截 ZIP。
 //  解压保持原语义：同名文件跳过，取消时已写出的部分文件留在目标目录，如实上报。
 //
@@ -56,13 +56,11 @@ enum FinderService {
             for url in urls {
                 let folder = url.deletingLastPathComponent()
                 let name = url.deletingPathExtension().lastPathComponent
-                let output = ArchiveModel.uniqueOutput(
-                    folder.appendingPathComponent(name.isEmpty ? "归档" : name)
-                        .appendingPathExtension("zip")
-                )
+                let target = folder.appendingPathComponent(name.isEmpty ? "归档" : name)
+                    .appendingPathExtension("zip")
                 do {
-                    try ArchiveModel.writeArchive(at: output, from: [url], format: .zip,
-                                                  password: "", volume: nil)
+                    let output = try ArchiveWriter.writeArchive(at: target, from: [url], format: .zip,
+                                                               password: "", volume: nil, publication: .unique)
                     outcome.made.append(output)
                 } catch {
                     // 单个失败不影响其他文件，但必须如实报出来
@@ -88,14 +86,12 @@ enum FinderService {
             ? urls[0].deletingPathExtension().lastPathComponent
             : "归档"
         let folder = urls[0].deletingLastPathComponent()
-        let output = ArchiveModel.uniqueOutput(
-            folder.appendingPathComponent(base.isEmpty ? "归档" : base).appendingPathExtension("zip")
-        )
+        let target = folder.appendingPathComponent(base.isEmpty ? "归档" : base).appendingPathExtension("zip")
         return Task {
             defer { FormalWriteLedger.shared.end(token) }
             do {
-                try ArchiveModel.writeArchive(at: output, from: urls, format: .zip,
-                                              password: "", volume: nil)
+                let output = try ArchiveWriter.writeArchive(at: target, from: urls, format: .zip,
+                                                           password: "", volume: nil, publication: .unique)
                 return FinderCompressResult(output: output)
             } catch {
                 return FinderCompressResult(failure: error.localizedDescription)

@@ -32,6 +32,9 @@ func runCLITests() {
         expect(listing.code == 0 && listing.out.contains("说明.txt"), "保留列表输出")
         let detected = callCLI(["--detect", archive.path])
         expect(detected.code == 0 && detected.out.hasPrefix("zip\t"), "保留识别输出")
+        let emptyRemoval = callCLI(["--remove", archive.path])
+        expect(emptyRemoval.code == 1 && emptyRemoval.error.contains("至少一个要删除的条目"),
+               "删除命令缺少条目时返回 1", emptyRemoval.error)
         for args in [["--typo"], ["--extract", archive.path], ["--extract", archive.path, "-o"],
                      ["--create", "bad.zip", source.path, "--level", "10"],
                      ["--create", "bad.ext", source.path], ["--list", archive.path, "--overwrite"],
@@ -119,6 +122,14 @@ func runCLITests() {
             try Data("add".utf8).write(to: added)
             let editable = root.appendingPathComponent("edit.zip")
             try fm.copyItem(at: archive, to: editable)
+            let before = try Data(contentsOf: editable)
+            let missing = root.appendingPathComponent("missing.txt")
+            SevenZip.clearLaunchLog()
+            let mixed = callCLI(["--add", editable.path, added.path, missing.path])
+            expect(mixed.code == 1 && mixed.error.contains(missing.path) && mixed.out.isEmpty,
+                   "加入命令整批拒绝混有缺失文件的参数", mixed.error)
+            expect(SevenZip.launchLog.isEmpty, "加入预检失败时没有启动 7zz")
+            expect(try Data(contentsOf: editable) == before, "整批拒绝后归档字节不变")
             let addition = callCLI(["--add", editable.path, "--prefix", "sub", added.path])
             expect(addition.out == "added 1", "保留加入命令输出并处理无斜线的前缀", addition.error)
             expect(try ArchiveService.list(editable, password: nil).contains { $0.path == "sub/add.txt" },

@@ -2,7 +2,9 @@
 // Copyright (C) 2026 rrzip contributors
 //
 import AppKit
+import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 enum CreateFormat: String, CaseIterable, Identifiable {
     case zip, sevenZip, tar, tgz
@@ -27,6 +29,18 @@ enum CreateFormat: String, CaseIterable, Identifiable {
     }
 
     var usesSevenZip: Bool { self == .sevenZip }
+
+    var contentType: UTType? { UTType(filenameExtension: ext) }
+
+    func normalizedOutput(_ picked: URL) -> URL {
+        guard picked.pathExtension.lowercased() != ext else { return picked }
+        return picked.appendingPathExtension(ext)
+    }
+
+    static func needsOverwriteConfirmation(picked: URL, output: URL,
+                                           hasVolumes: Bool, outputExists: Bool) -> Bool {
+        !hasVolumes && output != picked && outputExists
+    }
 }
 
 /// 压缩级别。7zz 的 -mx 取值，数字越大越慢越小
@@ -94,8 +108,12 @@ struct CreateOptions {
 enum ArchiveWriter {
     // MARK: - 创建
 
-    /// 原子写入：先在同目录写隐藏临时文件，成功后再替换目标。
-    /// 覆盖同名包时不会先删旧文件，失败也能保留原来的包。
+    enum Publication {
+        case replace, exclusive, unique
+    }
+
+    /// 先在同目录写隐藏临时文件，全部成功后才提交并返回实际路径。
+    @discardableResult
     nonisolated static func writeArchive(
         at output: URL,
         from items: [URL],
@@ -105,8 +123,10 @@ enum ArchiveWriter {
         level: Int = 5,
         jobID: UUID? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil,
-        gzipLevel: Int? = nil
-    ) throws {
+        gzipLevel: Int? = nil,
+        publication: Publication = .replace
+    ) throws -> URL {
+        if publication == .unique { try Task.checkCancellation() }
         let fm = FileManager.default
         let folder = output.deletingLastPathComponent()
         let base = output.deletingPathExtension().lastPathComponent
@@ -170,7 +190,18 @@ enum ArchiveWriter {
             // 从这里开始是不可中断的收尾：要么整组换上去，要么按
             // commitStaged 里的备份 / 回滚收场。分卷是多文件，中途被打断
             // 就会两头空，所以这一段刻意不再看取消信号。
-            try commitStaged(staged, to: output, hasVolumes: volume != nil)
+            switch publication {
+            case .replace:
+                try commitStaged(staged, to: output, hasVolumes: volume != nil)
+            case .exclusive:
+                guard renamex_np(staged.path, output.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            case .unique:
+                try Task.checkCancellation()
+                return try FinderJobRunner.publish(staged, as: output)
+            }
+            return output
         } catch {
             cleanupStaged()
             throw error
@@ -308,18 +339,15 @@ extension ArchiveModel {
             let name = folder.lastPathComponent
             base = name.isEmpty ? "归档" : name
         }
-        // 落点等任务真正开始跑时再算：排队期间前一个同名任务可能已经把
-        // 「A.zip」占了，提交时就算好会让第二个任务覆盖掉第一个的产物。
         let target = folder.appendingPathComponent(base).appendingPathExtension("zip")
 
         submitJob(title: "正在压缩", detail: target.lastPathComponent) { [weak self] jobID in
             guard let self else { return .cancelled }
-            let output = Self.uniqueOutput(target)
-            let result = await self.runArchiveJob(
-                output: output, items: urls, format: .zip,
+            let (result, output) = await self.runArchiveJob(
+                target: target, items: urls, format: .zip,
                 password: "", volume: nil, level: CompressLevel.normal.argument,
                 runningText: "正在压缩 \(urls.count) 项…", doneVerb: "已生成",
-                jobID: jobID
+                jobID: jobID, publication: .unique
             )
             completion?(result, output)
             return result
@@ -330,11 +358,11 @@ extension ArchiveModel {
     /// 新建面板和首页快速压缩只差几句文案，其余不该各写一遍——
     /// 上一次写两遍的结果就是一边漏传 jobID，取消按下去没反应。
     private func runArchiveJob(
-        output: URL, items: [URL], format: CreateFormat,
+        target: URL, items: [URL], format: CreateFormat,
         password: String, volume: String?, level: Int,
         runningText: String, doneVerb: String,
-        jobID: UUID
-    ) async -> JobResult {
+        jobID: UUID, publication: ArchiveWriter.Publication
+    ) async -> (JobResult, URL) {
         // 状态在真正开始执行时才写。入队时就写，会让状态栏提前显示
         // 「正在压缩」，而实际还在等前一个任务。
         status = runningText
@@ -342,12 +370,11 @@ extension ArchiveModel {
             let onProgress: @Sendable (Double) -> Void = { [weak self] value in
                 self?.reportProgress(value, for: jobID)
             }
-            try await Task.detached {
-                // 先写临时文件，成功后才替换同名旧包：失败时原文件不动
-                try Self.writeArchive(
-                    at: output, from: items, format: format,
+            let output = try await Task.detached {
+                try ArchiveWriter.writeArchive(
+                    at: target, from: items, format: format,
                     password: password, volume: volume,
-                    level: level, jobID: jobID, onProgress: onProgress
+                    level: level, jobID: jobID, onProgress: onProgress, publication: publication
                 )
             }.value
             if volume != nil {
@@ -358,17 +385,17 @@ extension ArchiveModel {
                 status = "\(doneVerb) \(output.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([output])
             }
-            return .succeeded
+            return (.succeeded, output)
         } catch ArchiveError.cancelled {
             status = "已取消"
             // 临时产物由 writeArchive 自己清（staged 与它的分卷）。
             // 这里千万不能碰 output：用户可能选了一个已存在的同名包，
             // 在「取消」这个动作上删掉它，等于把旧文件毁了。
-            return .cancelled
+            return (.cancelled, target)
         } catch {
             errorMessage = error.localizedDescription
             status = "压缩失败"
-            return .failed(error.localizedDescription)
+            return (.failed(error.localizedDescription), target)
         }
     }
 
@@ -393,21 +420,27 @@ extension ArchiveModel {
     /// sheet 确认后：选保存位置并写盘（items 由调用方带过来，此时 sheet 已关）
     func finishCreate(_ options: CreateOptions, items: [URL]) {
         guard !items.isEmpty else { return }
+        guard let contentType = options.format.contentType else {
+            errorMessage = "无法识别保存格式：\(options.format.ext)"
+            return
+        }
 
         let save = NSSavePanel()
         save.message = "保存压缩包"
+        save.allowedContentTypes = [contentType]
+        save.allowsOtherFileTypes = false
         save.nameFieldStringValue = defaultName(for: items, format: options.format)
         guard save.runModal() == .OK, let picked = save.url else { return }
-        var target = picked
-        if target.pathExtension.lowercased() != options.format.ext {
-            target = target.deletingPathExtension().appendingPathExtension(options.format.ext)
-        }
-        let output = target
+        let output = options.format.normalizedOutput(picked)
 
         // tar / tgz 不支持密码与分卷，选项里先关掉了，这里再兜一层
         let plain = options.format == .tar || options.format == .tgz
         let password = plain ? "" : options.password
         let volume = plain ? nil : options.volume.argument
+        let outputExists = FileManager.default.fileExists(atPath: output.path)
+        let needsConfirmation = CreateFormat.needsOverwriteConfirmation(
+            picked: picked, output: output, hasVolumes: volume != nil, outputExists: outputExists
+        )
 
         // 分卷包在保存面板里是「看不见」的：目录里只有 abc.zip.001，
         // 没有 abc.zip 这个实体，所以面板不会提示「已存在」。
@@ -424,16 +457,27 @@ extension ArchiveModel {
                 NSApp.activate(ignoringOtherApps: true)
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
             }
+        } else if needsConfirmation {
+            let alert = NSAlert()
+            alert.messageText = "已存在同名的压缩包"
+            alert.informativeText = "\(output.lastPathComponent) 将被替换。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "替换")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
 
+        // 保存面板通过时目标尚不存在，压缩途中出现同名文件也不能静默替换。
+        let publication: ArchiveWriter.Publication = volume == nil && !outputExists ? .exclusive : .replace
         submitJob(title: "正在压缩", detail: output.lastPathComponent) { [weak self] jobID in
             guard let self else { return .cancelled }
-            return await self.runArchiveJob(
-                output: output, items: items, format: options.format,
+            let (result, _) = await self.runArchiveJob(
+                target: output, items: items, format: options.format,
                 password: password, volume: volume, level: options.level.argument,
                 runningText: "正在压缩…", doneVerb: "已创建",
-                jobID: jobID
+                jobID: jobID, publication: publication
             )
+            return result
         }
     }
 

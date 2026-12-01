@@ -674,8 +674,16 @@ func testQuickCompressQueue() {
         let dir = fixtures.appendingPathComponent("quick-\(UUID().uuidString.prefix(6))",
                                                   isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let src = dir.appendingPathComponent("便签.txt")
-        try? "hello\n".write(to: src, atomically: true, encoding: .utf8)
+        let src = makeNoiseFile(at: dir.appendingPathComponent("便签.bin"), megabytes: 30)
+        let target = dir.appendingPathComponent("便签.zip")
+        let competingBytes = Data("另一任务的产物".utf8)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+
+        func hasStage() -> Bool {
+            let names = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+            return names.contains { $0.hasPrefix(".便签-") }
+        }
 
         final class Box: @unchecked Sendable {
             var result: JobResult?
@@ -699,19 +707,32 @@ func testQuickCompressQueue() {
         expect(box.result == nil, "还没跑完就不写结果")
         expect(!model.status.hasPrefix("已生成"), "这时状态栏不能说已生成", model.status)
 
-        var waited = 0
-        while model.job != nil && waited < 1000 {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-            waited += 1
-        }
+        expect(waitUntil(10, interval: 0.002) { hasStage() || box.result != nil } && hasStage(),
+               "快速压缩写入隐藏暂存文件时，最终名称尚未发布")
+        expect((try? competingBytes.write(to: target, options: .withoutOverwriting)) != nil,
+               "写盘期间另一任务占用原定名称")
+        expect(waitUntil(10) { model.job == nil }, "快速压缩执行完毕")
         expect(box.result == .succeeded, "跑完后才回调成功", "\(String(describing: box.result))")
         if let output = box.output {
-            expect(FileManager.default.fileExists(atPath: output.path), "ZIP 真的生成了", output.path)
+            expect(output.lastPathComponent == "便签 2.zip", "回调返回重名避让后的真实路径", output.path)
+            expect((try? InProcessArchive.list(output).map(\.path)) == [src.lastPathComponent],
+                   "真实产物是完整的 ZIP", output.path)
         } else {
             expect(false, "回调带回了产物路径")
         }
-        expect(model.status.hasPrefix("已生成"), "状态栏这时才是完成态", model.status)
-        try? FileManager.default.removeItem(at: dir)
+        expect((try? Data(contentsOf: target)) == competingBytes, "快速压缩保留竞争者的文件")
+        expect(model.status == "已生成 便签 2.zip", "状态栏使用实际发布的文件名", model.status)
+        expect(!hasStage(), "快速压缩完成后清理隐藏暂存文件")
+
+        box.result = nil
+        model.quickCompress([src]) { result, _ in box.result = result }
+        expect(waitUntil(10, interval: 0.002) { hasStage() || box.result != nil } && hasStage(),
+               "第二次快速压缩开始写入暂存文件")
+        model.cancelJob()
+        expect(waitUntil(10) { model.job == nil } && box.result == .cancelled, "快速压缩取消后回调取消")
+        expect((try? Data(contentsOf: target)) == competingBytes, "取消后已有同名文件字节不变")
+        expect(!hasStage() && !fm.fileExists(atPath: dir.appendingPathComponent("便签 3.zip").path),
+               "取消后清理隐藏暂存文件且没有发布新文件")
     }
 }
 
