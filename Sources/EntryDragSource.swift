@@ -103,6 +103,7 @@ final class EntryDragController: NSObject, NSDraggingSource {
             return beginDrag(from: marker, event: event)
         case .leftMouseUp:
             pressed = nil
+            NotificationCenter.default.post(name: .rrzipDragSessionEnded, object: nil)
         default:
             break
         }
