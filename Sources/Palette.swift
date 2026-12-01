@@ -61,6 +61,12 @@ enum Palette {
                                                 darkAlpha: 0.36, lightAlpha: 0.26)
     /// 卡片 / 分组底色
     static let surface = 0.035
+    /// 拖放悬停遮罩：可加入 / 可打开用品牌色，不可加入用中性语义色
+    /// （品牌色只留给主操作 / 选中 / 进行中，拒绝态不能也发青绿）
+    static let dropFillOpacity: Double = 0.05
+    static let dropStrokeOpacity: Double = 0.5
+    static let dropNeutralFillOpacity: Double = 0.04
+    static let dropNeutralStrokeOpacity: Double = 0.35
 }
 
 /// 字号阶梯：全应用只允许用这几档。
@@ -129,6 +135,9 @@ enum Metrics {
     static let inspectorMin: CGFloat = 250
     /// 简化模式浮层预览的宽度（断点由它和内容区最小宽度推导，见 Layout）
     static let overlayPreviewWidth: CGFloat = 280
+    /// 拖放悬停的虚线描边：线宽与节距
+    static let dropStrokeWidth: CGFloat = 1.5
+    static let dropDash: [CGFloat] = [6, 4]
 }
 
 /// 窗口与模式切换的几何口径。

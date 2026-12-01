@@ -16,7 +16,6 @@ struct ContentView: View {
     @FocusState var listFocused: Bool
     @FocusState var searchFocused: Bool
     @State var stashTargeted = false
-    @State var isDropTarget = false
     /// 左右两栏的显隐，跟 viewMode 一样记住用户上次的选择
     @AppStorage("rrzip.showSidebar") var showSidebar = true
     @AppStorage("rrzip.showInspector") var showInspector = true
@@ -44,7 +43,8 @@ struct ContentView: View {
         @Bindable var model = model
         return shell
             .background(Palette.window)
-            .overlay { dropOverlay }
+            // 首页：打开区铺满全窗；已打开归档时打开区只是顶部那一条（见 topChrome）
+            .overlay { if model.current == nil { openDropOverlay } }
             .overlay(alignment: .bottom) { noticeBar }
             .overlay(alignment: .bottom) { TaskOverlay(model: model, bottomInset: bottomOverlayInset) }
             .animation(.easeOut(duration: 0.18), value: model.notice)
@@ -52,7 +52,9 @@ struct ContentView: View {
             .background(widthReader)
             .onChange(of: windowWidth) { _, width in scheduleModeCheck(width) }
             .preferredColorScheme(model.appearance.scheme)
-            .onDrop(of: [.fileURL], isTargeted: $isDropTarget) { handleDrop($0) }
+            // 外层打开区：顶部控制区 / 外围 / 首页其余区域。内容区自己另挂一个 delegate，
+            // 更深一层，悬停在列表上时归它；判定都在 DropRouter
+            .onDrop(of: dropTypes, delegate: OpenDropDelegate(model: model))
             .task { if AppDelegate.takeStartupTasks() { await runStartupTasks() } }
             .onReceive(NotificationCenter.default.publisher(for: .rrzipFocusSearch)) { notification in
                 guard notification.object as? ArchiveModel === model else { return }
@@ -116,10 +118,7 @@ struct ContentView: View {
 
     var shell: some View {
         VStack(spacing: 0) {
-            toolbar
-            Hairline()
-            breadcrumbBar
-            Hairline()
+            topChrome
 
             if model.current == nil {
                 HomeView(model: model)
@@ -134,7 +133,8 @@ struct ContentView: View {
                             sidebar
                                 .frame(minWidth: Metrics.sidebarMin, idealWidth: 198, maxWidth: 280)
                         }
-                        entryList
+                        // 尺寸仍显式喂给 HSplitView（包一层投放区不影响它的理想宽度）
+                        contentDropZone { entryList }
                             .frame(minWidth: Metrics.contentMin)
                         if showInspector {
                             detailPane
@@ -154,6 +154,20 @@ struct ContentView: View {
 
             Hairline()
             statusBar
+        }
+    }
+
+    /// 工具栏 + 面包屑。已打开归档时这两条就是「打开区」的锚点：外部文件拖到顶部或
+    /// 外围（目录栏 / 详情栏 / 状态栏）都只高亮这一条，不遮内容区
+    var topChrome: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Hairline()
+            breadcrumbBar
+            Hairline()
+        }
+        .overlay(alignment: .top) {
+            if model.current != nil { openDropOverlay }
         }
     }
 
@@ -225,18 +239,10 @@ struct ContentView: View {
         }
     }
 
-    /// `performDrop` 的执行体。读取 provider 必须在返回**之前**发起（理由见
-    /// `EntryDrag.startExternalFileURLs`），这里只决定接不接、以及拿到 URL 后做什么。
-    /// 全是内部条目 / 没有文件 URL 时返回 `false`：接受状态与实际行为一致。
-    func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        EntryDrag.startExternalFileURLs(from: providers) { urls in
-            if urls.count > 1 {
-                model.batchRequest = BatchRequest(urls: urls, mode: .extract)
-            } else if let first = urls.first {
-                model.open(url: first)
-            }
-        }
-    }
+    // MARK: 窗口尺寸
+
+    // 拖放：`performDrop` 的执行体已下沉到 `ArchiveModel.handleOpenDrop`（单文件打开、多文件批量）；
+    // 这里不再持有拖放状态，分区与高亮见 `DropRouter.swift`。
 
     func layoutWindowOnAppear() {
         // 首帧按当前模式给窗口尺寸：简化模式退回 720 宽，完整模式补回 1180。

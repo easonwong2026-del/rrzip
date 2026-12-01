@@ -446,6 +446,14 @@ extension ArchiveModel {
 
     // MARK: - 原地编辑
 
+    /// 门禁被拒时怎么告知用户
+    enum InPlaceRejectionPresentation {
+        /// 弹 alert（面板 / 菜单路径，与既有一致）
+        case alert
+        /// 轻提示 + 状态栏（拖入路径：悬停胶囊已经写过原因）
+        case notice
+    }
+
     /// 门禁的输入：当前帧 + 此刻的模型与进程状态。帧与归档对不上（已经切包）时
     /// 没有「期望版本」可核，身份留 nil——门禁会据此拒绝，不往一个证明不了的文件里写。
     func inPlaceEditContext(for archive: URL) -> InPlaceEditContext {
@@ -467,29 +475,81 @@ extension ArchiveModel {
     }
 
     /// 跑门禁：嵌套 / 格式 / 引擎 / 正在写 / 退出 / 只读 / 锁定 / 被替换，一次说清。
-    /// 通过返回 7zz 的类型名（交给 `SevenZip.add`）；被拒时按现有风格把原因写进
-    /// errorMessage / status（正在写、退出中是瞬态，用轻提示不弹窗），返回 nil。
-    func admitInPlaceEdit(_ context: InPlaceEditContext) -> String? {
+    /// 通过返回 7zz 的类型名（交给 `SevenZip.add`）；被拒时把原因写进 status，并按
+    /// `presentation` 告知：面板 / 菜单沿用 alert，拖入用轻提示（悬停胶囊已经写过原因，
+    /// 松手再弹模态框只会挡住列表）。正在写、退出中是瞬态，两条路径都用轻提示。
+    /// 返回 nil。
+    func admitInPlaceEdit(_ context: InPlaceEditContext,
+                          presentation: InPlaceRejectionPresentation = .alert) -> String? {
         switch InPlaceEditGate.decide(context) {
         case .allowed(let sevenZipType):
             return sevenZipType
         case .rejected(let rejection):
+            status = rejection.status
             switch rejection {
             case .busy, .terminating:
-                status = rejection.status
                 notice = rejection.message
             default:
-                errorMessage = rejection.message
-                status = rejection.status
+                if presentation == .notice { notice = rejection.message } else { errorMessage = rejection.message }
             }
             return nil
         }
     }
 
+    /// 加入当前压缩包的统一入口：面板（`addFiles`）与内容区拖入（`DropRouter`）共用
+    /// 同一套门禁 → 同名确认 → `performAdd`，不再各写半截校验。
+    ///
+    /// - `archive` / `prefix` 由调用方在动手前取好：拖入的 URL 是异步读回来的，读回来
+    ///   那一刻用户可能已经切了包，落点必须是松手时看到的那一层；
+    /// - `presentation`：拖入路径用轻提示 + 状态栏告知拒绝，面板路径沿用 alert。
+    func requestInPlaceAdd(_ items: [URL], to archive: URL, prefix: String,
+                           presentation: InPlaceRejectionPresentation = .alert) {
+        guard !items.isEmpty else { return }
+        guard admitInPlaceEdit(inPlaceEditContext(for: archive), presentation: presentation) != nil else { return }
+
+        // 同名：落点下的直接子项里与拖入项同名的。同类型问一句「覆盖 / 取消」，文件↔目录直接拒绝
+        let existing = Self.children(of: prefix, in: entries(for: archive))
+        switch InPlaceAddConflict.classify(items: items, existing: existing) {
+        case .typeConflict(let name):
+            let message = "压缩包中已存在同名的文件夹/文件「\(name)」，无法直接覆盖，请先删除原条目或改名后再添加。"
+            status = "同名类型冲突，未写入"
+            if presentation == .notice { notice = message } else { errorMessage = message }
+        case .overwritable(let names):
+            guard confirmOverwrite(names) else {
+                status = "已取消，未写入"
+                return
+            }
+            performAdd(items, to: archive, prefix: prefix, password: passwords[archive.path])
+        case .none:
+            performAdd(items, to: archive, prefix: prefix, password: passwords[archive.path])
+        }
+    }
+
+    /// 同名确认（PRD §4 5a）：说清会覆盖几个、是哪些。测试通过 `testingOverwriteConfirmation`
+    /// 代替模态框。从访达拖进来松手时本窗口多半不是前台：不置前，弹窗会躲在访达后面，
+    /// 用户以为「松手没反应」。
+    private func confirmOverwrite(_ names: [String]) -> Bool {
+        if let hook = testingOverwriteConfirmation { return hook(names) }
+        let alert = NSAlert()
+        alert.messageText = "有 \(names.count) 个同名项目"
+        alert.informativeText = "继续会覆盖压缩包里的同名项目：\n"
+            + names.prefix(5).joined(separator: "、")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "覆盖")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// 某个归档（含嵌套的临时副本）此刻在 trail 里的条目；不在浏览中的包就是空
+    private func entries(for archive: URL) -> [ArchiveEntry] {
+        trail.last(where: { $0.archive.path == archive.path })?.entries ?? []
+    }
+
     /// 往当前归档里加文件（落在当前目录下）
     func addFiles() {
         guard let frame = current else { return }
-        // 门禁在弹面板之前：不能改的包别让用户选完文件才知道。performAdd 里还会再跑一次——
+        // 门禁在弹面板之前：不能改的包别让用户选完文件才知道。requestInPlaceAdd 里还会再跑一次——
         // 面板开着的那段时间文件也可能被换掉
         guard admitInPlaceEdit(inPlaceEditContext(for: frame.archive)) != nil else { return }
         let panel = NSOpenPanel()
@@ -499,25 +559,7 @@ extension ArchiveModel {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-
-        let items = panel.urls
-        let archive = frame.archive
-        let prefix = frame.prefix
-
-        // 同名文件会被 7-Zip 直接替换，先问一句
-        let existing = Set(Self.children(of: prefix, in: frame.entries).map(\.name))
-        let conflicts = items.filter { existing.contains($0.lastPathComponent) }
-        if !conflicts.isEmpty {
-            let alert = NSAlert()
-            alert.messageText = "有 \(conflicts.count) 个同名文件"
-            alert.informativeText = "继续会覆盖压缩包里的同名文件：\n"
-                + conflicts.prefix(5).map(\.lastPathComponent).joined(separator: "、")
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "覆盖")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
-        performAdd(items, to: archive, prefix: prefix, password: passwords[archive.path])
+        requestInPlaceAdd(panel.urls, to: frame.archive, prefix: frame.prefix)
     }
 
     /// 原地添加的执行体：面板与同名确认留在 `addFiles` 里，测试直接调这个。

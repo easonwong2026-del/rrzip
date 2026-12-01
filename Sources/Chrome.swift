@@ -32,29 +32,13 @@ extension ContentView {
 
     // MARK: 拖入提示
 
+    /// 打开区的悬停遮罩：首页铺满全窗（文案「松开即可打开」），已打开归档时只盖住
+    /// 顶部工具栏 + 面包屑那一条（「松开以打开新归档」，见 `shell` 里的 topChrome），
+    /// 与内容区的「松手加入」一眼分得开。内部令牌经过时 isOpenTargeted 不会点亮。
     @ViewBuilder
-    var dropOverlay: some View {
-        if isDropTarget {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Palette.brand.opacity(0.05))
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Palette.brand.opacity(0.5),
-                                  style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
-                HStack(spacing: 7) {
-                    Image(systemName: "arrow.down.doc.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("松开即可打开")
-                        .font(TypeScale.bodySmall.weight(.medium))
-                }
-                .foregroundStyle(Palette.brand)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .padding(8)
-            .allowsHitTesting(false)
-            .transition(.opacity)
+    var openDropOverlay: some View {
+        if model.dropHighlight.isOpenTargeted {
+            DropOverlayCard(capsule: DropRouter.openCapsule(hasArchive: model.current != nil))
         }
     }
 

@@ -53,6 +53,8 @@ APP_ONLY=(
     Sources/EntryDragSource.swift
     # 原地添加的门禁与预检：纯逻辑，测试直接构造输入逐条断言
     Sources/InPlaceAdd.swift
+    # 拖入分区路由、悬停高亮状态与松手执行：纯逻辑，测试逐块断言
+    Sources/DropRouter.swift
 )
 
 # 访达扩展的菜单判定

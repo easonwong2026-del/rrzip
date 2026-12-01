@@ -147,7 +147,10 @@ enum InPlaceEditGate {
 
     /// 判定。顺序：嵌套 → 格式 → 引擎 → 正在写 → 退出 → 只读 → 锁定 → 加密未解锁 → 身份。
     /// 前面的结论更根本（嵌套包连格式都谈不上）；身份校验要读盘，放最后。
-    static func decide(_ context: InPlaceEditContext) -> Decision {
+    ///
+    /// `verifyIdentity: false` 给拖入悬停用：`dropUpdated` 光标每动一下都会重算，
+    /// 而身份复核要采样 128 KiB 做摘要；松手之后的 `performAdd` 仍跑完整门禁。
+    static func decide(_ context: InPlaceEditContext, verifyIdentity: Bool = true) -> Decision {
         if context.isNested { return .rejected(.nested) }
         if let rejection = formatRejection(context) { return .rejected(rejection) }
         guard context.engineAvailable else { return .rejected(.engineUnavailable) }
@@ -157,8 +160,10 @@ enum InPlaceEditGate {
         if context.isLocked { return .rejected(.locked) }
         if context.containsEncryptedEntries, !context.hasPassword { return .rejected(.encryptedWithoutPassword) }
         // 列表是那个文件版本解出来的：身份取不到、或磁盘上已经不是它，就一个字节都不能写
-        guard let identity = context.expectedIdentity, identity.matches(context.archive) else {
-            return .rejected(.sourceChanged(context.archive.lastPathComponent))
+        if verifyIdentity {
+            guard let identity = context.expectedIdentity, identity.matches(context.archive) else {
+                return .rejected(.sourceChanged(context.archive.lastPathComponent))
+            }
         }
         return .allowed(sevenZipType: sevenZipType(context) ?? "zip")
     }
@@ -214,6 +219,37 @@ enum InPlaceEditGate {
         guard access(archive.path, W_OK) == 0 else { return false }
         let folder = archive.deletingLastPathComponent().path
         return access(folder, W_OK) == 0
+    }
+}
+
+// MARK: - 同名冲突
+
+/// 落点 `prefix` 下的直接子项里，与拖入项同名的（PRD §4 5a / 5b）：
+/// - 同类型（文件↔文件、目录↔目录）→ 可覆盖，交给既有的「覆盖 / 取消」确认；
+/// - 文件↔目录 → 不能覆盖：7zz 会在同一路径写出文件 + 目录两条，或直接报错把包弄坏。
+///
+/// 只看基名、区分大小写，与 7zz 入包的命名一致。拖入项是不是目录按磁盘上的实际类型算
+///（`public.file-url` 的数据表示不保留目录标记）。
+enum InPlaceAddConflict: Equatable {
+    case none
+    /// 可覆盖的同名项基名
+    case overwritable([String])
+    /// 文件 ↔ 目录，不能覆盖，带基名
+    case typeConflict(String)
+
+    static func classify(items: [URL], existing: [ArchiveEntry]) -> InPlaceAddConflict {
+        let existingByName = Dictionary(existing.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        var overwritable: [String] = []
+        for item in items {
+            let name = item.lastPathComponent
+            guard let entry = existingByName[name] else { continue }
+            var isDirectory: ObjCBool = false
+            _ = FileManager.default.fileExists(atPath: item.path, isDirectory: &isDirectory)
+            // 类型对不上直接拒绝，不等其余项看完：这一批无论如何都加不进去
+            if entry.isDirectory != isDirectory.boolValue { return .typeConflict(name) }
+            if !overwritable.contains(name) { overwritable.append(name) }
+        }
+        return overwritable.isEmpty ? .none : .overwritable(overwritable)
     }
 }
 
