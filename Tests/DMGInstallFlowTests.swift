@@ -132,6 +132,24 @@ private func testImagePresentationPlans() {
         }
         expect(model.showsDMGInstallCard && urls.map(\.lastPathComponent) == ["Alpha.pkg", "Beta.mpkg"],
                "安装程序卡显示每个安装包")
+        var detachCommands: [[String]] = []
+        let busy: DMGSession.CommandRunner = { arguments, _ in
+            detachCommands.append(arguments)
+            return (stdout: Data(), message: "resource busy", status: 1)
+        }
+        DMGSession.detach(volume.mounted, force: false, run: busy)
+        expect(detachCommands == [["detach", volume.mounted.deviceNode]], "温和卸载失败后不尝试强制卸载")
+        detachCommands.removeAll()
+        DMGSession.detach(volume.mounted, run: busy)
+        expect(detachCommands == [["detach", volume.mounted.deviceNode], ["detach", "-force", volume.mounted.deviceNode]],
+               "尚未打开安装程序时保留默认卸载行为")
+        volume.markExternalInstallerOpened()
+        detachCommands.removeAll()
+        DMGSession.detach(volume.mounted, run: busy)
+        expect(detachCommands == [["detach", volume.mounted.deviceNode]],
+               "交接给 Installer 后，默认清理路径也只尝试温和卸载")
+        expect(DMGMountRegistry.shared.contains(source: volume.mounted.source)
+               && urls.allSatisfy { fixture.fm.fileExists(atPath: $0.path) }, "占用中的安装包与挂载登记保留")
         model.browseDiskImage()
         expect(model.canBrowseArchive && volume.isAvailable, "浏览安装包镜像时仍可读取安装程序")
         expect(waitUntil { DMGMountRegistry.shared.count == 1 }, "打开另一镜像释放前一挂载")
@@ -308,6 +326,45 @@ private func testDMGInstallTransitions() {
 }
 
 @MainActor
+private func testReopenFinishedDMG() {
+    installFlowScenario("完成卡片重新打开") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source)
+        let image = try fixture.image("reopen", from: source)
+        let destination = try fixture.directory("applications")
+        let registry = WindowSessionRegistry()
+        registry.register(model)
+        defer { registry.unregister(model.sessionID) }
+
+        guard openInstallArchive(image, in: model), let initialFlow = model.installation else { return }
+        expect(registry.route(image) == .focus(model.sessionID), "已挂载的同一 DMG 聚焦到当前窗口")
+        model.installCurrentApp(trashSource: false, options: fixture.option(destination))
+        expect(waitUntil { model.activeInstallation == nil && initialFlow.result != nil }, "保留源镜像的安装已完成")
+        expect(DMGMountRegistry.shared.count == 0 && fixture.fm.fileExists(atPath: image.path),
+               "完成卡片下设备已卸载，源镜像仍可重新打开")
+
+        let route = registry.route(image)
+        expect(route == .reuse(model.sessionID), "系统再次打开同一 DMG 时复用完成卡的窗口")
+        guard case .reuse(let id) = route, let reopened = registry.model(id) else { return }
+        reopened.openInSession(image)
+        expect(registry.route(image) == .focus(model.sessionID), "重新挂载期间合并重复打开请求")
+        expect(waitUntil { !reopened.isLoading && reopened.installation?.volume?.isAvailable == true },
+               "复用窗口重新挂载 DMG")
+        expect(reopened.installation !== initialFlow && reopened.installation?.phase == .ready,
+               "重新打开提供可再次安装的卡片")
+        reopened.browseDiskImage()
+        expect(reopened.canBrowseArchive, "重新打开的镜像可以浏览")
+        reopened.returnToInstallCard()
+        reopened.installCurrentApp(trashSource: false, options: fixture.option(destination))
+        expect(waitUntil { reopened.activeInstallation == nil && reopened.installation?.result != nil },
+               "重新打开后可以完成替换安装")
+        reopened.returnHome()
+        expect(reopened.current == nil && reopened.rootArchive == nil, "从完成卡片返回首页释放窗口")
+        expect(registry.route(image) == .reuse(model.sessionID), "回到首页的窗口也能再次打开源 DMG")
+    }
+}
+
+@MainActor
 private func testWindowLeavesDuringCopy() {
     for closesWindow in [true, false] {
         installFlowScenario(closesWindow ? "拷贝中关窗" : "拷贝中换包") { fixture, model in
@@ -389,6 +446,43 @@ private func testZipInstallBanner() {
     }
 }
 
+@MainActor
+private func testNestedZipKeepsSource() {
+    installFlowScenario("嵌套 ZIP 禁用回收") { fixture, model in
+        let source = try fixture.directory("source")
+        let app = try fixture.app("Nested.app", in: source)
+        let zip = fixture.root.appendingPathComponent("nested.zip")
+        try fixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
+        let outer = fixture.root.appendingPathComponent("outer.tar")
+        try Tar.create(at: outer, from: [zip], format: "tar")
+        guard openInstallArchive(outer, in: model),
+              let entry = model.visibleEntries.first(where: { $0.name == "nested.zip" }) else {
+            return expect(false, "外层归档含有单应用 ZIP")
+        }
+        model.enter(entry)
+        expect(waitUntil { model.isNested && !model.isLoading }, "从外层归档进入嵌套 ZIP")
+        guard let nested = model.current, let flow = model.installation, case .zip = flow.content else {
+            return expect(false, "嵌套 ZIP 仍识别安装候选")
+        }
+        expect(!model.canTrashInstallSource && nested.archive != zip, "嵌套 ZIP 横幅隐藏废纸篓选项")
+        guard let appFolder = model.visibleEntries.first(where: \.isDirectory) else {
+            return expect(false, "嵌套 ZIP 含有应用目录")
+        }
+        model.activate(appFolder)
+        expect(model.isNested && !model.canTrashInstallSource && model.installation === flow,
+               "进入嵌套 ZIP 的子目录后仍禁用废纸篓选项")
+        let didTrash = OSAllocatedUnfairLock(initialState: false)
+        var hooks = ArchiveInstallFlow.Hooks()
+        hooks.trash = { _ in didTrash.withLock { $0 = true } }
+        let destination = try fixture.directory("applications")
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { model.activeInstallation == nil && flow.result != nil }, "嵌套 ZIP 完成真实安装")
+        expect(!didTrash.withLock { $0 } && flow.result?.sourceTrashed == false, "嵌套 ZIP 忽略开启的废纸篓偏好")
+        expect(fixture.fm.fileExists(atPath: nested.archive.path) && model.canBrowseArchive,
+               "安装完成后内部副本仍可继续浏览")
+    }
+}
+
 func runDMGInstallFlowTests() {
     print("DMG 安装卡、ZIP 横幅与窗口生命周期")
     MainActor.assumeIsolated {
@@ -398,7 +492,9 @@ func runDMGInstallFlowTests() {
         testEncryptedImagePrompt()
         testInstallVersionLabels()
         testDMGInstallTransitions()
+        testReopenFinishedDMG()
         testWindowLeavesDuringCopy()
         testZipInstallBanner()
+        testNestedZipKeepsSource()
     }
 }

@@ -37,6 +37,7 @@ struct DMGInstallView: View {
                 Text(notice).font(TypeScale.label).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             InstalledAppActions(applications: result.applications, prominent: true)
+            Button("返回首页") { model.returnHome() }.buttonStyle(.borderless)
         case let .installing(name, completed, total):
             Text("正在安装「\(name)」").font(TypeScale.display).multilineTextAlignment(.center)
             if total > 1 {
@@ -136,6 +137,8 @@ struct DMGInstallView: View {
     }
 
     private func openPackage(_ package: URL) {
+        guard let volume = flow.volume, volume.isAvailable else { return }
+        volume.markExternalInstallerOpened()
         if !NSWorkspace.shared.open(package) { model.notice = "无法打开「\(package.lastPathComponent)」" }
     }
 

@@ -220,6 +220,7 @@ final class ArchiveModel {
     var current: Frame? { trail.last }
     var installation: ArchiveInstallFlow? { current?.installation }
     var showsDMGInstallCard: Bool { installation?.showsCard == true }
+    var canTrashInstallSource: Bool { !isNested || installation?.volume != nil }
     var canBrowseArchive: Bool { hasArchiveContents && !showsDMGInstallCard }
     var hasArchiveContents: Bool {
         guard let current else { return false }
@@ -264,10 +265,11 @@ final class ArchiveModel {
               installation.phase == .ready else { return }
         guard let admission = AppInstaller.Admission(label: frame.archive.lastPathComponent) else { return }
         let password = passwords[frame.archive.path]
+        let shouldTrashSource = trashSource && canTrashInstallSource
         activeInstallation = installation
         Task {
             let message = await installation.install(password: password, expectedIdentity: frame.expectedIdentity,
-                                                     options: options, admission: admission, trashSource: trashSource,
+                                                     options: options, admission: admission, trashSource: shouldTrashSource,
                                                      hooks: hooks)
             if let result = installation.result, result.sourceTrashed {
                 recentArchives.removeAll { $0.path == frame.archive.path }
@@ -477,6 +479,7 @@ final class ArchiveModel {
         guard let frame = current else { return }
         let next = Frame(archive: frame.archive, entries: frame.entries, engine: frame.engine,
                          detection: frame.detection,
+                         isNested: frame.isNested,
                          archiveSize: frame.archiveSize,
                          archiveModified: frame.archiveModified,
                          expectedIdentity: frame.expectedIdentity,
@@ -710,6 +713,10 @@ final class ArchiveModel {
     private var loadGeneration: UInt64 = 0
     private var openingArchive: URL?
     var rootArchive: URL? { openingArchive ?? trail.first?.archive }
+    var shouldReopenRootArchive: Bool {
+        guard openingArchive == nil, let installation = trail.first?.installation else { return false }
+        return installation.result != nil && installation.volume?.isAvailable == false
+    }
     var canReuseWindow: Bool {
         rootArchive == nil && !isLoading && passwordRequest == nil
             && batchRequest == nil && pendingCreate == nil && errorMessage == nil

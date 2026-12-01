@@ -48,8 +48,10 @@ struct ZipInstallBanner: View {
     @ViewBuilder private var actions: some View {
         switch flow.phase {
         case .ready:
-            Toggle("安装后将归档移至废纸篓", isOn: $trashSource)
-                .toggleStyle(.checkbox).font(TypeScale.label).fixedSize()
+            if model.canTrashInstallSource {
+                Toggle("安装后将归档移至废纸篓", isOn: $trashSource)
+                    .toggleStyle(.checkbox).font(TypeScale.label).fixedSize()
+            }
             Button("安装到应用程序") { model.installCurrentApp(trashSource: trashSource) }
                 .buttonStyle(.bordered)
                 .font(TypeScale.bodySmall.weight(.medium))

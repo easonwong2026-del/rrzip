@@ -99,6 +99,11 @@ final class DMGVolume {
 
     init(_ mounted: MountedDMG) { self.mounted = mounted }
 
+    func markExternalInstallerOpened() {
+        guard isAvailable else { return }
+        DMGSession.markExternalInstallerOpened(mounted)
+    }
+
     func beginReading() -> Bool {
         guard isAvailable else { return false }
         readers += 1

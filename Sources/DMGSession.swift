@@ -73,12 +73,24 @@ final class DMGMountRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private let closed = OSAllocatedUnfairLock(initialState: false)
+    private let externalInstallerMounts = OSAllocatedUnfairLock(initialState: Set<MountedDMG>())
     private var mounts: [MountedDMG: URL] = [:]
 
     var count: Int { lock.withLock { mounts.count } }
     var isClosed: Bool { closed.withLock { $0 } }
 
     fileprivate func close() { closed.withLock { $0 = true } }
+    fileprivate func markExternalInstallerOpened(_ mounted: MountedDMG) {
+        externalInstallerMounts.withLock { _ = $0.insert(mounted) }
+    }
+
+    fileprivate func allowsForcedDetach(_ mounted: MountedDMG) -> Bool {
+        externalInstallerMounts.withLock { !$0.contains(mounted) }
+    }
+
+    fileprivate func didDetach(_ mounted: MountedDMG) {
+        externalInstallerMounts.withLock { _ = $0.remove(mounted) }
+    }
 
     func contains(source: URL) -> Bool {
         let path = source.resolvingSymlinksInPath().path
@@ -180,8 +192,13 @@ enum DMGSession {
         }
     }
 
-    static func detach(_ mounted: MountedDMG) {
-        DMGMountRegistry.shared.withMounts { detachRegistered(mounted, from: &$0) }
+    static func markExternalInstallerOpened(_ mounted: MountedDMG) {
+        DMGMountRegistry.shared.markExternalInstallerOpened(mounted)
+    }
+
+    static func detach(_ mounted: MountedDMG, force: Bool = true,
+                       run: CommandRunner = { try runWithInput($0, $1) }) {
+        DMGMountRegistry.shared.withMounts { detachRegistered(mounted, from: &$0, force: force, run: run) }
     }
 
     static func detachAll() {
@@ -193,20 +210,24 @@ enum DMGSession {
         }
     }
 
-    private static func detachRegistered(_ mounted: MountedDMG, from mounts: inout [MountedDMG: URL]) {
+    private static func detachRegistered(_ mounted: MountedDMG, from mounts: inout [MountedDMG: URL],
+                                         force: Bool = true, run: CommandRunner = { try runWithInput($0, $1) }) {
         guard let root = mounts[mounted] else { return }
         // 用户可能已在系统里卸载，设备编号也可能已分给另一个映像。
         if attachedImages()?.contains(where: {
             hasMount(in: root, entities: $0) && $0.contains { $0["dev-entry"] as? String == mounted.deviceNode }
         }) != false {
-            let detach = try? InstallerProcess.run(hdiutil, ["detach", mounted.deviceNode])
+            let detach = try? run(["detach", mounted.deviceNode], Data())
             if detach?.status != 0 {
-                let forced = try? InstallerProcess.run(hdiutil, ["detach", "-force", mounted.deviceNode])
+                // 关窗和退出兜底都不能强制卸载交给系统安装程序的卷。
+                guard force, DMGMountRegistry.shared.allowsForcedDetach(mounted) else { return }
+                let forced = try? run(["detach", "-force", mounted.deviceNode], Data())
                 // 保留失败的挂载登记，让退出清理可以再次尝试。
                 guard forced?.status == 0 else { return }
             }
         }
         mounts.removeValue(forKey: mounted)
+        DMGMountRegistry.shared.didDetach(mounted)
         _ = rmdir(root.path)
     }
 
