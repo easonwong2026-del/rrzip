@@ -224,7 +224,7 @@ struct HomeView: View {
         .help(available ? item.path : "文件已移动：\(item.path)")
         .contextMenu {
             Button("在访达中显示") {
-                NSWorkspace.shared.activateFileViewerSelecting([item.url])
+                FinderReveal.reveal(item.url)
             }
             .disabled(!available)
             Button("从列表移除") { model.removeRecent(item) }

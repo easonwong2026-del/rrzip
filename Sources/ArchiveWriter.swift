@@ -380,10 +380,10 @@ extension ArchiveModel {
             if volume != nil {
                 let parts = ArchiveModel.volumeFiles(of: output)
                 status = "\(doneVerb) \(output.lastPathComponent).001（分 \(parts.count) 卷）"
-                NSWorkspace.shared.activateFileViewerSelecting(Array(parts.prefix(1)))
+                FinderReveal.reveal(Array(parts.prefix(1)))
             } else {
                 status = "\(doneVerb) \(output.lastPathComponent)"
-                NSWorkspace.shared.activateFileViewerSelecting([output])
+                FinderReveal.reveal(output)
             }
             return (.succeeded, output)
         } catch ArchiveError.cancelled {

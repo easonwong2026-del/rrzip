@@ -405,7 +405,7 @@ extension ArchiveModel {
             }.value
 
             status = "已打包 \(files.count) 项 · \(output.lastPathComponent)"
-            NSWorkspace.shared.activateFileViewerSelecting([output])
+            FinderReveal.reveal(output)
             return .succeeded
         } catch ArchiveError.cancelled {
             status = "已取消"

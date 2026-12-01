@@ -99,7 +99,7 @@ struct DMGInstallView: View {
                     installFileIcon(package, side: Metrics.installRowIcon)
                     Text(package.lastPathComponent).font(TypeScale.title)
                     Spacer()
-                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([package]) }
+                    Button("在访达中显示") { FinderReveal.reveal(package) }
                         .buttonStyle(.borderless)
                     if packages.count == 1 {
                         primaryButton("打开安装程序") { openPackage(package) }
@@ -187,7 +187,7 @@ struct InstalledAppActions: View {
                 .menuStyle(.button)
                 .tint(prominent ? Palette.brand : nil)
             }
-            Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(applications) }
+            Button("在访达中显示") { FinderReveal.reveal(applications) }
                 .buttonStyle(.borderless)
         }
         .font(TypeScale.bodySmall)

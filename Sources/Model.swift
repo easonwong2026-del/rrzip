@@ -1365,7 +1365,7 @@ final class ArchiveModel {
                     self.status = "已解压到 \(destination.lastPathComponent)"
                     // 设置里可以关掉「解压后在访达中显示」
                     if UserDefaults.standard.object(forKey: "rrzip.revealAfterExtract") as? Bool ?? true {
-                        NSWorkspace.shared.activateFileViewerSelecting([destination])
+                        FinderReveal.reveal(destination)
                     }
                     return .succeeded
                 } catch ArchiveError.cancelled {
@@ -1576,7 +1576,7 @@ final class ArchiveModel {
 
     func revealInFinder() {
         guard let frame = current else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([frame.archive])
+        FinderReveal.reveal(frame.archive)
     }
 
     func lockCurrent() {

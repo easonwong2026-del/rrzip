@@ -117,7 +117,7 @@ enum FinderNotifier {
             let now = Date()
             guard now.timeIntervalSince(lastReveal) > 1.0 else { return }
             lastReveal = now
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+            FinderReveal.reveal(url)
         }
     }
 }

@@ -243,6 +243,48 @@ func runFinderTests() {
     testFinderMagicVolumePolicy()
     testFinderAtomicCompression()
     testFinderServiceAtomicCompression()
+    testFinderRevealGuard()
+}
+
+/// 测试期止血：唤起访达只有一个出口，抑制开关只挡唤起、不改默认行为。
+/// 注入点让断言数调用，不真的开窗。
+private func testFinderRevealGuard() {
+    print("访达 · 在访达中显示的唯一出口与测试期抑制")
+    MainActor.assumeIsolated {
+        let key = FinderReveal.suppressionKey
+        expect(FinderReveal.shouldReveal(in: [:]), "没设开关时照旧唤起")
+        expect(!FinderReveal.shouldReveal(in: [key: "1"]), "=1 时跳过")
+        expect(!FinderReveal.shouldReveal(in: [key: "true"]), "=true 时跳过")
+        expect(!FinderReveal.shouldReveal(in: [key: " YES "]), "大小写与首尾空白不敏感")
+        expect(FinderReveal.shouldReveal(in: [key: "0"]), "=0 不算打开开关")
+        expect(FinderReveal.shouldReveal(in: [key: ""]), "空值不算打开开关")
+        expect(FinderReveal.shouldReveal(in: ["RRZIP_OTHER": "1"]), "别的变量不影响")
+
+        let spy = RevealSpy()
+        let original = FinderReveal.activate
+        FinderReveal.activate = { spy.urls.append(contentsOf: $0) }
+        defer { FinderReveal.activate = original }
+
+        let target = fixtures.appendingPathComponent("basic.zip")
+        FinderReveal.reveal(target, in: [:])
+        expect(spy.urls == [target], "默认路径仍然唤起，且只唤起一次")
+        spy.urls.removeAll()
+        FinderReveal.reveal(target, in: [key: "1"])
+        FinderReveal.reveal(target, in: [key: "true"])
+        FinderReveal.reveal([target, target], in: [key: "yes"])
+        expect(spy.urls.isEmpty, "三种写法都挡住，不抛给 NSWorkspace")
+        FinderReveal.reveal([], in: [:])
+        expect(spy.urls.isEmpty, "空列表不唤起")
+
+        // 测试入口（scripts/test.sh）必须默认带上这个变量，否则每轮都新开访达窗口
+        expect(!FinderReveal.shouldReveal(in: ProcessInfo.processInfo.environment),
+               "测试进程里的抑制开关已打开（检查 scripts/test.sh 的 export）")
+    }
+}
+
+@MainActor
+private final class RevealSpy {
+    var urls: [URL] = []
 }
 
 private func testFinderMagicVolumePolicy() {
