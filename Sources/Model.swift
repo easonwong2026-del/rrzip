@@ -1305,6 +1305,9 @@ final class ArchiveModel {
         case .extractionFailed:
             status = "导出失败 · \(entry.name)"
             notice = "「\(entry.name)」解压失败，未能拖出"
+        case .timedOut:
+            status = "解压超时 · \(entry.name)"
+            notice = "「\(entry.name)」解压超时，子进程已终止，请稍后重试"
         }
     }
 
