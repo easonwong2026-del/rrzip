@@ -481,8 +481,17 @@ private func testAuthorizedInstall() {
                 if process.isRunning { process.terminate() }
                 process.waitUntilExit()
             }
+            let executableLoaded = waitUntil(2, interval: 0.05) {
+                let result = try? InstallerProcess.run("/usr/sbin/lsof", [
+                    "-n", "-P", "-a", "-p", String(process.processIdentifier), "-F", "f", executable.path
+                ])
+                return result.map { String(decoding: $0.stdout, as: UTF8.self).split(separator: "\n").contains("ftxt") }
+                    ?? false
+            }
             let result = try InstallerProcess.run("/usr/bin/env", ["LC_ALL=C", "/bin/sh", "-c", script])
-            expect(result.status == 42 && process.isRunning, "提权脚本在替换前识别正在运行的目标", result.message)
+            let running = process.isRunning
+            expect(executableLoaded && result.status == 42 && running, "提权脚本在替换前识别正在运行的目标",
+                   "status=\(result.status), running=\(running), executableLoaded=\(executableLoaded) \(result.message)")
             expect(AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "1.9",
                    "提权脚本因应用仍在运行而退出时保留旧版")
             expect(try fixture.fm.contentsOfDirectory(atPath: directory.path) == [name],

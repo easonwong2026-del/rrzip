@@ -385,6 +385,10 @@ enum AppInstaller {
         if [ -e "$dst" ]; then
             macos="$dst/Contents/MacOS"
             if [ -d "$macos" ]; then
+                # 按文件身份匹配已加载的程序代码，避开进程列表对路径的转义。
+                if /usr/sbin/lsof -n -P -F f +d "$macos" 2>/dev/null | /usr/bin/grep -q '^ftxt$'; then
+                    exit \(runningAppExitStatus)
+                fi
                 physical=$(cd -P -- "$macos" && /bin/pwd -P)
                 # 只比较可执行路径，排除参数里碰巧引用目标应用的进程。
                 executables=$(LC_ALL=en_US.UTF-8 /bin/ps -axww -o comm=)
