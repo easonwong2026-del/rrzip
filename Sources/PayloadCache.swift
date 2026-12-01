@@ -77,6 +77,13 @@ final class PayloadCache {
             Self.capture(url) == self
         }
 
+        func sameImageAfterMount(as current: Self) -> Bool {
+            // hdiutil caches the checksum in a source xattr, which advances ctime.
+            // The mounted frame uses the full post-mount identity for all later checks.
+            device == current.device && inode == current.inode && size == current.size
+                && modified == current.modified && fingerprint == current.fingerprint
+        }
+
         /// `stat` 失败，而且失败原因说明来源根本打不开：不存在、无权限、
         /// 路径分量不是目录、软链成环。这几种情形解压也必然打不开来源，
         /// 调用方直接失败——不建临时目录、不起子进程。

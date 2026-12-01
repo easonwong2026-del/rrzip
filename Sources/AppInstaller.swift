@@ -78,7 +78,18 @@ enum AppInstaller {
     private static let runningAppExitStatus: Int32 = 42
     private enum AuthorizationError: Error { case targetRunning }
 
-    static func inspectMountedDMG(at mountPoint: URL) -> DMGContentPlan {
+    struct Admission: Sendable {
+        private let token: UUID
+
+        init?(label: String) {
+            guard let token = FormalWriteLedger.shared.begin(.appInstall, label: label) else { return nil }
+            self.token = token
+        }
+
+        func finish() { FormalWriteLedger.shared.end(token) }
+    }
+
+    static func inspectMountedDMG(at mountPoint: URL, entries: [ArchiveEntry]? = nil) -> DMGContentPlan {
         let items = (try? fm.contentsOfDirectory(at: mountPoint, includingPropertiesForKeys: [.isSymbolicLinkKey],
                                                  options: [.skipsHiddenFiles])) ?? []
         let visible = items.filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false }
@@ -86,7 +97,13 @@ enum AppInstaller {
         let packages = visible.filter { ["pkg", "mpkg"].contains($0.pathExtension.lowercased()) }
         if !packages.isEmpty { return .installerPackages(packages) }
 
-        let apps = visible.compactMap { appBundle(at: $0) }
+        var sizes: [Substring: Int64] = [:]
+        for entry in entries ?? [] where !entry.isDirectory && !entry.isSymlink {
+            guard let name = entry.path.split(separator: "/", maxSplits: 1).first else { continue }
+            let prior = sizes[name, default: 0]
+            sizes[name] = prior + min(max(0, entry.size), Int64.max - prior)
+        }
+        let apps = visible.compactMap { appBundle(at: $0, size: sizes[Substring($0.lastPathComponent)]) }
         let mainApps = apps.filter { app in
             !["uninstall", "helper", "updater"].contains { app.name.localizedCaseInsensitiveContains($0) }
         }
@@ -167,13 +184,14 @@ enum AppInstaller {
     @discardableResult
     static func installApp(from sourceApp: URL, sourceArchiveForTrash: URL? = nil,
                            options: InstallOptions = .init(), jobID: UUID? = nil,
+                           admission: Admission? = nil,
                            beforeTrashingSource: (() -> Void)? = nil,
                            authorize: (String) throws -> Void = { try runAuthorizedScript($0) },
                            checkRunning: (String?, URL) -> [pid_t] = runningProcessIDs) throws -> URL {
-        guard let token = FormalWriteLedger.shared.begin(.appInstall, label: sourceApp.lastPathComponent) else {
+        guard let admitted = admission ?? Admission(label: sourceApp.lastPathComponent) else {
             throw InstallError.rejectedByTermination
         }
-        defer { FormalWriteLedger.shared.end(token) }
+        defer { if admission == nil { admitted.finish() } }
 
         let destination = try installLock.withLock {
             try TaskRegistry.checkCancellation(jobID)
@@ -218,7 +236,8 @@ enum AppInstaller {
     }
 
     static func installAppFromZip(archive: URL, candidate: ZipAppCandidate, password: String? = nil,
-                                  options: InstallOptions = .init(), jobID: UUID? = nil) throws -> URL {
+                                  options: InstallOptions = .init(), jobID: UUID? = nil,
+                                  admission: Admission? = nil) throws -> URL {
         try TaskRegistry.checkCancellation(jobID)
         let staging = try makePrivateDirectory(in: fm.temporaryDirectory, prefix: "rrzip-zip-install-")
         defer { try? fm.removeItem(at: staging) }
@@ -252,10 +271,11 @@ enum AppInstaller {
         try ArchivePathGuard.validateContained(app.resolvingSymlinksInPath(), within: extracted.resolvingSymlinksInPath())
         guard appBundle(at: app) != nil else { throw InstallError.invalidAppBundle(inspected.name) }
         try validateBundleLinks(in: app)
-        return try installApp(from: app, sourceArchiveForTrash: archive, options: options, jobID: jobID)
+        return try installApp(from: app, sourceArchiveForTrash: archive, options: options, jobID: jobID,
+                              admission: admission)
     }
 
-    private static func appBundle(at url: URL) -> AppBundleCandidate? {
+    private static func appBundle(at url: URL, size: Int64? = nil) -> AppBundleCandidate? {
         let root = url.standardizedFileURL
         guard root.pathExtension.lowercased() == "app",
               (try? fm.attributesOfItem(atPath: root.path)[.type]) as? FileAttributeType == .typeDirectory,
@@ -274,7 +294,7 @@ enum AppInstaller {
                                     ?? root.deletingPathExtension().lastPathComponent,
                                   bundleIdentifier: value("CFBundleIdentifier", in: info),
                                   shortVersion: value("CFBundleShortVersionString", in: info),
-                                  bundleVersion: value("CFBundleVersion", in: info), sourceURL: root, size: nil)
+                                  bundleVersion: value("CFBundleVersion", in: info), sourceURL: root, size: size)
     }
 
     private static func bundleInfo(at root: URL) -> [String: Any]? {

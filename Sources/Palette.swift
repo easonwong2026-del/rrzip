@@ -122,6 +122,9 @@ enum Metrics {
     static let radiusThumb: CGFloat = 8
     static let radiusCard: CGFloat = 10
     static let radiusHero: CGFloat = 18
+    static let installCardWidth: CGFloat = 440
+    static let installHeroIcon: CGFloat = 72
+    static let installRowIcon: CGFloat = 32
     /// 列表里「大小 / 修改时间」两列宽度，表头与行必须共用
     static let sizeColumn: CGFloat = 84
     static let dateColumn: CGFloat = 118

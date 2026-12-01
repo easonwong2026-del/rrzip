@@ -111,6 +111,7 @@ enum SaveAsFlow {
     /// 目录用「解压到文件夹」，多选用暂存区导出，避免隐式只保存第一项。
     static func present(_ entry: ArchiveEntry, model: ArchiveModel) {
         guard allowsSingleFileExport(selectionCount: 1, isDirectory: entry.isDirectory) else { return }
+        let mountedSource = model.current?.installation?.volume == nil ? nil : model.makePayloadSource()
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = entry.name
@@ -121,7 +122,13 @@ enum SaveAsFlow {
 
         Task { @MainActor in
             model.errorMessage = nil
-            guard let payload = await model.payloadURL(for: entry) else {
+            let payload: URL?
+            if let mountedSource {
+                payload = await model.heldPayloadURL(for: entry, source: mountedSource).url
+            } else {
+                payload = await model.payloadURL(for: entry)
+            }
+            guard let payload else {
                 model.errorMessage = "读取「\(entry.name)」失败，没有保存任何文件。\n目标位置未改动。"
                 return
             }
@@ -130,6 +137,9 @@ enum SaveAsFlow {
             // 保存成功、失败都走这个 defer。
             ScratchUsage.shared.hold(payload)
             defer { ScratchUsage.shared.release(payload) }
+            defer {
+                if let mountedSource { model.releaseHeldPayload(payload, source: mountedSource) }
+            }
             do {
                 // 复制不在主线程：大文件 + 外置盘时不会把窗口卡住
                 try await SafeSave.commitInBackground(payload, to: destination)

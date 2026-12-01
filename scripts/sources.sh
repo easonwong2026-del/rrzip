@@ -42,6 +42,7 @@ APP_ONLY=(
     Sources/FormalWriteLedger.swift
     Sources/DMGSession.swift
     Sources/AppInstaller.swift
+    Sources/DMGInstallFlow.swift
     # 访达服务执行体：测试直接调，验证它进账本、走原子写
     Sources/FinderService.swift
     Sources/FinderJobKit.swift

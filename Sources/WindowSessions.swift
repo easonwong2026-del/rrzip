@@ -66,7 +66,7 @@ final class WindowSessionRegistry: TerminationHost {
         closing[id] = model
         model.onClosedJobDrained = { [weak self] in self?.closing.removeValue(forKey: id) }
         model.closeWindow()
-        if model.pendingJobCount == 0 { closing[id] = nil }
+        if !model.hasPendingWindowWork { closing[id] = nil }
         onWorkDrained?()
     }
 

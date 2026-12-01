@@ -368,8 +368,8 @@ enum EntryDrag {
                 if let failure = outcome.failure { model.noteExportFailure(failure, entry: entry) }
                 return ArchiveError.tool("导出 \(entry.name) 失败：来源已失效")
             }
-            // 2. 副本持有到拷贝结束：清理缓存 / 淘汰 / 锁定退休都得等它放手
-            defer { ScratchUsage.shared.release(payload) }
+            // 2. 载荷持有到拷贝结束，包括可能因切包而要卸载的镜像。
+            defer { model.releaseHeldPayload(payload, source: source) }
             Self.testingCopyStarted?(payload)
 
             // 3. 写到访达给的那个路径（后台）。万一目标已被占着：不覆盖，同目录

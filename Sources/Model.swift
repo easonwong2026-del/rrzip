@@ -97,6 +97,7 @@ final class ArchiveModel {
         /// 这份列表是当时那个文件版本解出来的，交付也只能仍然从它来；
         /// 同路径换成另一个包之后，旧列表创建的 provider 靠它认出「来源已更换」。
         var expectedIdentity: PayloadCache.SourceIdentity?
+        var installation: ArchiveInstallFlow?
         /// 当前所在目录在包内的前缀，根目录是空串
         var prefix: String = ""
         /// 面包屑显示的名字：根是包名，进入子目录后是目录名
@@ -107,7 +108,14 @@ final class ArchiveModel {
         }
     }
 
-    private(set) var trail: [Frame] = []
+    private(set) var trail: [Frame] = [] {
+        didSet {
+            let retained = Set(trail.compactMap { $0.installation.map(ObjectIdentifier.init) })
+            for flow in oldValue.compactMap(\.installation) where !retained.contains(ObjectIdentifier(flow)) {
+                flow.retire()
+            }
+        }
+    }
     var selection: Set<ArchiveEntry.ID> = [] {
         didSet { archiveIndex.invalidateSelection() }
     }
@@ -178,6 +186,9 @@ final class ArchiveModel {
     var testingAfterListing: (@MainActor () -> Void)?
     /// 仅测试注入：列表开始之前（第一个 await 之前）调用一次。正式路径上永远是 nil。
     var testingBeforeListing: (@MainActor () -> Void)?
+    @ObservationIgnored var mountDMG: @Sendable (URL, String?) throws -> MountedDMG = {
+        try DMGSession.mount($0, password: $1)
+    }
     /// 仅测试注入：原地添加遇到同名项时代替「覆盖 / 取消」模态框，返回是否覆盖。
     /// 正式路径上永远是 nil。
     var testingOverwriteConfirmation: (@MainActor ([String]) -> Bool)?
@@ -207,6 +218,77 @@ final class ArchiveModel {
     private(set) var recentArchives: [RecentArchive] = []
 
     var current: Frame? { trail.last }
+    var installation: ArchiveInstallFlow? { current?.installation }
+    var showsDMGInstallCard: Bool { installation?.showsCard == true }
+    var canBrowseArchive: Bool { hasArchiveContents && !showsDMGInstallCard }
+    var hasArchiveContents: Bool {
+        guard let current else { return false }
+        guard let installation = current.installation else { return true }
+        switch installation.content {
+        case .dmg(let volume, _): return volume.isAvailable
+        case .license: return false
+        case .zip: return installation.result?.sourceTrashed != true
+        }
+    }
+
+    func browseDiskImage() {
+        guard let installation, installation.volume?.isAvailable == true, !installation.isInstalling else { return }
+        installation.showsCard = false
+    }
+
+    func returnToInstallCard() {
+        guard let installation, installation.canReturnToCard else { return }
+        selection = []
+        searchText = ""
+        installation.showsCard = true
+    }
+
+    func dismissZipInstallBanner() {
+        guard let installation, activeInstallation !== installation else { return }
+        installation.bannerDismissed = true
+        if installation.result?.sourceTrashed == true {
+            if let index = trail.lastIndex(where: { $0.installation !== installation }) {
+                popTo(index)
+            } else {
+                returnHome()
+            }
+        }
+    }
+
+    private(set) var activeInstallation: ArchiveInstallFlow?
+
+    func installCurrentApp(trashSource: Bool, options: InstallOptions = .init(),
+                           hooks: ArchiveInstallFlow.Hooks = .init()) {
+        guard !windowClosed, !isTerminating, activeInstallation == nil,
+              let frame = current, let installation = frame.installation,
+              installation.phase == .ready else { return }
+        guard let admission = AppInstaller.Admission(label: frame.archive.lastPathComponent) else { return }
+        let password = passwords[frame.archive.path]
+        activeInstallation = installation
+        Task {
+            let message = await installation.install(password: password, expectedIdentity: frame.expectedIdentity,
+                                                     options: options, admission: admission, trashSource: trashSource,
+                                                     hooks: hooks)
+            if let result = installation.result, result.sourceTrashed {
+                recentArchives.removeAll { $0.path == frame.archive.path }
+                saveRecentArchives()
+                passwords[frame.archive.path] = nil
+                stashStore.forgetPassword(for: frame.archive)
+                unlocked.remove(frame.archive.path)
+            }
+            if !windowClosed, self.installation === installation {
+                if let result = installation.result {
+                    status = result.sourceTrashed ? "\(result.summary) · 源归档已移至废纸篓" : result.summary
+                    if result.sourceTrashed { selection = []; searchText = "" }
+                }
+                if let message { notice = message }
+            }
+            activeInstallation = nil
+            admission.finish()
+            notifyWorkDrainedIfNeeded()
+            if windowClosed, !hasPendingWindowWork { onClosedJobDrained?() }
+        }
+    }
     /// 当前层是不是嵌套包里的临时副本
     var isNested: Bool { current?.isNested ?? false }
     var entries: [ArchiveEntry] { current?.entries ?? [] }
@@ -351,11 +433,13 @@ final class ArchiveModel {
 
     /// 双击 / 回车打开普通文件：先按需解到临时目录，再交给系统默认程序
     func openEntry(_ entry: ArchiveEntry) {
+        let fromDMG = current?.installation?.volume != nil
         payloadURL(for: entry) { url in
             guard let url else { return }
             NSWorkspace.shared.open(url)
             // 打开的是按需解出的临时副本，编辑不会写回包里，必须在状态栏说清楚
-            self.status = "已打开 \(entry.name)：临时副本，修改不会写回压缩包"
+            self.status = fromDMG ? "已从只读镜像打开 \(entry.name)" :
+                "已打开 \(entry.name)：临时副本，修改不会写回压缩包"
         }
     }
 
@@ -382,6 +466,7 @@ final class ArchiveModel {
                                archiveSize: root.archiveSize,
                                archiveModified: root.archiveModified,
                                expectedIdentity: root.expectedIdentity,
+                               installation: root.installation,
                                prefix: accumulated))
         }
         trail = stack
@@ -395,6 +480,7 @@ final class ArchiveModel {
                          archiveSize: frame.archiveSize,
                          archiveModified: frame.archiveModified,
                          expectedIdentity: frame.expectedIdentity,
+                         installation: frame.installation,
                          prefix: entry.path)
         trail.append(next)
         selection = []
@@ -593,7 +679,7 @@ final class ArchiveModel {
 
     /// 校验当前打开的包
     func verifyCurrent() {
-        guard let frame = current else { return }
+        guard hasArchiveContents, let frame = current else { return }
         let password = passwords[frame.archive.path]
         let name = frame.archive.lastPathComponent
         submitJob(title: "正在校验", detail: name) { [weak self] jobID in
@@ -601,7 +687,11 @@ final class ArchiveModel {
             self.status = "正在校验 \(name)…"
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try ArchiveService.verify(frame.archive, password: password, jobID: jobID)
+                    if frame.detection?.format.id == "dmg" {
+                        try DMGSession.verify(frame.archive, password: password, jobID: jobID)
+                    } else {
+                        try ArchiveService.verify(frame.archive, password: password, jobID: jobID)
+                    }
                 }.value
                 try TaskRegistry.checkCancellation(jobID)
                 self.status = "校验通过 · \(name)"
@@ -630,9 +720,13 @@ final class ArchiveModel {
             if !resetTrail { ScratchUsage.shared.release(url) }
             return
         }
+        let parentFrameID = resetTrail ? nil : current?.id
         loadTask?.cancel()
         loadGeneration &+= 1
         let generation = loadGeneration
+        let previousMount = trail.compactMap { $0.installation?.volume }
+            .first { $0.mounted.source.standardizedFileURL == url.standardizedFileURL }
+        let detaching = resetTrail ? previousMount?.detachWhenIdle() : nil
         openingArchive = resetTrail ? url : nil
         isLoading = true
         status = "正在读取 \(url.lastPathComponent)…"
@@ -640,25 +734,41 @@ final class ArchiveModel {
             defer {
                 if loadGeneration == generation { openingArchive = nil }
             }
+            await detaching?.value
             await performLoad(
                 url: url,
                 resetTrail: resetTrail,
                 restorePrefix: restorePrefix,
-                generation: generation
+                generation: generation,
+                parentFrameID: parentFrameID
             )
         }
+    }
+
+    func returnHome() {
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+        openingArchive = nil
+        trail = []
+        selection = []
+        searchText = ""
+        isLoading = job != nil
+        status = "拖入一个压缩包，或按 ⌘O 打开"
     }
 
     private func performLoad(
         url: URL,
         resetTrail: Bool,
         restorePrefix: String? = nil,
-        generation: UInt64
+        generation: UInt64,
+        parentFrameID: UUID?
     ) async {
         // 嵌套包在 enter() 里挂过占用：从解压完成一直兜到它进 trail。
         // 这里所有出口（成功、读失败、等密码时被取消）都要放掉，否则那份临时
         // 目录永远占着、回收也动不了它。非嵌套包的路径上没有 hold，release 是空操作。
         defer { ScratchUsage.shared.release(url) }
+        guard generation == loadGeneration, !Task.isCancelled else { return }
 
         var passphrase = passwords[url.path]
         // 载荷锁定代次必须与读密码在同一段主 Actor 同步代码里快照：
@@ -666,6 +776,13 @@ final class ArchiveModel {
         // 那样快照到的是锁定之后的代次，拿它批准提交刚读到的旧密码正好反了。
         let lockGenerationBeforeLoad = payloads.generation(for: url)
         let detection = FormatDetector.detect(url)
+        let nativeDMG = detection?.format.id == "dmg"
+        // 切换到加密映像后，取消解锁时不会继续显示上一份归档。
+        if nativeDMG, resetTrail, generation == loadGeneration, !Task.isCancelled {
+            trail = []
+            selection = []
+            searchText = ""
+        }
         testingBeforeListing?()
         // 列表之前的文件版本。列表解出来的条目必须对应「读出它的那个文件」：
         // 只取列表之后的身份，会漏掉「列表 → 取身份」之间被换包的窗口，
@@ -674,12 +791,34 @@ final class ArchiveModel {
             PayloadCache.SourceIdentity.capture(url)
         }.value
         var listing: (entries: [ArchiveEntry], engine: ArchiveEngine)?
+        var installation: ArchiveInstallFlow?
+        var committed = false
+        defer {
+            if !committed { installation?.retire() }
+        }
+        let mountDMG = self.mountDMG
         while generation == loadGeneration, !Task.isCancelled {
             do {
                 let password = passphrase
-                listing = try await Task.detached(priority: .userInitiated) {
-                    try ArchiveService.listWithEngine(url, password: password)
-                }.value
+                if nativeDMG {
+                    let (mounted, entries, plan) = try await Task.detached(priority: .userInitiated) {
+                        let mounted = try mountDMG(url, password)
+                        do {
+                            let entries = try DMGSession.listEntries(in: mounted.mountPoint)
+                            let plan = AppInstaller.inspectMountedDMG(at: mounted.mountPoint, entries: entries)
+                            return (mounted, entries, plan)
+                        } catch {
+                            DMGSession.detach(mounted)
+                            throw error
+                        }
+                    }.value
+                    installation = ArchiveInstallFlow(source: url, content: .dmg(DMGVolume(mounted), plan))
+                    listing = (entries, .libarchive)
+                } else {
+                    listing = try await Task.detached(priority: .userInitiated) {
+                        try ArchiveService.listWithEngine(url, password: password)
+                    }.value
+                }
                 break
             } catch ArchiveError.needsPassword {
                 guard generation == loadGeneration, !Task.isCancelled else { return }
@@ -687,6 +826,10 @@ final class ArchiveModel {
                 guard generation == loadGeneration, !Task.isCancelled else { return }
                 guard let typed else { return finishLocked() }
                 passphrase = typed
+            } catch DMGError.hasLicenseAgreement {
+                listing = ([], .libarchive)
+                installation = ArchiveInstallFlow(source: url, content: .license)
+                break
             } catch {
                 guard generation == loadGeneration, !Task.isCancelled else { return }
                 isLoading = false
@@ -713,9 +856,15 @@ final class ArchiveModel {
             PayloadCache.SourceIdentity.capture(url)
         }.value
         guard generation == loadGeneration, !Task.isCancelled else { return }
+        if !resetTrail, current?.id != parentFrameID {
+            isLoading = job != nil
+            return
+        }
         // 列表前后必须是同一个文件版本，否则这份列表讲的是 A、文件已经是 B：
         // 继续打开会让「A 的条目 + B 的身份」同时挂在同一个 Frame 上。
         switch (versionBeforeListing, identity) {
+        case let (before?, after?) where installation?.volume != nil && before.sameImageAfterMount(as: after):
+            break
         case let (before?, after?) where before != after:
             isLoading = false
             status = "读取失败"
@@ -734,6 +883,9 @@ final class ArchiveModel {
         // 密码与解锁状态只在两个条件同时成立时提交：列表仍是这个文件版本，
         // 且这次加载期间没有被锁定（代次未变）。否则那份密码已经过期，
         // 写回去等于让一次锁定失效——旧 provider 又能解出明文。
+        if nativeDMG, payloads.generation(for: url) != lockGenerationBeforeLoad {
+            return finishLocked()
+        }
         if let passphrase, payloads.generation(for: url) == lockGenerationBeforeLoad {
             passwords[url.path] = passphrase
             stashStore.remember(passphrase, for: url)
@@ -741,12 +893,17 @@ final class ArchiveModel {
             // 重新拿到密钥，之前因锁定被作废的请求可以再解压了
             payloads.unlock(url)
         }
+        if detection?.format.id == "zip", detection?.split == nil, url.pathExtension.lowercased() == "zip",
+           let candidate = AppInstaller.inspectZipEntries(entries) {
+            installation = ArchiveInstallFlow(source: url, content: .zip(candidate))
+        }
         let frame = Frame(
             archive: url, entries: entries, engine: engine, detection: detection,
             isNested: !resetTrail,
             archiveSize: identity?.size,
             archiveModified: identity?.modified,
-            expectedIdentity: identity
+            expectedIdentity: identity,
+            installation: installation
         )
         // 换包就是换浏览上下文：旧关键词留在输入框里，新包会被旧条件筛成
         // 「没有匹配的文件」，看起来像空包。打开另一个包、进嵌套包都按这个语义走。
@@ -758,13 +915,14 @@ final class ArchiveModel {
         } else {
             trail.append(frame)
         }
+        committed = true
         selection = []
         isLoading = false
         if let prefix = restorePrefix, !prefix.isEmpty {
             jump(to: prefix)          // 编辑后回到原来那一层
             status = "\(visibleEntries.count) 个项目 · \(url.lastPathComponent)"
         } else {
-            status = "\(Self.children(of: "", in: entries).count) 个项目 · \(url.lastPathComponent)"
+            status = "\(visibleEntries.count) 个项目 · \(url.lastPathComponent)"
         }
         // 加载期间被锁定过：继续显示锁定态，别用条目数把提示盖掉
         if payloads.isLocked(url) {
@@ -772,7 +930,7 @@ final class ArchiveModel {
         }
 
         // 这次打开如果是访达右键「解压」撞上加密包转过来的，解锁完就接着解
-        if resetTrail {
+        if resetTrail, hasArchiveContents {
             resumePendingExtractionIfNeeded(for: url)
         }
     }
@@ -856,11 +1014,12 @@ final class ArchiveModel {
 
     /// 正在跑 + 排队中的任务数
     var pendingJobCount: Int { (job != nil || passwordRequest != nil ? 1 : 0) + jobQueue.count }
+    var hasPendingWindowWork: Bool { pendingJobCount > 0 || activeInstallation != nil }
 
     /// 有没有还没收尾的活：队列任务，或预览解压 / 缩略图这类临时写入。
     /// ⌘Q 要不要拦下来问一句，看的就是它。
     var hasUnfinishedWork: Bool {
-        pendingJobCount > 0 || ScratchUsage.shared.isWorking
+        hasPendingWindowWork || ScratchUsage.shared.isWorking
     }
 
     /// 提交一个任务。前一个没跑完就排队。
@@ -955,7 +1114,7 @@ final class ArchiveModel {
         isLoading = job != nil
 
         notifyWorkDrainedIfNeeded()
-        if windowClosed, pendingJobCount == 0 { onClosedJobDrained?() }
+        if windowClosed, !hasPendingWindowWork { onClosedJobDrained?() }
     }
 
     /// 退出流程的「排空」判定：队列空了、且没有正在写的正式文件，才通知一次。
@@ -1037,14 +1196,21 @@ final class ArchiveModel {
     // MARK: - 嵌套浏览
 
     func enter(_ entry: ArchiveEntry) {
-        guard entry.isArchive, current != nil else { return }
+        guard entry.isArchive, hasArchiveContents, let origin = current?.id else { return }
+        let generation = loadGeneration
         isLoading = true
         status = "正在展开 \(entry.name)…"
 
         Task {
             guard let extracted = await extractNested(entry) else {
+                guard generation == loadGeneration, !windowClosed else { return }
                 isLoading = false
                 status = "展开失败"
+                return
+            }
+            guard generation == loadGeneration, !windowClosed, current?.id == origin else {
+                ScratchUsage.shared.release(extracted)
+                if generation == loadGeneration, !windowClosed { isLoading = job != nil }
                 return
             }
             isLoading = false
@@ -1064,19 +1230,30 @@ final class ArchiveModel {
         let passphrase = passwords[archive.path]
         let engine = frame.engine
         let path = entry.path
+        let volume = frame.installation?.volume
+        guard volume?.beginReading() != false else { return nil }
+        defer { volume?.endReading() }
+        let mounted = volume?.mounted
         let dir = payloads.scratch.appendingPathComponent(UUID().uuidString, isDirectory: true)
         ScratchUsage.shared.beginWork(on: dir.path)
         defer { ScratchUsage.shared.endWork(on: dir.path) }
 
         do {
             return try await Task.detached { () -> URL in
-                switch engine {
-                case .libarchive:
-                    try Tar.extract(archive, entries: [path], to: dir, passphrase: passphrase)
-                case .sevenZip:
-                    try SevenZip.extract(archive, entries: [path], to: dir, password: passphrase)
-                }
                 let inside = dir.appendingPathComponent(path)
+                if let mounted {
+                    let source = try DMGSession.entryURL(path, in: mounted)
+                    try FileManager.default.createDirectory(at: inside.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
+                    try FileManager.default.copyItem(at: source, to: inside)
+                } else {
+                    switch engine {
+                    case .libarchive:
+                        try Tar.extract(archive, entries: [path], to: dir, passphrase: passphrase)
+                    case .sevenZip:
+                        try SevenZip.extract(archive, entries: [path], to: dir, password: passphrase)
+                    }
+                }
                 guard FileManager.default.fileExists(atPath: inside.path) else {
                     throw ArchiveError.tool("未能展开 \(path)")
                 }
@@ -1114,7 +1291,7 @@ final class ArchiveModel {
     }
 
     func extractAll() {
-        guard let frame = current else { return }
+        guard hasArchiveContents, let frame = current else { return }
         guard let destination = resolveDestination(message: "选择解压目标文件夹") else { return }
         extract(entries: [], from: frame, to: destination)
     }
@@ -1136,8 +1313,8 @@ final class ArchiveModel {
     }
 
     func extractSelection() {
-        guard let frame = current else { return }
-        let chosen = entries.filter { selection.contains($0.id) }
+        guard hasArchiveContents, let frame = current else { return }
+        let chosen = selectionOrder.filter { selection.contains($0.id) }
         guard !chosen.isEmpty else { return }
         guard let destination = resolveDestination(message: "解压选中的 \(chosen.count) 个项目") else {
             return
@@ -1145,9 +1322,13 @@ final class ArchiveModel {
         extract(entries: chosen.map(\.path), from: frame, to: destination)
     }
 
-    private func extract(entries paths: [String], from frame: Frame, to destination: URL) {
+    func extract(entries paths: [String], from frame: Frame, to destination: URL) {
         submitJob(title: "正在解压", detail: frame.archive.lastPathComponent) { [weak self] jobID in
             guard let self else { return .cancelled }
+            let volume = frame.installation?.volume
+            guard volume?.beginReading() != false else { return .cancelled }
+            defer { volume?.endReading() }
+            let mounted = volume?.mounted
             self.status = "正在解压…"
             var passphrase = self.passwords[frame.archive.path]
             // 用户新输入、但还没被引擎验证过的密码。只有解压真的成功才算验证通过，
@@ -1161,9 +1342,14 @@ final class ArchiveModel {
                         self?.reportProgress(value, for: jobID)
                     }
                     try await Task.detached {
-                        try ArchiveService.extract(frame.archive, entries: paths, to: destination,
-                                                   password: currentPassphrase, jobID: jobID,
-                                                   preferredEngine: frame.engine, onProgress: onProgress)
+                        if let mounted {
+                            try DMGSession.copyEntries(frame.entries, selecting: paths, in: mounted,
+                                                       to: destination, jobID: jobID, progress: onProgress)
+                        } else {
+                            try ArchiveService.extract(frame.archive, entries: paths, to: destination,
+                                                       password: currentPassphrase, jobID: jobID,
+                                                       preferredEngine: frame.engine, onProgress: onProgress)
+                        }
                     }.value
                     if let unverified {
                         self.passwords[frame.archive.path] = unverified
@@ -1252,6 +1438,11 @@ final class ArchiveModel {
     func payloadURL(for entry: ArchiveEntry, source: PayloadSource,
                     completion: @escaping (URL?, PayloadCache.Failure?) -> Void) {
         guard !windowClosed else { return completion(nil, .closed) }
+        if let volume = source.frame.installation?.volume {
+            if let failure = validatePayloadSource(source) { return completion(nil, failure) }
+            let url = mountedPayload(for: entry, in: volume)
+            return completion(url, url == nil ? .extractionFailed : nil)
+        }
         guard let identity = source.identity else {
             // 身份都取不到的来源没法证明还是同一个文件，不能交付任何字节
             return completion(nil, .sourceChanged)
@@ -1269,11 +1460,31 @@ final class ArchiveModel {
     /// MainActor 才继续跑；承诺兑现随后还要把这个副本拷进访达的目录，中间不能
     /// 被清理缓存 / 淘汰 / 锁定退休删掉。
     func heldPayloadURL(for entry: ArchiveEntry, source: PayloadSource) async -> (url: URL?, failure: PayloadCache.Failure?) {
-        await withCheckedContinuation { continuation in
+        let volume = source.frame.installation?.volume
+        guard volume?.beginReading() != false else { return (nil, .sourceChanged) }
+        if let volume, entry.isDirectory {
+            do {
+                try DMGSession.validateDirectoryExport(entry.path, entries: source.frame.entries, in: volume.mounted)
+            } catch {
+                volume.endReading()
+                return (nil, .extractionFailed)
+            }
+        }
+        let result: (URL?, PayloadCache.Failure?) = await withCheckedContinuation { continuation in
             payloadURL(for: entry, source: source) { url, failure in
-                if let url { ScratchUsage.shared.hold(url) }
+                if volume == nil, let url { ScratchUsage.shared.hold(url) }
                 continuation.resume(returning: (url, failure))
             }
+        }
+        if result.0 == nil { volume?.endReading() }
+        return result
+    }
+
+    func releaseHeldPayload(_ url: URL, source: PayloadSource) {
+        if let volume = source.frame.installation?.volume {
+            volume.endReading()
+        } else {
+            ScratchUsage.shared.release(url)
         }
     }
 
@@ -1281,6 +1492,7 @@ final class ArchiveModel {
     /// 承诺把文件拷进访达之后用得上——拷贝期间被锁定就得撤回。
     func validatePayloadSource(_ source: PayloadSource) -> PayloadCache.Failure? {
         guard !windowClosed else { return .closed }
+        if source.frame.installation?.volume?.isAvailable == false { return .sourceChanged }
         guard let identity = source.identity else { return .sourceChanged }
         return payloads.validate(archive: source.frame.archive.path,
                                  generation: source.lockGeneration,
@@ -1313,17 +1525,27 @@ final class ArchiveModel {
 
     /// 预览/缩略图/另存为用的临时副本。
     func payloadURL(for entry: ArchiveEntry) async -> URL? {
-        guard let frame = current else { return nil }
+        guard hasArchiveContents, let frame = current else { return nil }
+        if let volume = frame.installation?.volume { return mountedPayload(for: entry, in: volume) }
         return await payloads.url(for: entry, in: frame, password: passwords[frame.archive.path],
                                   retaining: { self.retainedArchives() })
     }
 
     func payloadURL(for entry: ArchiveEntry, completion: @escaping (URL?) -> Void) {
-        guard let frame = current else { return completion(nil) }
+        guard hasArchiveContents, let frame = current else { return completion(nil) }
+        if let volume = frame.installation?.volume { return completion(mountedPayload(for: entry, in: volume)) }
         payloads.url(for: entry, in: frame, password: passwords[frame.archive.path],
                      retaining: { self.retainedArchives() }) { url, _ in
             completion(url)
         }
+    }
+
+    private func mountedPayload(for entry: ArchiveEntry, in volume: DMGVolume) -> URL? {
+        guard volume.isAvailable, !payloads.isLocked(volume.mounted.source),
+              let url = try? DMGSession.entryURL(entry.path, in: volume.mounted),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]),
+              entry.isDirectory ? values.isDirectory == true : values.isRegularFile == true else { return nil }
+        return url
     }
 
     /// 回收临时副本时不能删的东西：当前目录栈上的包，加上这次拖拽的来源包
@@ -1358,6 +1580,15 @@ final class ArchiveModel {
         // 密钥清掉了，锁定前解出的明文副本与正在飞的拖拽/预览请求都得作废：
         // 不失效的话，缓存命中和解压途中的请求会把明文继续交出去
         payloads.lock(frame.archive)
+        if let installation = frame.installation, installation.volume != nil {
+            if let index = trail.lastIndex(where: { $0.installation !== installation }) {
+                popTo(index)
+            } else {
+                returnHome()
+            }
+            status = "已锁定，重新打开磁盘映像可解锁"
+            return
+        }
         // 只清密码、保留已加载的条目列表，避免立刻又弹出密码框
         status = "已锁定 · \(frame.entries.count) 个项目"
     }
@@ -1385,6 +1616,7 @@ extension ArchiveModel: TerminationHost {
 
     func cancelWindowWork() {
         isTerminating = true
+        activeInstallation?.stopExitConfirmation()
 
         // 1. 排队的一条都不许再启动。清完 pumpJobs 就没有下家
         jobQueue.removeAll()
@@ -1421,6 +1653,7 @@ extension ArchiveModel: TerminationHost {
         loadTask?.cancel()
         loadTask = nil
         openingArchive = nil
+        trail = []
         cancelWindowWork()
         payloads.close()
     }

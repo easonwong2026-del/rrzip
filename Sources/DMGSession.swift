@@ -85,6 +85,15 @@ final class DMGMountRegistry: @unchecked Sendable {
         return lock.withLock { mounts.keys.contains { $0.source.resolvingSymlinksInPath().path == path } }
     }
 
+    func withUnmountedSource(_ source: URL, _ body: () throws -> Void) rethrows -> Bool {
+        let path = source.resolvingSymlinksInPath().path
+        return try lock.withLock {
+            guard !mounts.keys.contains(where: { $0.source.resolvingSymlinksInPath().path == path }) else { return false }
+            try body()
+            return true
+        }
+    }
+
     // 挂载和卸载一起串行，避免退出清理漏掉已挂载但尚未登记的设备。
     fileprivate func withMounts<T>(_ body: (inout [MountedDMG: URL]) throws -> T) rethrows -> T {
         try lock.withLock { try body(&mounts) }
@@ -105,6 +114,12 @@ enum DMGSession {
         // 加密映像的格式和许可协议只能在提供密码后读取。
         if encrypted { return DMGImageInfo(isEncrypted: true, hasLicenseAgreement: false, format: nil) }
         return try imageInfo(path, password: nil)
+    }
+
+    static func verify(_ url: URL, password: String?, jobID: UUID) throws {
+        let result = try InstallerProcess.run(hdiutil, ["verify", "-nocache", "-stdinpass", url.standardizedFileURL.path],
+                                              stdin: passwordData(password), jobID: jobID)
+        guard result.status == 0 else { throw DMGError.invalidImage(result.message) }
     }
 
     static func mount(_ url: URL, password: String? = nil, jobID: UUID? = nil,
@@ -242,7 +257,8 @@ enum DMGSession {
             let isDirectory = !isLink && values.isDirectory == true
             let target = isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: file.path) : nil
             let modified = values.contentModificationDate
-            entries.append(ArchiveEntry(path: path, size: isDirectory ? 0 : Int64(values.fileSize ?? 0),
+            entries.append(ArchiveEntry(path: isDirectory ? path + "/" : path,
+                                        size: isDirectory ? 0 : Int64(values.fileSize ?? 0),
                                         modified: modified.map { formatter.string(from: $0) } ?? "—",
                                         mode: isDirectory ? "d" : isLink ? "l" : "-",
                                         modifiedDate: modified, symlinkTarget: target))

@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # 面板和进度卡即使从未被调用，也会通过 Swift 编译。
-for v in CreateArchiveSheet BatchSheet TaskCard; do
-  n=$(awk -v name="$v(" '!/^[[:space:]]*\/\// && index($0, name) { n++ } END { print n+0 }' Sources/*.swift)
+for v in CreateArchiveSheet BatchSheet TaskCard DMGInstallView ZipInstallBanner; do
+  n=$(awk -v name="$v" '!/^[[:space:]]*\/\// && $0 ~ ("(^|[^[:alnum:]_])" name "[(]") { n++ } END { print n+0 }' Sources/*.swift)
   if [ "$n" -lt 1 ]; then
     echo "::error::$v 定义了但没有调用点，功能是断的"
     exit 1

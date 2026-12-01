@@ -77,6 +77,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
                 <string>org.tukaani.xz-archive</string>
                 <string>org.7-zip.7-zip-archive</string>
                 <string>com.rarlab.rar-archive</string>
+                <string>com.apple.disk-image-udif</string>
             </array>
         </dict>
     </array>
