@@ -145,10 +145,12 @@ enum CLI {
             guard !rest.isEmpty else { throw ArchiveError.tool("--add 需要至少一个待加入的文件") }
             var prefix = args.options["--prefix"] ?? ""
             if !prefix.isEmpty, !prefix.hasSuffix("/") { prefix += "/" }
-            try SevenZip.add(url, items: rest.map { URL(fileURLWithPath: $0) },
-                             prefix: prefix, password: password)
+            let items = rest.map { URL(fileURLWithPath: $0) }
+            try InPlaceAddPreflight.validate(items: items, archive: url, prefix: prefix)
+            try SevenZip.add(url, items: items, prefix: prefix, password: password)
             stdout("added \(rest.count)")
         case "--remove":
+            guard !rest.isEmpty else { throw ArchiveError.tool("--remove 需要至少一个要删除的条目") }
             try SevenZip.remove(url, entries: rest, password: password)
             stdout("removed \(rest.count)")
         case "--thumb":

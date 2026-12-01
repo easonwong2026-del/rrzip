@@ -5,6 +5,58 @@
 //  压缩：级别、进度、包内路径
 
 import Foundation
+import UniformTypeIdentifiers
+
+private func testCreateSaveFilename() {
+    print("新建压缩包 · 保存文件名与覆盖确认")
+    for format in CreateFormat.allCases {
+        expect(format.contentType?.preferredFilenameExtension == format.ext,
+               "\(format.ext) 的 UTType 使用对应的保存后缀")
+        let picked = fixtures.appendingPathComponent("项目")
+        expect(format.normalizedOutput(picked).lastPathComponent == "项目.\(format.ext)",
+               "\(format.ext) 补齐缺少的后缀")
+    }
+
+    let format = CreateFormat.zip
+    let correct = fixtures.appendingPathComponent("项目.ZIP")
+    expect(format.normalizedOutput(correct) == correct, "保留已有的正确后缀及其大小写")
+    let dotted = fixtures.appendingPathComponent("项目.v2")
+    let output = format.normalizedOutput(dotted)
+    expect(output.lastPathComponent == "项目.v2.zip", "保留带点号的名称")
+    let different = fixtures.appendingPathComponent("备份.txt")
+    expect(format.normalizedOutput(different).lastPathComponent == "备份.txt.zip",
+           "保留不同后缀并追加所选格式")
+    expect(CreateFormat.needsOverwriteConfirmation(picked: dotted, output: output,
+                                                    hasVolumes: false, outputExists: true),
+           "规范化后的非分卷目标已存在时要另外确认")
+    expect(!CreateFormat.needsOverwriteConfirmation(picked: dotted, output: output,
+                                                     hasVolumes: false, outputExists: false),
+           "规范化后的目标尚不存在时无须确认")
+    expect(!CreateFormat.needsOverwriteConfirmation(picked: correct, output: correct,
+                                                     hasVolumes: false, outputExists: true),
+           "目标与保存面板一致时由系统确认")
+    expect(!CreateFormat.needsOverwriteConfirmation(picked: dotted, output: output,
+                                                     hasVolumes: true, outputExists: true),
+           "分卷冲突由分卷确认处理")
+
+    do {
+        let source = fixtures.appendingPathComponent("src/说明.txt")
+        let occupied = fixtures.appendingPathComponent("late-save.tar")
+        let old = Data("用户文件".utf8)
+        try old.write(to: occupied)
+        var refused = false
+        do {
+            try ArchiveWriter.writeArchive(at: occupied, from: [source], format: .tar,
+                                           password: "", volume: nil, publication: .exclusive)
+        } catch let error as POSIXError {
+            refused = error.code == .EEXIST
+        }
+        expect(refused, "保存面板通过后被占用的名称拒绝发布")
+        expect(try Data(contentsOf: occupied) == old, "独占发布失败后已有文件字节不变")
+        let names = try FileManager.default.contentsOfDirectory(atPath: fixtures.path)
+        expect(!names.contains { $0.hasPrefix(".late-save-") }, "发布失败后清理隐藏暂存文件")
+    } catch { expect(false, "保存文件名测试", "\(error)") }
+}
 
 /// 压缩级别
 func testCompressLevel() {
@@ -233,6 +285,7 @@ func testCompressPaths() {
 }
 
 func runCompressTests() {
+    testCreateSaveFilename()
     testCompressLevel()
     testCompressLevelEffect()
     testDuplicateNames()
