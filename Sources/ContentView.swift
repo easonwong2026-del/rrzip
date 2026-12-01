@@ -71,6 +71,10 @@ struct ContentView: View {
                 model.toggleWorkspaceMode()
                 applyModeWindowSize()
             }
+            // 松手兜底：SwiftUI 不保证投放结束后回调 dropExited，高亮在这里统一清
+            .onReceive(NotificationCenter.default.publisher(for: .rrzipDragSessionEnded)) { _ in
+                model.clearDropHighlight()
+            }
             .onReceive(NotificationCenter.default.publisher(for: .rrzipShowWelcome)) { notification in
                 guard notification.object as? ArchiveModel === model else { return }
                 showWelcome = true

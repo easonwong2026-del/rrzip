@@ -25,6 +25,7 @@ func runDropRouterTests() {
         testRejectedDropLeavesArchiveUntouched()
         testDroppedFilesJoinCurrentFolder()
         testDroppedSameNameAsksBeforeOverwriting()
+        testReleaseClearsBothZones()
     }
 }
 
@@ -839,4 +840,38 @@ private func openHelloZip(label: String) -> (model: ArchiveModel, zip: URL, entr
         return nil
     }
     return (model, zip, entry, photos)
+}
+
+
+// MARK: - 松手清场
+
+/// 松手必须把**两块**高亮一起清掉。
+///
+/// 真实故障：投放成功后视图会因 `loadFrame` 重建，SwiftUI 不保证再回调
+/// `dropExited`，只清自己那一块会留下「松手了遮罩还亮着」。这里让两块同时点亮，
+/// 再走一次 `performDrop`（令牌 provider → 路由 `.ignore`，不产生任何写入），
+/// 断言整块回到初始状态；鼠标抬起还有一个通知兜底，单测覆盖它的清场入口。
+@MainActor
+private func testReleaseClearsBothZones() {
+    print("拖入分区 · 松手清场")
+    guard let (model, _, _, _) = openHelloZip(label: "松手清场会话") else { return }
+    let file = model.current?.archive ?? URL(fileURLWithPath: "/tmp/x")
+    let token = tokenProvider("00000000-0000-0000-0000-000000000010")
+
+    model.dropEntered(region: .entryContent(.list), providers: [fileURLProvider(file)])
+    model.dropEntered(region: .chrome, providers: [fileURLProvider(file)])
+    expect(model.dropHighlight.content != nil, "内容区点亮")
+    expect(model.dropHighlight.isOpenTargeted, "打开区同时点亮（外层 entered 先到）")
+
+    // 松手：令牌 provider → .ignore，返回 false，但清场必须发生
+    expect(!model.performDrop(region: .entryContent(.list), providers: [token]),
+           "松手（无外部文件）不接管")
+    expect(model.dropHighlight == DropHighlightState(), "松手后两块高亮一起清掉")
+
+    // 鼠标抬起兜底：即使没人调用 performDrop，也要能清
+    model.dropEntered(region: .entryContent(.list), providers: [fileURLProvider(file)])
+    expect(model.dropHighlight.content != nil, "再次点亮")
+    NotificationCenter.default.post(name: .rrzipDragSessionEnded, object: nil)
+    model.clearDropHighlight()
+    expect(model.dropHighlight == DropHighlightState(), "抬起兜底也能清场")
 }

@@ -255,6 +255,15 @@ extension ArchiveModel {
         dropHighlight.exit(zone)
     }
 
+    /// 整块清场：松手、鼠标抬起、窗口失焦时兜底用。
+    ///
+    /// SwiftUI 不保证投放结束后一定回调 `dropExited`（尤其投放成功后视图会因
+    /// `loadFrame` 重建），只靠它清会出现「松手了遮罩还亮着」。
+    func clearDropHighlight() {
+        guard dropHighlight != DropHighlightState() else { return }
+        dropHighlight = DropHighlightState()
+    }
+
     /// 悬停门禁：与菜单 / performAdd 同一套判定，只是不复核身份——`dropUpdated` 光标
     /// 每动一下都会重算，身份复核要采样 128 KiB 做摘要，留给松手之后的完整门禁。
     private func contentHighlight(route: DropRoute) -> DropHighlight? {
@@ -269,7 +278,9 @@ extension ArchiveModel {
     /// 返回值就是 delegate 该返回的：没接（内部令牌 / 没有文件 URL）为 `false`。
     @discardableResult
     func performDrop(region: DropRegion, providers: [NSItemProvider]) -> Bool {
-        defer { dropExited(region: region) }
+        // 松手就整块清场：两块投放区可能同时亮过（外层 entered 先于内层 exited），
+        // 只清自己那一块会留下另一块的残留。
+        defer { clearDropHighlight() }
         let route = DropRouter.route(region: region, hasArchive: current != nil, providers: providers)
         switch route {
         case .addHere:
@@ -301,4 +312,11 @@ extension ArchiveModel {
             }
         }
     }
+}
+
+extension Notification.Name {
+    /// 鼠标松开：拖拽一定在抬起时结束。SwiftUI 不保证投放结束后回调 `dropExited`，
+    /// 悬停高亮靠它兜底清场（否则松手后遮罩会一直亮着）。定义在这里而不是
+    /// `App.swift`，测试目标也编这个文件。
+    static let rrzipDragSessionEnded = Notification.Name("rrzipDragSessionEnded")
 }
