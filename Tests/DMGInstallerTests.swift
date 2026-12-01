@@ -470,12 +470,13 @@ private func testAuthorizedInstall() {
         let script = try AppInstaller.authorizationScript(source: app, destination: target)
         do {
             let executable = target.appendingPathComponent("Contents/MacOS/demo")
+            let holderSource = fixture.root.appendingPathComponent("hold.c")
+            try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n"
+                .write(to: holderSource, atomically: true, encoding: .utf8)
             try fixture.fm.removeItem(at: executable)
-            try fixture.fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
-            try fixture.run("/usr/bin/codesign", ["--force", "--sign", "-", executable.path])
+            try fixture.run("/usr/bin/clang", ["-O0", holderSource.path, "-o", executable.path])
             let process = Process()
             process.executableURL = executable
-            process.arguments = ["30"]
             try process.run()
             defer {
                 if process.isRunning { process.terminate() }
