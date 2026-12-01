@@ -20,6 +20,8 @@ final class PayloadCache {
         case closed
         /// 解压本身失败（条目不存在、密码不对等）
         case extractionFailed
+        /// 解压超过时限：子进程已终止，临时目录已清理
+        case timedOut
     }
 
     /// 创建 provider 时磁盘上那个文件的身份。
@@ -75,6 +77,19 @@ final class PayloadCache {
             Self.capture(url) == self
         }
 
+        /// `stat` 失败，而且失败原因说明来源根本打不开：不存在、无权限、
+        /// 路径分量不是目录、软链成环。这几种情形解压也必然打不开来源，
+        /// 调用方直接失败——不建临时目录、不起子进程。
+        /// 其余错误码（I/O、临时性故障）不算：那种来源也许还能解，按未验证请求兜底。
+        static func isUnreadable(_ url: URL) -> Bool {
+            var info = stat()
+            guard stat(url.path, &info) != 0 else { return false }
+            switch errno {
+            case ENOENT, EACCES, ENOTDIR, ELOOP: return true
+            default: return false
+            }
+        }
+
         /// 首 64 KiB + 末 64 KiB 的采样指纹。大文件只读这两个窗口，
         /// 读取量封顶 128 KiB；比文件小的只读一份（头尾重叠）。
         private static func sampledFingerprint(_ url: URL, size: Int64) -> Data? {
@@ -121,11 +136,20 @@ final class PayloadCache {
         let completion: (URL?, Failure?) -> Void
     }
 
-    /// 缓存槽：能证明身份的来源用结构化键；取不到身份时用一次性键，
-    /// 既不命中缓存，也不和其他请求共享结果。
+    /// 缓存槽：能证明身份的来源用结构化键；取不到身份时按「归档路径 + 条目」
+    /// 退化——只用于短窗口内复用，不进正常缓存，不同路径不共享。
     private enum CacheSlot: Hashable {
         case identified(SourceKey)
-        case unverified(UUID)
+        case unverified(UnverifiedKey)
+    }
+
+    /// 取不到身份的请求的退化键。路径进键是为了不跨来源共享；没有身份，
+    /// 同路径换包就认不出来，所以这种副本只允许在短窗口内复用
+    /// （`unverifiedReuseWindow`），到期退休、再要重新解压。
+    struct UnverifiedKey: Hashable, Sendable {
+        let archive: String
+        let entry: String
+        let isDirectory: Bool
     }
 
     /// 等待队列的键：缓存槽 + 锁定代次。代次进键之后，同一份文件不同代次的
@@ -139,6 +163,21 @@ final class PayloadCache {
     private var payloadCache: [SourceKey: Cached] = [:]
     /// 同一来源、同一代次正在解压：后来的调用者只排队等结果
     private var payloadWaiters: [PendingKey: [Waiter]] = [:]
+    /// 一次在途解压：jobID 让关窗 / 超时能终止子进程，timer 到点放走等待者。
+    /// 解压任务回来时 `finishInFlight` 释放占位、停表。
+    private struct InFlight {
+        let jobID: UUID
+        let destination: URL
+        let timer: Task<Void, Never>
+    }
+    private var inFlight: [PendingKey: InFlight] = [:]
+    /// 未验证副本：只在短窗口内复用，到期退休（目录一起删）。绝不进 `payloadCache`。
+    private struct Unverified {
+        let url: URL
+        let directory: URL
+        let timer: Task<Void, Never>
+    }
+    private var unverifiedCopies: [UnverifiedKey: Unverified] = [:]
     /// 归档的锁定代次（只增不减）。锁过一次再加一，解压途中被锁的请求回来时对不上。
     private var lockGenerations: [String: UInt64] = [:]
     /// 当前处于锁定状态的归档。只有被锁过的归档会进来，普通包永远不在。
@@ -152,6 +191,38 @@ final class PayloadCache {
 
     /// 正在解压的载荷数（测试与诊断用：「解压进行中」这个窗口需要可断言）
     private(set) var extractingPayloadCount = 0
+
+    /// 在途解压的 jobID（测试与诊断用）：验证子进程确实以它登记、结束后释放
+    var inFlightJobIDs: [UUID] { inFlight.values.map(\.jobID) }
+
+    /// 短窗口内的未验证副本数（测试与诊断用）
+    var unverifiedCopyCount: Int { unverifiedCopies.count }
+
+    /// 一次载荷解压的时限（秒）。它只管「窗口还开着、子进程却不结束」的情形：
+    /// 关窗由 `close()` 当场放走等待者，不等这个时限。
+    ///
+    /// 取 120 秒：
+    /// - 内嵌预览最大的载荷是 800 MB 视频（`InlinePreviewLimits.media`），120 秒
+    ///   只要求约 6.7 MB/s 的持续吞吐——比任何本地盘和常见的 SMB / Wi-Fi 都慢；
+    /// - 拖出 / 另存为没有大小上限，慢盘上几个 GB 要几十秒到几分钟，再短就会把
+    ///   正常的大文件导出误判成卡死；
+    /// - 缩略图渲染槽在等副本期间一直被占着（`maxConcurrentRenders`），
+    ///   所以也不能不设上限。
+    nonisolated static let defaultExtractionTimeout: TimeInterval = 120
+    var extractionTimeout: TimeInterval = PayloadCache.defaultExtractionTimeout
+
+    /// 未验证副本的复用窗口（秒）：缩略图 → 悬停 → 详情栏 → 快速查看对同一条目的
+    /// 连发请求相隔几百毫秒，3 秒足够合并它们；窗口从最后一次使用算起。
+    nonisolated static let defaultUnverifiedReuseWindow: TimeInterval = 3
+    var unverifiedReuseWindow: TimeInterval = PayloadCache.defaultUnverifiedReuseWindow
+
+    /// 测试用：替换真实引擎。闭包在后台线程调用；拿到 jobID 后应像真实引擎一样
+    /// 用 `TaskRegistry.begin` / `endProcess` 登记子进程，超时与关窗才终止得了它。
+    var testingExtractor: (@Sendable (_ engine: ArchiveEngine, _ archive: URL, _ entryPath: String,
+                                      _ destination: URL, _ password: String?, _ jobID: UUID) throws -> Void)?
+
+    /// 测试用：替换身份捕获；返回 nil 模拟 `stat` 失败的文件系统
+    var testingIdentityCapture: ((URL) -> SourceIdentity?)?
 
     /// 临时副本的磁盘软预算。单个文件本身超预算时也照样解压，
     /// 只是它得等自己不再被占用、且比别的都老才会被回收。
@@ -180,9 +251,27 @@ final class PayloadCache {
         return url
     }
 
+    /// 关窗：等待者**当场**以 `.closed` 结束，不等引擎返回；在途子进程终止；
+    /// 全部副本目录退休（含未验证副本）。被占用的目录等放手再删。
+    ///
+    /// 以前只置 `closed`、清索引，`payloadWaiters` 要等后台解压返回才拿到错误：
+    /// 大文件或损坏包会让 continuation 与子进程一直悬着。
     func close() {
         closed = true
         payloadCache.removeAll()
+        // 1. 先放走全部等待者：closed 已置位，每条都按 .closed 回调，就在这一帧内到达
+        for key in Array(payloadWaiters.keys) {
+            failWaiters(key, producing: .closed)
+        }
+        // 2. 终止在途子进程。占位（claim）与 endWork 留给解压任务回来时收尾，
+        //    active 登记与子进程生命周期严格配对，不会留下永远 active 的目录
+        for flight in inFlight.values {
+            flight.timer.cancel()
+            TaskRegistry.cancel(flight.jobID)
+        }
+        // 3. 未验证副本不再复用；目录随整个窗口目录一起退休
+        for key in Array(unverifiedCopies.keys) { unverifiedCopies[key]?.timer.cancel() }
+        unverifiedCopies.removeAll()
         payloadOwners.removeAll()
         if let directory { ScratchUsage.shared.retire(directory) }
     }
@@ -204,6 +293,10 @@ final class PayloadCache {
 
         for (key, cached) in payloadCache where cached.archive == path {
             payloadCache[key] = nil
+        }
+        // 未验证副本也是明文：同样退休，且不再复用
+        for key in unverifiedCopies.keys.filter({ $0.archive == path }) {
+            retireUnverified(key)
         }
         // 退休该归档的全部副本目录，而不只是索引里还在的：
         // discardPayload 之后目录仍在磁盘上，那里同样有明文。
@@ -293,7 +386,7 @@ final class PayloadCache {
         guard !report.blocked else { return report }
 
         payloadCache.removeAll()
-        prunePayloadOwners()
+        prunePayloadIndex()
         return report
     }
 
@@ -332,16 +425,28 @@ final class PayloadCache {
         // 同一路径换了包也不能把旧内容当新来源交出去
         let generation = lockGeneration ?? lockGenerations[archive] ?? 0
         // 绑定来源用创建 provider 时那份身份；预览/缩略图这条路径现取一份。
-        // 取不到就退化成一次性请求：不查缓存、不共享队列。
-        let identity = sourceIdentity ?? SourceIdentity.capture(frame.archive)
+        let identity = sourceIdentity ?? captureIdentity(frame.archive)
         if let failure = validate(archive: archive, generation: generation,
                                       identity: identity, file: frame.archive) {
             return completion(nil, failure)
         }
 
-        let slot: CacheSlot = identity.map {
-            .identified(SourceKey(identity: $0, entry: entry.path, isDirectory: entry.isDirectory))
-        } ?? .unverified(UUID())
+        let slot: CacheSlot
+        if let identity {
+            slot = .identified(SourceKey(identity: identity, entry: entry.path, isDirectory: entry.isDirectory))
+        } else {
+            // stat 都失败、且原因说明来源打不开（不存在 / 无权限）：解压也打不开它，
+            // 直接失败，不建临时目录、不起子进程
+            if SourceIdentity.isUnreadable(frame.archive) { return completion(nil, .sourceChanged) }
+            // 其余 stat 失败（个别文件系统的临时故障）按未验证请求兜底：
+            // 同一归档 + 条目在短窗口内复用同一份副本，不进正常缓存、不跨路径共享
+            let key = UnverifiedKey(archive: archive, entry: entry.path, isDirectory: entry.isDirectory)
+            slot = .unverified(key)
+            if let copy = takeUnverifiedCopy(key) {
+                markUsed(copy)
+                return completion(copy, nil)
+            }
+        }
 
         // 身份是键的一部分，命中天然就是「同一个文件、同一个条目」；
         // 这里再比一次产生时的身份，把这个不变式写明，也挡住将来改坏键的改动
@@ -371,17 +476,41 @@ final class PayloadCache {
         // 记下这次解压的目录属于哪个归档：discardPayload 之后索引里看不到它了，
         // 锁定时仍然要能把这份明文退休
         payloadOwners[ScratchUsage.canonical(destination.path)] = archive
+        // 先占位再派任务：关窗 / 超时的 cancel 无论早于还是晚于子进程登记，
+        // TaskRegistry 都保证进程被终止（早于就登记时终止，晚于就当场终止）。
+        // 占位在解压任务回来时 release，不会泄漏到下一次解压。
+        let jobID = UUID()
+        do {
+            try TaskRegistry.claim(jobID)
+        } catch {
+            // 全新 UUID 不会被预取消；真发生了也只能按关窗收场
+            payloadOwners[ScratchUsage.canonical(destination.path)] = nil
+            return failWaiters(pendingKey, producing: .closed)
+        }
         let engine = frame.engine
+        let source = frame.archive
+        let extractor = testingExtractor
         // 预览解压不走任务队列，清缓存看不到它。先在这里登记，
         // 再派任务——顺序反了就没用：调用方紧接着清缓存会漏判。
         // 带目录登记：自动回收也要知道这一份还在写，别删人家的半成品。
         ScratchUsage.shared.beginWork(on: destination.path)
         // 归属表有数量上限（零字节副本撑不大字节预算），登记完就收敛一次
         trimOwners()
+        // 时限到点：终止子进程、放走等待者、退休目录。占位与 endWork 留给解压任务
+        // 回来时收尾，active 登记与子进程生命周期严格配对。
+        let timeout = extractionTimeout
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled else { return }
+            self?.timedOut(pendingKey)
+        }
+        inFlight[pendingKey] = InFlight(jobID: jobID, destination: destination, timer: timer)
         Task {
-            defer { ScratchUsage.shared.endWork(on: destination.path) }
+            defer {
+                finishInFlight(pendingKey)
+                ScratchUsage.shared.endWork(on: destination.path)
+            }
 
-            var url: URL?
             // 第一道闸：排队期间被锁定 / 换包 / 关窗就根本不解压
             if let failure = validate(archive: archive, generation: generation,
                                            identity: identity, file: frame.archive) {
@@ -389,18 +518,29 @@ final class PayloadCache {
                 retireDirectory(destination)
                 return
             }
+            // 等待者已经被超时 / 关窗放走：没有人在等结果，不再起子进程
+            guard payloadWaiters[pendingKey] != nil else {
+                retireDirectory(destination)
+                return
+            }
             extractingPayloadCount += 1
-            url = try? await Task.detached { () -> URL in
+            let extracted = try? await Task.detached { () -> URL in
                 // 先验路径、再解压：这条路径同时给预览和导出用，
                 // 恶意条目不该先写进暂存目录再被发现
                 try ArchivePathGuard.validateRelative(entry.path)
                 let file = destination.appendingPathComponent(entry.path)
                 try ArchivePathGuard.validateContained(file, within: destination)
-                switch engine {
-                case .libarchive:
-                    try Tar.extract(frame.archive, entries: [entry.path], to: destination, passphrase: password)
-                case .sevenZip:
-                    try SevenZip.extract(frame.archive, entries: [entry.path], to: destination, password: password)
+                if let extractor {
+                    try extractor(engine, source, entry.path, destination, password, jobID)
+                } else {
+                    switch engine {
+                    case .libarchive:
+                        try Tar.extract(source, entries: [entry.path], to: destination,
+                                        passphrase: password, jobID: jobID)
+                    case .sevenZip:
+                        try SevenZip.extract(source, entries: [entry.path], to: destination,
+                                             password: password, jobID: jobID)
+                    }
                 }
                 guard FileManager.default.fileExists(atPath: file.path) else {
                     throw ArchiveError.tool("导出失败")
@@ -416,21 +556,27 @@ final class PayloadCache {
                 retireDirectory(destination)
                 return
             }
-            // lock() 已经把等待者放走的情形：结果直接丢掉，收尾时删明文
+            // lock() / 超时 / 关窗已经把等待者放走的情形：结果直接丢掉，收尾时删明文
             guard let waiters = payloadWaiters.removeValue(forKey: pendingKey) else {
                 retireDirectory(destination)
                 return
             }
 
-            if case .identified(let sourceKey) = slot, let url, !closed {
-                payloadCache[sourceKey] = Cached(url: url, archive: archive,
-                                                 identity: sourceKey.identity)
-                // 磁盘软预算：按字节回收最久未用的临时副本。
+            let delivered = closed ? nil : extracted
+            let failure: Failure? = closed ? .closed : (extracted == nil ? .extractionFailed : nil)
+            if let delivered {
+                switch slot {
+                case .identified(let sourceKey):
+                    payloadCache[sourceKey] = Cached(url: delivered, archive: archive,
+                                                     identity: sourceKey.identity)
+                case .unverified(let key):
+                    // 未验证副本不进正常缓存：只在短窗口内复用，到期退休
+                    keepUnverifiedCopy(key, url: delivered, directory: destination)
+                }
+                // 磁盘软预算：按字节回收最久未用的临时副本（未验证副本同样计入）。
                 // 这一次的目录还在 beginWork 里登记着，回收跳不过去就超预算，不会删它
                 trimScratch(retaining: retainedArchives())
             }
-            let delivered = closed ? nil : url
-            let failure: Failure? = closed ? .closed : (url == nil ? .extractionFailed : nil)
             // 交付前逐个复核：同键合并的等待者路径各是各的（硬链接共享身份），
             // 生产方校验的只是自己的路径。失效的等待者以自己的原因失败，
             // 其余照常交付——不能因为一个等待者的路径被换掉，整组跟着陪葬；
@@ -450,6 +596,64 @@ final class PayloadCache {
             // 没发布出去的明文（失败、关窗）当场退休，别留在缓存目录里
             if delivered == nil { retireDirectory(destination) }
         }
+    }
+
+    // MARK: - 在途解压的收尾
+
+    /// 解压任务回来（无论成败）：停表、释放占位。在 `defer` 里调用，
+    /// 紧接着 `endWork`，这样 active 登记与子进程生命周期严格配对。
+    private func finishInFlight(_ key: PendingKey) {
+        guard let flight = inFlight.removeValue(forKey: key) else { return }
+        flight.timer.cancel()
+        TaskRegistry.release(flight.jobID)
+    }
+
+    /// 到点了：先终止子进程，再放走这一组的全部等待者，退休目录。
+    /// `inFlight` 的条目留给解压任务回来时收尾（release 占位、endWork）——
+    /// 子进程被 terminate 后引擎会带着 `.cancelled` 很快返回，不会留下永远 active 的目录。
+    private func timedOut(_ key: PendingKey) {
+        guard let flight = inFlight[key] else { return }
+        TaskRegistry.cancel(flight.jobID)
+        failWaiters(key, producing: .timedOut)
+        retireDirectory(flight.destination)
+    }
+
+    // MARK: - 未验证副本（stat 取不到身份）
+
+    /// 身份捕获入口；测试可用 `testingIdentityCapture` 替换成「取不到」。
+    private func captureIdentity(_ url: URL) -> SourceIdentity? {
+        if let testingIdentityCapture { return testingIdentityCapture(url) }
+        return SourceIdentity.capture(url)
+    }
+
+    /// 短窗口内复用：副本还在磁盘上就直接给，不再解压；每次命中从当下重新起窗口。
+    private func takeUnverifiedCopy(_ key: UnverifiedKey) -> URL? {
+        guard let copy = unverifiedCopies[key] else { return nil }
+        guard FileManager.default.fileExists(atPath: copy.url.path) else {
+            retireUnverified(key)
+            return nil
+        }
+        keepUnverifiedCopy(key, url: copy.url, directory: copy.directory)
+        return copy.url
+    }
+
+    /// 登记一份未验证副本，并挂一个到点退休的 timer。窗口从最后一次使用算起。
+    private func keepUnverifiedCopy(_ key: UnverifiedKey, url: URL, directory: URL) {
+        unverifiedCopies[key]?.timer.cancel()
+        let window = unverifiedReuseWindow
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(window))
+            guard !Task.isCancelled else { return }
+            self?.retireUnverified(key)
+        }
+        unverifiedCopies[key] = Unverified(url: url, directory: directory, timer: timer)
+    }
+
+    /// 退休一份未验证副本：停表、从归属表摘掉、目录退休（被占用的等放手再删）
+    private func retireUnverified(_ key: UnverifiedKey) {
+        guard let copy = unverifiedCopies.removeValue(forKey: key) else { return }
+        copy.timer.cancel()
+        retireDirectory(copy.directory)
     }
 
     /// 按字节回收 `scratch`：正在被界面占用的、正在写入的、正在浏览的嵌套包都不动。
@@ -487,8 +691,15 @@ final class PayloadCache {
     }
 
     /// 索引只留还真实存在的副本。每次回收顺带跑一遍，开销是一次 stat。
+    /// 未验证副本同理：文件没了就摘掉、停表。
     private func prunePayloadIndex() {
         payloadCache = payloadCache.filter { FileManager.default.fileExists(atPath: $0.value.url.path) }
+        for key in unverifiedCopies.keys.filter({
+            !FileManager.default.fileExists(atPath: unverifiedCopies[$0]!.url.path)
+        }) {
+            unverifiedCopies[key]?.timer.cancel()
+            unverifiedCopies[key] = nil
+        }
         prunePayloadOwners()
     }
 
@@ -499,6 +710,10 @@ final class PayloadCache {
     /// 时间戳打到最早，下一次回收优先带走它。
     func discardPayload(_ url: URL) {
         payloadCache = payloadCache.filter { $0.value.url.path != url.path }
+        // 未验证副本不再复用：立即退休（被占用的等放手），下一次请求重新解压
+        for key in unverifiedCopies.keys.filter({ unverifiedCopies[$0]!.url.path == url.path }) {
+            retireUnverified(key)
+        }
         guard let dir = unit(of: url) else { return }
         CacheMaintenance.touch(dir, at: .distantPast)
     }
