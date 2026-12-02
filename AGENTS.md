@@ -44,7 +44,7 @@ Entitlements/  扩展签名用；Assets/ 图标与 7zz；vendor/Catalog.json 格
 登记规则（`scripts/sources.sh`）——它有三个消费者：`build.sh` 的两个扩展、`scripts/check-targets.sh` 的三目标 `-typecheck`、`scripts/test.sh` 的测试可执行文件。
 
 - 主程序走 `Sources/*.swift` 通配，**纯 app 代码不用登记**。
-- `Tests/*.swift` 也由测试脚本通配；`Tests/Support.swift` 是共享脚手架（断言计数、样例包路径、夹具生成），不是测试组。新用例放进已有主题文件即可，只有**新增独立测试组**时才需要在 `Tests/main.swift` 加一行 `runXxxTests()`。
+- `Tests/*.swift` 也由测试脚本通配；`Tests/Support.swift` 是共享脚手架（断言计数、样例包路径、夹具生成），不是测试组。新用例放进已有主题文件即可，只有**新增独立测试组**时才需要在 `Tests/main.swift` 的组表登记组名和入口。
 - `ARCHIVE_CORE`：解析 / 列表 / 创建引擎层 → 三目标 + 测试
 - `SHARED_STATE`：扩展与主程序之间的跨进程状态（含 `UniquePath.swift`）→ 主程序 + 访达扩展 + 测试
 - `APP_ONLY`：主程序与测试共用、**扩展不编入**的模型 / 界面流程 / 写入协调
