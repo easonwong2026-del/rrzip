@@ -143,12 +143,13 @@ extension ArchiveModel: TerminationHost {
     }
 
     func cancelWorkForTermination() {
-        cancelWindowWork()
+        cancelWindowWork(cancelInstallation: true)
         cancelFinderTask?()
     }
 
-    func cancelWindowWork() {
+    func cancelWindowWork(cancelInstallation: Bool = false) {
         isTerminating = true
+        if cancelInstallation { activeInstallation?.cancelInstall() }
         activeInstallation?.stopExitConfirmation()
 
         // 1. 排队的一条都不许再启动。清完 pumpJobs 就没有下家

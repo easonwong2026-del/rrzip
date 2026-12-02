@@ -73,6 +73,8 @@ enum InstallError: LocalizedError, Equatable {
 }
 
 enum AppInstaller {
+    typealias Authorize = (String, String) throws -> Void
+
     static let defaultDestination = URL(fileURLWithPath: "/Applications", isDirectory: true)
     private static let installLock = NSLock()
     private static var fm: FileManager { .default }
@@ -187,7 +189,7 @@ enum AppInstaller {
                            options: InstallOptions = .init(), jobID: UUID? = nil,
                            admission: Admission? = nil,
                            beforeTrashingSource: (() -> Void)? = nil,
-                           authorize: (String, String) throws -> Void = { try runAuthorizedScript($0, prompt: $1) },
+                           authorize: Authorize = { try runAuthorizedScript($0, prompt: $1) },
                            checkRunning: (String?, URL) -> [pid_t] = runningProcessIDs) throws -> URL {
         guard let admitted = admission ?? Admission(label: sourceApp.lastPathComponent) else {
             throw InstallError.rejectedByTermination
@@ -240,7 +242,8 @@ enum AppInstaller {
 
     static func installAppFromZip(archive: URL, candidate: ZipAppCandidate, password: String? = nil,
                                   options: InstallOptions = .init(), jobID: UUID? = nil,
-                                  admission: Admission? = nil) throws -> URL {
+                                  admission: Admission? = nil,
+                                  authorize: Authorize = { try runAuthorizedScript($0, prompt: $1) }) throws -> URL {
         try TaskRegistry.checkCancellation(jobID)
         let staging = try makePrivateDirectory(in: fm.temporaryDirectory, prefix: "rrzip-zip-install-")
         defer { try? fm.removeItem(at: staging) }
@@ -275,7 +278,7 @@ enum AppInstaller {
         guard appBundle(at: app) != nil else { throw InstallError.invalidAppBundle(inspected.name) }
         try validateBundleLinks(in: app)
         return try installApp(from: app, sourceArchiveForTrash: archive, options: options, jobID: jobID,
-                              admission: admission)
+                              admission: admission, authorize: authorize)
     }
 
     private static func appBundle(at url: URL, size: Int64? = nil) -> AppBundleCandidate? {
@@ -381,7 +384,7 @@ enum AppInstaller {
                                                    prefix: ".rrzip-install-")
             defer { try? fm.removeItem(at: staging) }
             let stagedApp = staging.appendingPathComponent(source.lastPathComponent, isDirectory: true)
-            try ditto(["--", source.path, stagedApp.path])
+            try ditto(["--", source.path, stagedApp.path], jobID: jobID)
             try beforeCommit()
             try TaskRegistry.checkCancellation(jobID)
             if replacing {

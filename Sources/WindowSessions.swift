@@ -101,7 +101,7 @@ final class WindowSessionRegistry: TerminationHost {
 
     func cancelWorkForTermination() {
         isTerminating = true
-        for model in allModels { model.cancelWindowWork() }
+        for model in allModels { model.cancelWindowWork(cancelInstallation: true) }
         cancelFinderTask?()
     }
 
