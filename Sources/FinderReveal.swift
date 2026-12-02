@@ -2,6 +2,7 @@
 // Copyright (C) 2026 rrzip contributors
 
 import AppKit
+import Carbon
 import os
 
 /// 「在访达中显示」的唯一出口。
@@ -91,40 +92,26 @@ enum FinderReveal {
         reveal([url], in: environment)
     }
 
-    nonisolated static func parseReuseResult(status: Int32, stdout: String, stderr: String) -> ReuseOutcome {
-        if status == 0 {
-            switch stdout.trimmingCharacters(in: .whitespacesAndNewlines) {
+    nonisolated static func parseReuseResult(_ result: AppInstaller.AuthorizedExecutionResult) -> ReuseOutcome {
+        switch result {
+        case .success(let output):
+            switch output?.trimmingCharacters(in: .whitespacesAndNewlines) {
             case "reused": return .reused
             case "not_found": return .notFound
-            default: break
+            default: return .failed
             }
+        case let .failure(number, message):
+            if number == errAEEventNotPermitted || message?.contains("(-1743)") == true
+                || message?.contains("Not authorized to send Apple events") == true {
+                return .permissionDenied
+            }
+            return .failed
         }
-        if stderr.contains("(-1743)") || stderr.contains("Not authorized to send Apple events") {
-            return .permissionDenied
-        }
-        return .failed
     }
 
     nonisolated private static func runReuseScript(parent: URL, items: [URL]) -> ReuseOutcome {
-        let process = Process()
-        let output = Pipe()
-        let errors = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", reuseScript, "--", parent.path] + items.map(\.path)
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = errors
-        do {
-            try process.run()
-        } catch {
-            return .failed
-        }
-
-        // stdout 只会写一个短状态，先读 stderr，避免长错误消息堵住子进程。
-        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        return parseReuseResult(status: process.terminationStatus, stdout: stdout, stderr: stderr)
+        let result = AppInstaller.executeAppleScript(source: reuseScript, arguments: [parent.path] + items.map(\.path))
+        return parseReuseResult(result)
     }
 
     nonisolated private static let reuseScript = """

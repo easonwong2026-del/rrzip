@@ -60,8 +60,10 @@ for appex in "$APP"/Contents/PlugIns/*.appex; do
         --sign "$IDENTITY" "$appex"
 done
 
-# 3. 签主 app（不加 --deep，避免覆盖扩展的 entitlements）
-codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP"
+# 3. 主 app 需要发送 Apple Events 给访达。单独签名以保留扩展的 entitlements。
+codesign --force --timestamp --options runtime \
+    --entitlements "$ROOT/Entitlements/rrzip.entitlements" \
+    --sign "$IDENTITY" "$APP"
 
 echo "==> 校验签名"
 codesign --verify --deep --strict --verbose=2 "$APP"

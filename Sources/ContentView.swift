@@ -129,8 +129,8 @@ struct ContentView: View {
             if let flow = model.installation, model.showsDMGInstallCard {
                 DMGInstallView(model: model, flow: flow)
             } else if model.current == nil {
-                if let opening = model.openingArchive, model.isLoading {
-                    openingCard(opening)
+                if let opening = model.openingArchive, let message = model.openingArchiveMessage, model.isLoading {
+                    openingCard(opening, message: message)
                 } else {
                     HomeView(model: model)
                 }
@@ -171,11 +171,11 @@ struct ContentView: View {
         }
     }
 
-    private func openingCard(_ archive: URL) -> some View {
+    private func openingCard(_ archive: URL, message: String) -> some View {
         VStack(spacing: Space.xl) {
             ProgressView().controlSize(.small)
             Text(archive.lastPathComponent).font(TypeScale.display).multilineTextAlignment(.center)
-            Text(model.openingArchiveMessage)
+            Text(message)
                 .font(TypeScale.label).foregroundStyle(.secondary)
         }
         .padding(Space.xxxl)

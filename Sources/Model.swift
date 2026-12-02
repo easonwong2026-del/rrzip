@@ -303,7 +303,15 @@ final class ArchiveModel {
         guard let admission = AppInstaller.Admission(label: frame.archive.lastPathComponent) else { return }
         let password = passwords[frame.archive.path]
         let shouldTrashSource = trashSource && canTrashInstallSource
+        let previousStatus = status
+        let installingStatus: String
+        switch installation.content {
+        case .dmg(_, .singleApp(let app)): installingStatus = "正在安装「\(app.displayName)」…"
+        case .zip(let app): installingStatus = "正在安装「\(app.displayName)」…"
+        default: installingStatus = "正在安装…"
+        }
         activeInstallation = installation
+        if job == nil, openingArchive == nil { status = installingStatus }
         Task {
             let message = await installation.install(password: password, expectedIdentity: frame.expectedIdentity,
                                                      options: options, admission: admission, trashSource: shouldTrashSource,
@@ -316,10 +324,14 @@ final class ArchiveModel {
                 unlocked.remove(frame.archive.path)
             }
             if !windowClosed, self.installation === installation {
+                // 同一帧也可能已开始读取别的归档，或由队列任务接管状态栏。
                 if let result = installation.result {
-                    status = result.sourceTrashed ? "\(result.summary) · 源归档已移至废纸篓" : result.summary
+                    if status == installingStatus {
+                        status = result.sourceTrashed ? "\(result.summary) · 源归档已移至废纸篓" : result.summary
+                    }
                     if result.sourceTrashed { selection = []; searchText = "" }
                 } else {
+                    if status == installingStatus { status = previousStatus }
                     installation.calculateAppSizes(using: dmgDirectorySize)
                 }
                 if let message { notice = message }
@@ -752,15 +764,17 @@ final class ArchiveModel {
 
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
-    private enum OpeningPhase { case reading, detaching, mounting }
+    private enum OpeningPhase { case reading, detaching, mounting, waitingPassword }
     private var openingPhase: OpeningPhase?
     private(set) var openingArchive: URL?
     var isOpeningDiskImage: Bool { openingPhase == .detaching || openingPhase == .mounting }
-    var openingArchiveMessage: String {
+    var openingArchiveMessage: String? {
         switch openingPhase {
         case .detaching: return "正在卸载上一个映像…"
         case .mounting: return "正在挂载磁盘映像…"
-        case .reading, nil: return "正在读取归档…"
+        case .waitingPassword: return "等待输入密码…"
+        case .reading: return "正在读取归档…"
+        case nil: return nil
         }
     }
     var rootArchive: URL? { openingArchive ?? trail.first?.archive }
@@ -902,9 +916,11 @@ final class ArchiveModel {
                 break
             } catch ArchiveError.needsPassword {
                 guard generation == loadGeneration, !Task.isCancelled else { return }
+                if openingArchive != nil { openingPhase = .waitingPassword }
                 let typed = await askPassword(for: url, wrong: passphrase != nil)
                 guard generation == loadGeneration, !Task.isCancelled else { return }
                 guard let typed else { return finishLocked() }
+                if openingArchive != nil { openingPhase = nativeDMG ? .mounting : .reading }
                 passphrase = typed
             } catch DMGError.hasLicenseAgreement {
                 listing = ([], .libarchive)

@@ -326,18 +326,21 @@ private func testFinderRevealPaths() {
 
 private func testFinderRevealResults() {
     print("访达 · 复用脚本结果解析")
-    expect(FinderReveal.parseReuseResult(status: 0, stdout: " reused\n", stderr: "") == .reused,
+    expect(FinderReveal.parseReuseResult(.success(" reused\n")) == .reused,
            "识别成功复用，容许输出首尾空白")
-    expect(FinderReveal.parseReuseResult(status: 0, stdout: "not_found\n", stderr: "") == .notFound,
+    expect(FinderReveal.parseReuseResult(.success("not_found\n")) == .notFound,
            "识别没有匹配窗口")
-    expect(FinderReveal.parseReuseResult(status: 1, stdout: "", stderr: "execution error: (-1743)") == .permissionDenied,
-           "按 Apple Events 错误码识别拒绝授权")
-    expect(FinderReveal.parseReuseResult(status: 1, stdout: "", stderr: "Not authorized to send Apple events") == .permissionDenied,
+    expect(FinderReveal.parseReuseResult(.failure(number: -1743, message: nil)) == .permissionDenied,
+           "按 AppleScript 错误码识别拒绝授权")
+    expect(FinderReveal.parseReuseResult(.failure(number: nil, message: "execution error: (-1743)")) == .permissionDenied,
+           "从错误消息中回退读取拒绝授权错误码")
+    expect(FinderReveal.parseReuseResult(.failure(number: nil, message: "Not authorized to send Apple events")) == .permissionDenied,
            "按 Apple Events 错误消息识别拒绝授权")
-    expect(FinderReveal.parseReuseResult(status: 1, stdout: "reused", stderr: "execution error") == .failed,
-           "非零退出不视为复用成功")
-    expect(FinderReveal.parseReuseResult(status: 0, stdout: "unexpected", stderr: "") == .failed,
+    expect(FinderReveal.parseReuseResult(.failure(number: -1708, message: "reused")) == .failed,
+           "其它 AppleScript 错误视为失败")
+    expect(FinderReveal.parseReuseResult(.success("unexpected")) == .failed,
            "无法识别的成功输出视为失败")
+    expect(FinderReveal.parseReuseResult(.success(nil)) == .failed, "缺少 AppleScript 输出视为失败")
 }
 
 private enum RevealEvent: Equatable {
