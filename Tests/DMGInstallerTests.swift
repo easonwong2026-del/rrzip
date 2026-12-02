@@ -265,6 +265,31 @@ private func testDMGContentPlans() {
     }
 }
 
+private func testDMGRelativePathsAndSize() {
+    installerScenario("DMG paths and size") { fixture in
+        let root = try fixture.directory("镜像 根")
+        let nested = root.appendingPathComponent("目录/.Trashes", isDirectory: true)
+        try fixture.fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fixture.fm.createDirectory(at: root.appendingPathComponent(".Trashes"),
+                                       withIntermediateDirectories: true)
+        let unicodeName = "\u{0301} 百分号 %.txt"
+        try Data(repeating: 1, count: 3).write(to: root.appendingPathComponent(unicodeName))
+        try Data(repeating: 1, count: 5).write(to: nested.appendingPathComponent("内容.txt"))
+        try Data(repeating: 1, count: 7).write(to: nested.appendingPathComponent(".DS_Store"))
+        try fixture.fm.createSymbolicLink(atPath: root.appendingPathComponent("链接").path,
+                                         withDestinationPath: "目录/.Trashes")
+        let alias = fixture.root.appendingPathComponent("alias")
+        try fixture.fm.createSymbolicLink(atPath: alias.path, withDestinationPath: root.path)
+        let entries = try DMGSession.listEntries(in: URL(fileURLWithPath: alias.path + "/./", isDirectory: true))
+        let paths = ["目录/", "目录/.Trashes/", "目录/.Trashes/内容.txt", unicodeName, "链接"].sorted()
+        expect(entries.map { Data($0.path.utf8) } == paths.map { Data($0.utf8) },
+               "规范化卷路径后逐字节保留相对路径、排序和过滤规则", "\(entries.map(\.path))")
+        expect(entries.first { $0.path == "链接" }?.symlinkTarget == "目录/.Trashes", "目录软链保留原目标")
+        let size = try DMGSession.directorySize(at: root)
+        expect(size == 8, "应用大小跳过 .DS_Store 且不跟随目录软链")
+    }
+}
+
 private func testEncryptedDMG() {
     installerScenario("Encrypted DMG") { fixture in
         let plain = try fixture.directory("source")
@@ -289,6 +314,9 @@ private func testEncryptedDMG() {
         var commands: [String] = []
         let mounted = try DMGSession.mount(image, password: password) { arguments, input in
             commands.append(arguments[0])
+            if arguments.first == "attach" {
+                expect(arguments.contains("-noverify"), "挂载跳过全量校验")
+            }
             expect(arguments.contains("-stdinpass") && !arguments.contains { $0.contains(password) },
                    "\(arguments[0]) 参数包含 -stdinpass，密码只走管道")
             expect(input == Data((password + "\0").utf8), "\(arguments[0]) 的标准输入以 NUL 结束")
@@ -550,6 +578,7 @@ func runDMGInstallerTests() {
     print("DMG 挂载与应用安装")
     testDMGPlists()
     testDMGContentPlans()
+    testDMGRelativePathsAndSize()
     testEncryptedDMG()
     testSingleAppZip()
     testInstallVersionAndGuards()

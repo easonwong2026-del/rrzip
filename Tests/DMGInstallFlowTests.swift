@@ -5,6 +5,27 @@ import Foundation
 import os
 
 @MainActor
+private final class PausedDMGWork {
+    private(set) var started: Set<String> = []
+    private(set) var cancelled: Set<String> = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+
+    func pause(_ name: String) async {
+        started.insert(name)
+        if !released { await withCheckedContinuation { waiting.append($0) } }
+        if Task.isCancelled { cancelled.insert(name) }
+    }
+
+    func release() {
+        released = true
+        let readers = waiting
+        waiting.removeAll()
+        for reader in readers { reader.resume() }
+    }
+}
+
+@MainActor
 private func installFlowScenario(_ name: String, _ body: (InstallerFixture, ArchiveModel) throws -> Void) {
     let root = fixtures.appendingPathComponent("install-flow-" + name, isDirectory: true)
     let model = ArchiveModel()
@@ -40,20 +61,70 @@ private func testNativeDiskImageBrowsing() {
         try data.write(to: folder.appendingPathComponent("说明.txt"))
         let external = source.appendingPathComponent("External")
         try fixture.fm.createSymbolicLink(atPath: external.path, withDestinationPath: "/Applications")
+        let unsafe = source.appendingPathComponent("Unsafe", isDirectory: true)
+        try fixture.fm.createDirectory(at: unsafe, withIntermediateDirectories: true)
+        try fixture.fm.createSymbolicLink(at: unsafe.appendingPathComponent("External"), withDestinationURL: external)
         let image = try fixture.image("single-apfs", from: source, fs: "APFS")
+        let listings = OSAllocatedUnfairLock(initialState: 0)
+        model.listDMGEntries = { root in
+            listings.withLock { $0 += 1 }
+            return try DMGSession.listEntries(in: root)
+        }
         guard openInstallArchive(image, in: model),
-              case let .dmg(volume, .singleApp(app))? = model.installation?.content else {
+              let flow = model.installation, case let .dmg(volume, .singleApp(app)) = flow.content,
+              let initialFrame = model.current else {
             return expect(false, "APFS 镜像进入单应用流程")
         }
         expect(model.showsDMGInstallCard && !model.canBrowseArchive, "单应用 DMG 默认展示居中安装卡")
-        expect(app.displayName == "测试 Example" && app.shortVersion == "2.3" && (app.size ?? 0) > 0,
-               "单应用卡片拿到真实名称、版本和体积")
+        expect(!initialFrame.entriesLoaded && initialFrame.entries.isEmpty && listings.withLock { $0 } == 0,
+               "单应用卡片先于完整列表就绪")
+        expect(app.displayName == "测试 Example" && app.shortVersion == "2.3" && app.size == nil,
+               "单应用卡片先展示名称和版本")
+        expect(model.status == "已就绪 · single-apfs.dmg", "安装卡状态栏显示就绪")
+        expect(waitUntil { (flow.size(for: app) ?? 0) > 0 }, "单应用卡片后台回填体积")
+        expect(listings.withLock { $0 } == 0, "计算应用大小无需列出镜像内容")
         expect(DMGMountRegistry.shared.count == 1, "窗口持有一个挂载")
+        expect(model.visibleEntries.isEmpty && model.folderTree.isEmpty, "安装卡片期间索引可缓存空列表")
+        if let payloadSource = model.makePayloadSource() {
+            let entry = ArchiveEntry(path: "Unsafe/", size: 0, modified: "", mode: "d")
+            var exportRejected = false
+            Task {
+                let payload = await model.heldPayloadURL(for: entry, source: payloadSource)
+                if let url = payload.url { model.releaseHeldPayload(url, source: payloadSource) }
+                exportRejected = payload.failure == .extractionFailed
+            }
+            expect(waitUntil { exportRejected }, "列表尚未加载时，目录导出仍检查指向卷外的软链")
+        } else {
+            expect(false, "安装卡片保留镜像的导出来源")
+        }
         model.browseDiskImage()
-        expect(model.canBrowseArchive && model.installation?.canReturnToCard == true, "切换到浏览列表并可返回卡片")
+        expect(model.isLoadingDMGEntries && model.showsDMGInstallCard, "浏览时保留卡片并显示加载状态")
+        model.browseDiskImage()
+        expect(waitUntil { model.canBrowseArchive && model.installation?.canReturnToCard == true },
+               "切换到浏览列表并可返回卡片")
+        expect(model.current?.entriesLoaded == true && model.current?.id != initialFrame.id && model.installation === flow,
+               "列表更新换用新帧 ID 并保留安装流程")
+        expect(model.folderTree.contains { $0.path == "Docs/" } && volume.isAvailable && DMGMountRegistry.shared.count == 1,
+               "刷新目录索引并保持原卷挂载")
+        expect(!model.isLoadingDMGEntries && model.status == "\(model.visibleEntries.count) 个项目 · single-apfs.dmg",
+               "列表完成后状态栏显示当前层的项目数")
+        let browsedID = model.current?.id
+        let work = PausedDMGWork()
+        defer { work.release() }
+        model.submitJob(title: "正在解压", detail: image.lastPathComponent) { _ in
+            model.status = "正在解压…"
+            await work.pause("解压")
+            return .succeeded
+        }
+        expect(waitUntil { work.started.contains("解压") }, "返回卡片前解压任务已开始")
         model.returnToInstallCard()
         expect(model.showsDMGInstallCard, "从浏览列表返回安装卡")
+        expect(model.status == "正在解压…", "返回安装卡片保留正在运行的任务状态")
+        work.release()
+        expect(waitUntil { model.pendingJobCount == 0 }, "解压任务正常收尾")
         model.browseDiskImage()
+        expect(model.canBrowseArchive && model.current?.id == browsedID && listings.withLock { $0 } == 1,
+               "返回卡片后二次浏览立即复用列表，重复点击也只扫描一次")
         guard let docs = model.visibleEntries.first(where: { $0.path == "Docs/" }) else {
             return expect(false, "APFS 列表包含标准目录路径")
         }
@@ -111,6 +182,11 @@ private func testNativeDiskImageBrowsing() {
 @MainActor
 private func testImagePresentationPlans() {
     installFlowScenario("多应用、安装包和纯数据") { fixture, model in
+        let listings = OSAllocatedUnfairLock(initialState: 0)
+        model.listDMGEntries = { root in
+            listings.withLock { $0 += 1 }
+            return try DMGSession.listEntries(in: root)
+        }
         let multiple = try fixture.directory("multiple")
         _ = try fixture.app("Alpha.app", in: multiple)
         _ = try fixture.app("Beta.app", in: multiple)
@@ -119,6 +195,10 @@ private func testImagePresentationPlans() {
             return expect(false, "真实多应用 DMG 进入多选安装卡")
         }
         expect(flow.showsCard && candidates.map(\.name) == ["Alpha.app", "Beta.app"], "多应用卡列出全部候选")
+        expect(model.current?.entriesLoaded == false && listings.withLock { $0 } == 0,
+               "多应用卡片先于完整列表就绪")
+        expect(waitUntil { candidates.allSatisfy { (flow.size(for: $0) ?? 0) > 0 } },
+               "多应用卡片逐一回填体积")
         expect(flow.selectedApps == Set(candidates.map(\.id)), "多应用默认全选")
         flow.select(candidates[0], false)
         expect(flow.selectedApps == [candidates[1].id], "多应用可取消勾选")
@@ -132,6 +212,8 @@ private func testImagePresentationPlans() {
         }
         expect(model.showsDMGInstallCard && urls.map(\.lastPathComponent) == ["Alpha.pkg", "Beta.mpkg"],
                "安装程序卡显示每个安装包")
+        expect(model.current?.entriesLoaded == false && listings.withLock { $0 } == 0
+               && model.installation?.appSizes.isEmpty == true, "安装程序卡片无需提前扫描目录")
         var detachCommands: [[String]] = []
         let busy: DMGSession.CommandRunner = { arguments, _ in
             detachCommands.append(arguments)
@@ -151,7 +233,7 @@ private func testImagePresentationPlans() {
         expect(DMGMountRegistry.shared.contains(source: volume.mounted.source)
                && urls.allSatisfy { fixture.fm.fileExists(atPath: $0.path) }, "占用中的安装包与挂载登记保留")
         model.browseDiskImage()
-        expect(model.canBrowseArchive && volume.isAvailable, "浏览安装包镜像时仍可读取安装程序")
+        expect(waitUntil { model.canBrowseArchive && volume.isAvailable }, "浏览安装包镜像时仍可读取安装程序")
         expect(waitUntil { DMGMountRegistry.shared.count == 1 }, "打开另一镜像释放前一挂载")
         model.returnHome()
         expect(model.current == nil && model.rootArchive == nil, "返回首页撤下窗口帧")
@@ -165,6 +247,8 @@ private func testImagePresentationPlans() {
         guard openInstallArchive(disk, in: model) else { return }
         expect(model.canBrowseArchive && !model.showsDMGInstallCard && model.installation?.canReturnToCard == false,
                "纯数据 DMG 直接浏览且无返回卡片入口")
+        expect(model.current?.entriesLoaded == true && listings.withLock { $0 } == 2,
+               "纯数据 DMG 提交帧之前完成扫描")
         expect(model.visibleEntries.contains { $0.path == "File.txt" }, "纯数据镜像内容可见")
         if let frame = model.current {
             let destination = try fixture.directory("extract-all")
@@ -187,6 +271,7 @@ private func testImagePresentationPlans() {
         guard openInstallArchive(disk, in: model) else { return }
         if case .license? = model.installation?.content {
             expect(model.showsDMGInstallCard && model.errorMessage == nil, "EULA 用居中回退卡，无通用错误")
+            expect(model.status == "需要阅读许可协议 · \(disk.lastPathComponent)", "EULA 卡状态栏显示许可提示")
         } else {
             expect(false, "许可协议挂载错误转入 EULA 回退态")
         }
@@ -214,10 +299,135 @@ private func testLateMountAfterClose() {
         }
         model.openInSession(image)
         expect(waitUntil { DMGMountRegistry.shared.count == 1 }, "读帧提交前已挂载")
+        expect(model.openingArchive == image && model.current == nil && model.isLoading && model.isOpeningDiskImage,
+               "加载期间记录 DMG 文件名和挂载状态供窗口显示")
         model.closeWindow()
         finishMount.signal()
         expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "过期挂载回执仍卸载原设备")
         expect(model.current == nil && model.windowClosed, "过期挂载结果不覆盖已关闭窗口")
+    }
+}
+
+@MainActor
+private func testLazyImageExtraction() {
+    installFlowScenario("未浏览的镜像提取") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source)
+        let data = Data("镜像文件".utf8)
+        try data.write(to: source.appendingPathComponent("Read Me.txt"))
+        let image = try fixture.image("deferred", from: source)
+        let pending = fixture.root.appendingPathComponent("pending-extraction.json")
+        model.pendingExtractionURL = pending
+        PendingExtraction.write(archives: [image], mode: .newFolder, to: pending)
+
+        guard openInstallArchive(image, in: model), let frame = model.current else { return }
+        let all = fixture.root.appendingPathComponent("deferred")
+        expect(model.showsDMGInstallCard && !frame.entriesLoaded, "访达待解压保留安装卡片的延迟列表")
+        expect(PendingExtraction.read(from: pending) == nil, "访达待解压已受理")
+        expect((try? Data(contentsOf: all.appendingPathComponent("Read Me.txt"))) == data
+               && fixture.fm.fileExists(atPath: all.appendingPathComponent("Example.app/Contents/MacOS/demo").path),
+               "未浏览的镜像也能补齐条目并整包解压")
+
+        let selected = try fixture.directory("selected")
+        model.extract(entries: ["Read Me.txt"], from: frame, to: selected)
+        expect(waitUntil { model.pendingJobCount == 0 }, "未浏览镜像的指定路径解压完成")
+        expect((try? Data(contentsOf: selected.appendingPathComponent("Read Me.txt"))) == data
+               && !fixture.fm.fileExists(atPath: selected.appendingPathComponent("Example.app").path),
+               "按路径解压只复制选定的条目")
+    }
+}
+
+@MainActor
+private func testLazyBrowseFailure() {
+    installFlowScenario("镜像列表加载失败与重试") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source)
+        let image = try fixture.image("retry-browser", from: source)
+        guard openInstallArchive(image, in: model), let flow = model.installation else { return }
+        model.listDMGEntries = { _ in throw ArchiveError.tool("无法读取测试目录") }
+        model.browseDiskImage()
+        expect(waitUntil { !model.isLoadingDMGEntries && model.errorMessage?.contains("无法读取测试目录") == true },
+               "列目录失败使浏览按钮恢复并显示错误")
+        expect(model.showsDMGInstallCard && model.current?.entriesLoaded == false && flow.volume?.isAvailable == true,
+               "列目录失败保留安装卡片和挂载")
+        model.listDMGEntries = { try DMGSession.listEntries(in: $0) }
+        model.browseDiskImage()
+        expect(waitUntil { model.canBrowseArchive && model.current?.entriesLoaded == true }, "恢复后可重试浏览")
+    }
+}
+
+@MainActor
+private func testCancelLazyImageReads() {
+    installFlowScenario("取消镜像后台读取") { fixture, model in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Example.app", in: source)
+        let image = try fixture.image("cancel-reads", from: source)
+        let destination = try fixture.directory("applications")
+        let basic = fixtures.appendingPathComponent("basic.zip")
+
+        let actions: [(String, () -> Void)] = [
+            ("安装", { model.installCurrentApp(trashSource: false, options: fixture.option(destination)) }),
+            ("切包", { model.openInSession(basic) }),
+            ("重新挂载", { model.openInSession(image) }),
+            ("退休流程", { model.installation?.retire() }),
+            ("回首页", { model.returnHome() }),
+            ("关窗", { model.closeWindow() })
+        ]
+        for (action, perform) in actions {
+            let reads = PausedDMGWork()
+            defer {
+                reads.release()
+                model.testingBeforeListing = nil
+            }
+            model.listDMGEntries = { root in
+                await reads.pause("列表")
+                return try DMGSession.listEntries(in: root)
+            }
+            model.dmgDirectorySize = { app in
+                await reads.pause("体积")
+                return try DMGSession.directorySize(at: app)
+            }
+            guard openInstallArchive(image, in: model),
+                  let flow = model.installation, let volume = flow.volume else { return }
+            model.browseDiskImage()
+            let readersStarted = waitUntil(30) { reads.started == ["列表", "体积"] }
+            expect(readersStarted, "\(action)前两个后台读取均已开始")
+            guard readersStarted else { return }
+            model.dmgDirectorySize = { try DMGSession.directorySize(at: $0) }
+            var mountingMessage: String?
+            if action == "重新挂载" {
+                model.testingBeforeListing = { [weak model] in mountingMessage = model?.openingArchiveMessage }
+            }
+            perform()
+            switch action {
+            case "安装":
+                expect(waitUntil(30) { flow.isInstalling }, "后台读取暂停时仍可开始安装")
+            case "切包":
+                expect(waitUntil(30) { model.current?.archive == basic && !model.isLoading }, "后台读取暂停时仍可切包")
+            default:
+                expect(!volume.isAvailable, "\(action)后旧卷不接新读取")
+            }
+            expect(!model.isLoadingDMGEntries && fixture.fm.fileExists(atPath: volume.mounted.mountPoint.path),
+                   "\(action)取消浏览反馈，旧卷仍等待读取结束")
+            if action == "重新挂载" {
+                expect(model.openingArchiveMessage == "正在卸载上一个映像…", "重开时先显示旧卷卸载提示")
+            }
+            reads.release()
+            expect(waitUntil(30) { reads.cancelled == ["列表", "体积"] },
+                   "\(action)取消列表与体积的后台任务")
+            expect(waitUntil(30) { !fixture.fm.fileExists(atPath: volume.mounted.mountPoint.path) },
+                   "\(action)之后旧挂载正常卸载")
+
+            if action == "安装" {
+                expect(waitUntil(30) { flow.result != nil && model.activeInstallation == nil }, "卸载后安装能完成")
+            } else if action == "重新挂载" {
+                expect(waitUntil(30) { model.installation?.volume?.isAvailable == true && model.installation !== flow },
+                       "旧卷卸载后同一映像可重新打开")
+                expect(mountingMessage == "正在挂载磁盘映像…", "旧卷卸载后切换到挂载提示")
+                model.returnHome()
+                expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "重新打开的卷也正常卸载")
+            }
+        }
     }
 }
 
@@ -232,6 +442,7 @@ private func testEncryptedImagePrompt() {
         expect(waitUntil { model.passwordRequest?.archive == image }, "真实加密镜像复用密码请求")
         model.submitPassword(nil)
         expect(waitUntil { !model.isLoading && model.passwordRequest == nil }, "取消密钥请求结束加载")
+        expect(model.openingArchive == nil && !model.isOpeningDiskImage, "取消密钥请求清理打开归档的加载态")
         expect(model.current == nil && DMGMountRegistry.shared.count == 0, "取消解锁保持未打开态")
         model.openInSession(image)
         expect(waitUntil { model.passwordRequest != nil }, "可重新打开加密镜像")
@@ -353,7 +564,7 @@ private func testReopenFinishedDMG() {
         expect(reopened.installation !== initialFlow && reopened.installation?.phase == .ready,
                "重新打开提供可再次安装的卡片")
         reopened.browseDiskImage()
-        expect(reopened.canBrowseArchive, "重新打开的镜像可以浏览")
+        expect(waitUntil { reopened.canBrowseArchive }, "重新打开的镜像可以浏览")
         reopened.returnToInstallCard()
         reopened.installCurrentApp(trashSource: false, options: fixture.option(destination))
         expect(waitUntil { reopened.activeInstallation == nil && reopened.installation?.result != nil },
@@ -489,6 +700,9 @@ func runDMGInstallFlowTests() {
         testNativeDiskImageBrowsing()
         testImagePresentationPlans()
         testLateMountAfterClose()
+        testLazyImageExtraction()
+        testLazyBrowseFailure()
+        testCancelLazyImageReads()
         testEncryptedImagePrompt()
         testInstallVersionLabels()
         testDMGInstallTransitions()

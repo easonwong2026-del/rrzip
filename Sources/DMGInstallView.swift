@@ -65,7 +65,8 @@ struct DMGInstallView: View {
             installFileIcon(app.sourceURL, side: Metrics.installHeroIcon)
             Text(app.displayName).font(TypeScale.display).multilineTextAlignment(.center)
             let relation = versionRelation(app)
-            let detail = [versionLabel(app), app.size.map(ByteFormatter.string)].compactMap { $0 }.joined(separator: " · ")
+            let detail = [versionLabel(app), flow.size(for: app).map(ByteFormatter.string)]
+                .compactMap { $0 }.joined(separator: " · ")
             if !detail.isEmpty { Text(detail).font(TypeScale.label).foregroundStyle(.secondary) }
             if let comparison = relation.installDetail {
                 Text(comparison).font(TypeScale.bodySmall).foregroundStyle(.secondary)
@@ -114,9 +115,16 @@ struct DMGInstallView: View {
         }
     }
 
-    private var browseButton: some View {
-        Button("浏览镜像内容") { model.browseDiskImage() }
-            .buttonStyle(.borderless)
+    @ViewBuilder private var browseButton: some View {
+        if model.isLoadingDMGEntries {
+            HStack(spacing: Space.s) {
+                ProgressView().controlSize(.small)
+                Text("正在读取镜像内容…")
+            }
+        } else {
+            Button("浏览镜像内容") { model.browseDiskImage() }
+                .buttonStyle(.borderless)
+        }
     }
 
     private func installButton(_ title: String) -> some View {
@@ -151,9 +159,9 @@ struct DMGInstallView: View {
     }
 
     private func rowDetail(_ app: AppBundleCandidate) -> String {
-        if flow.isInstalled(app) { return "已安装" }
-        if let detail = versionRelation(app).installDetail { return detail }
-        return ["未安装", versionLabel(app)].compactMap { $0 }.joined(separator: " · ")
+        let status = flow.isInstalled(app) ? "已安装" : versionRelation(app).installDetail
+        let details = status.map { [$0] } ?? ["未安装", versionLabel(app)].compactMap { $0 }
+        return (details + [flow.size(for: app).map(ByteFormatter.string)].compactMap { $0 }).joined(separator: " · ")
     }
 }
 

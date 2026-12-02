@@ -162,7 +162,7 @@ enum DMGSession {
             var keepRoot = false
             defer { if !keepRoot { _ = rmdir(root.path) } }
             // 保留 attach 的完整回执再响应取消，否则可能无法找到要卸载的设备。
-            let result = try run(["attach", "-nobrowse", "-readonly", "-noautoopen", "-plist",
+            let result = try run(["attach", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-plist",
                                   "-mountroot", root.path, "-stdinpass", source.path], passwordData(passphrase))
             let mounted: MountedDMG
             do {
@@ -248,10 +248,14 @@ enum DMGSession {
         point.path != root.path && (try? ArchivePathGuard.validateContained(point, within: root)) != nil
     }
 
-    static func listEntries(in mountPoint: URL) throws -> [ArchiveEntry] {
+    static func listEntries(in mountPoint: URL, jobID: UUID? = nil) throws -> [ArchiveEntry] {
+        try checkReadCancellation(jobID)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey,
                                          .contentModificationDateKey]
         let root = mountPoint.resolvingSymlinksInPath()
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let prefixLength = prefix.utf8.count
         var readError: Error?
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
                                                          errorHandler: { _, error in
@@ -267,16 +271,20 @@ enum DMGSession {
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         var entries: [ArchiveEntry] = []
         for case let file as URL in files {
+            try checkReadCancellation(jobID)
             let name = file.lastPathComponent
-            let path = file.pathComponents.suffix(files.level).joined(separator: "/")
             let values = try file.resourceValues(forKeys: keys)
             if name == ".DS_Store" || (files.level == 1 && volumeMetadata.contains(name)) {
                 if values.isDirectory == true { files.skipDescendants() }
                 continue
             }
+            let filePath = file.path
+            let path = filePath.utf8.starts(with: prefix.utf8)
+                ? String(decoding: filePath.utf8.dropFirst(prefixLength), as: UTF8.self)
+                : file.pathComponents.suffix(files.level).joined(separator: "/")
             let isLink = values.isSymbolicLink == true
             let isDirectory = !isLink && values.isDirectory == true
-            let target = isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: file.path) : nil
+            let target = isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: filePath) : nil
             let modified = values.contentModificationDate
             entries.append(ArchiveEntry(path: isDirectory ? path + "/" : path,
                                         size: isDirectory ? 0 : Int64(values.fileSize ?? 0),
@@ -285,7 +293,44 @@ enum DMGSession {
                                         modifiedDate: modified, symlinkTarget: target))
         }
         if let readError { throw readError }
-        return entries.sorted { $0.path < $1.path }
+        try checkReadCancellation(jobID)
+        entries.sort { $0.path < $1.path }
+        try checkReadCancellation(jobID)
+        return entries
+    }
+
+    // 安装卡片展示用的估算体积：不跟随软链，硬链接按文件条目计。
+    static func directorySize(at directory: URL) throws -> Int64 {
+        try checkReadCancellation(nil)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var readError: Error?
+        guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys),
+                                                         errorHandler: { _, error in
+                                                             readError = error
+                                                             return false
+                                                         }) else {
+            throw DMGError.mountFailed("无法读取应用程序包")
+        }
+        var size: Int64 = 0
+        for case let file as URL in files {
+            try checkReadCancellation(nil)
+            if file.lastPathComponent == ".DS_Store" {
+                files.skipDescendants()
+                continue
+            }
+            let values = try file.resourceValues(forKeys: keys)
+            if values.isSymbolicLink != true, values.isRegularFile == true {
+                size += min(max(0, Int64(values.fileSize ?? 0)), Int64.max - size)
+            }
+        }
+        if let readError { throw readError }
+        try checkReadCancellation(nil)
+        return size
+    }
+
+    private static func checkReadCancellation(_ jobID: UUID?) throws {
+        if Task.isCancelled { throw ArchiveError.cancelled }
+        try TaskRegistry.checkCancellation(jobID)
     }
 
     private static func imageInfo(_ path: String, password: String?,
