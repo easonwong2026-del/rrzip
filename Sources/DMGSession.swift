@@ -145,10 +145,13 @@ enum DMGSession {
     fileprivate enum Backend { case diskutil, hdiutil }
     private struct RetryWithHdiutil: Error {}
 
-    static let supportsDiskutilImage = detectDiskutilImage(run: runTool)
+    static let supportsDiskutilImage = detectDiskutilImage(
+        macOSMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion, run: runTool)
 
-    static func detectDiskutilImage(run: ToolRunner) -> Bool {
-        guard let result = try? run(diskutil, ["image", "attach", "--help"], nil), result.status == 0 else {
+    static func detectDiskutilImage(macOSMajorVersion: Int, run: ToolRunner) -> Bool {
+        // macOS 15 可能列出新命令的选项，但旧版挂载行为仍走 hdiutil。
+        guard macOSMajorVersion >= 26,
+              let result = try? run(diskutil, ["image", "attach", "--help"], nil), result.status == 0 else {
             return false
         }
         // 旧版 diskutil 的未知子命令也可能打印帮助。确认我们使用的挂载选项确实存在。

@@ -163,16 +163,21 @@ private func testDiskutilDMGPlists() {
 }
 
 private func testDMGBackendSelection() {
-    expect(DMGSession.detectDiskutilImage { executable, arguments, _ in
-        (Data("--readOnly --nobrowse --mountPoint".utf8), "",
+    let attachHelp = Data("--readOnly --nobrowse --mountPoint".utf8)
+    expect(DMGSession.detectDiskutilImage(macOSMajorVersion: 27) { executable, arguments, _ in
+        (attachHelp, "",
          executable == "/usr/sbin/diskutil" && arguments == ["image", "attach", "--help"] ? 0 : 1)
     }, "按 diskutil 挂载能力选择后端")
-    expect(!DMGSession.detectDiskutilImage { _, _, _ in
+    let oldSystemsUseDiskutil = [14, 15].contains { version in
+        DMGSession.detectDiskutilImage(macOSMajorVersion: version) { _, _, _ in (attachHelp, "", 0) }
+    }
+    expect(!oldSystemsUseDiskutil, "macOS 14/15 即使列出新版挂载选项也使用 hdiutil")
+    expect(!DMGSession.detectDiskutilImage(macOSMajorVersion: 26) { _, _, _ in
         (Data("diskutil [-v] <verb> <options>".utf8), "", 0)
-    }, "旧系统即使返回通用帮助也继续使用 hdiutil")
-    expect(!DMGSession.detectDiskutilImage { _, _, _ in
+    }, "返回通用帮助时继续使用 hdiutil")
+    expect(!DMGSession.detectDiskutilImage(macOSMajorVersion: 26) { _, _, _ in
         (Data(), "did not recognize verb", 1)
-    }, "旧系统拒绝 image 子命令时回退到 hdiutil")
+    }, "拒绝 image 子命令时回退到 hdiutil")
     if #available(macOS 27.0, *) {
         expect(DMGSession.supportsDiskutilImage, "macOS 27 提供 diskutil image")
     } else {
