@@ -52,6 +52,14 @@ struct InstallerFixture {
     func option(_ destination: URL) -> InstallOptions {
         InstallOptions(destinationDirectory: destination, allowAdminAuthorization: false)
     }
+
+    func localize(_ app: URL, as name: String) throws {
+        let resources = app.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+        let locale = Locale.preferredLanguages.first ?? "en"
+        try plist([locale: ["CFBundleDisplayName": name]])
+            .write(to: resources.appendingPathComponent("InfoPlist.loctable"))
+    }
 }
 
 private func plist(_ dictionary: [String: Any]) throws -> Data {
@@ -476,12 +484,109 @@ private func testInstallDrainsBeforeQuit() {
     }
 }
 
+private func testLocalizedDisplayNames() {
+    installerScenario("Localized display names") { fixture in
+        let app = try fixture.app("Lark.app", in: fixture.root)
+        let base = "测试 Lark"
+        let chinese = ["zh-Hans-CN"]
+        let resources = app.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let hans = resources.appendingPathComponent("zh-Hans.lproj", isDirectory: true)
+        let hansStrings = hans.appendingPathComponent("InfoPlist.strings")
+        try fixture.fm.createDirectory(at: hans, withIntermediateDirectories: true)
+        try Data(#""CFBundleDisplayName" = "飞书"; "CFBundleName" = "备用名称";"#.utf8).write(to: hansStrings)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == "飞书",
+               "简体中文优先读取文本 InfoPlist.strings 的 CFBundleDisplayName")
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: ["en-US"]) == base,
+               "英文未匹配时使用 Info.plist 名称")
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: ["zh-Hant-TW"]) == base,
+               "繁体中文未匹配时使用 Info.plist 名称")
+        expect(AppInstaller.localizedDisplayName(at: app, info: [:], preferredLanguages: ["fr"]) == "Lark",
+               "无匹配本地化与 Info.plist 名称时回退到文件名")
+        expect(AppInstaller.localizedDisplayName(at: app, info: ["CFBundleDisplayName": "", "CFBundleName": "Lark Base"],
+                                                 preferredLanguages: ["fr"]) == "Lark Base",
+               "空的 Info.plist 显示名回退到 CFBundleName")
+
+        let loctable = resources.appendingPathComponent("InfoPlist.loctable")
+        try PropertyListSerialization.data(fromPropertyList: ["zh-Hans": ["CFBundleDisplayName": "飞书工作台"],
+                                                               "en": ["CFBundleName": "Lark English"]],
+                                           format: .binary, options: 0).write(to: loctable)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == "飞书工作台",
+               "本地化表同语言名称优先于 InfoPlist.strings")
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: ["en-GB"]) == "Lark English",
+               "使用仅在 InfoPlist.loctable 中出现的语言")
+        try plist(["zh-Hans": ["CFBundleDisplayName": ""]]).write(to: loctable)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == "飞书",
+               "本地化表缺少名称时继续读取同语言的 InfoPlist.strings")
+
+        try fixture.fm.removeItem(at: loctable)
+        try fixture.fm.removeItem(at: hans)
+        let region = resources.appendingPathComponent("zh_CN.lproj", isDirectory: true)
+        let regionStrings = region.appendingPathComponent("InfoPlist.strings")
+        try fixture.fm.createDirectory(at: region, withIntermediateDirectories: true)
+        let binary = try PropertyListSerialization.data(fromPropertyList: ["CFBundleDisplayName": "", "CFBundleName": "飞书"],
+                                                         format: .binary, options: 0)
+        try binary.write(to: regionStrings)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == "飞书",
+               "兼容 zh_CN 和二进制 InfoPlist.strings，显示名为空时使用 CFBundleName")
+
+        let outside = try fixture.directory("outside")
+        let outsideStrings = outside.appendingPathComponent("InfoPlist.strings")
+        try binary.write(to: outsideStrings)
+        try fixture.fm.removeItem(at: regionStrings)
+        try fixture.fm.createSymbolicLink(at: regionStrings, withDestinationURL: outsideStrings)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == base,
+               "拒绝包外的 InfoPlist.strings 软链")
+        try fixture.fm.removeItem(at: region)
+        try fixture.fm.createSymbolicLink(at: region, withDestinationURL: outside)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == base,
+               "拒绝包外的 .lproj 软链")
+        let outsideTable = outside.appendingPathComponent("InfoPlist.loctable")
+        try plist(["zh-Hans": ["CFBundleDisplayName": "包外名称"]]).write(to: outsideTable)
+        try fixture.fm.createSymbolicLink(at: loctable, withDestinationURL: outsideTable)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == base,
+               "拒绝包外的 InfoPlist.loctable 软链")
+        try fixture.fm.removeItem(at: resources)
+        try fixture.fm.createSymbolicLink(at: resources, withDestinationURL: outside)
+        expect(AppInstaller.localizedDisplayName(at: app, preferredLanguages: chinese) == base,
+               "拒绝包外的 Resources 软链")
+    }
+}
+
+private func testAppleScriptExecution() {
+    MainActor.assumeIsolated {
+        let source = """
+        on run argv
+            set shellOutput to do shell script (item 1 of argv)
+            return shellOutput & (item 2 of argv)
+        end run
+        """
+        let payload = #"含 "双引号"、'单引号' 与 空格 \"#
+        var reply: AppInstaller.AuthorizedExecutionResult?
+        var failure: AppInstaller.AuthorizedExecutionResult?
+        Task {
+            (reply, failure) = await Task.detached {
+                (AppInstaller.executeAppleScript(source: source, arguments: ["printf '%s' '中文 '", payload]),
+                 AppInstaller.executeAppleScript(source: source, arguments: ["exit 42", payload]))
+            }.value
+        }
+        expect(waitUntil { failure != nil }, "后台线程完成真实 AppleScript 执行")
+        expect(reply == .success("中文 " + payload), "真实 Apple Event 保留引号、空格和中文参数")
+        if case let .failure(number, message) = failure {
+            expect(number == 42 && message?.isEmpty == false, "从真实 AppleScript 错误字典读取退出码 42 和消息")
+        } else {
+            expect(false, "真实 AppleScript 返回非零退出码")
+        }
+    }
+}
+
 private func testAuthorizedInstall() {
     installerScenario("Authorization") { fixture in
         let source = try fixture.directory("source")
         let directory = try fixture.directory("dest ' $ \u{60}")
         let name = "Example 中文 [test] ' $ \u{60}.app"
         let app = try fixture.app(name, in: source, version: "2.0")
+        let displayName = "飞书 \"工作台\""
+        try fixture.localize(app, as: displayName)
         let target = try fixture.app(name, in: directory)
         let denied = try fixture.directory("denied")
         try fixture.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: denied.path)
@@ -544,31 +649,63 @@ private func testAuthorizedInstall() {
         }) {
             try AppInstaller.installApp(from: app, options: fixture.option(denied))
         }
-        let displayName = "测试 " + app.deletingPathExtension().lastPathComponent
-        expectInstallerFailure("提权脚本退出码 42 映射为正在运行的应用", {
-            ($0 as? InstallError) == .appIsRunning(name: displayName, bundleID: "test.rrzip.installer")
-        }) {
-            try AppInstaller.installApp(from: app, options: InstallOptions(destinationDirectory: denied),
-                                        authorize: { script in
-                try AppInstaller.runAuthorizedScript(script) { _, _ in
-                    (Data(), "execution error: 该命令退出时状态为非零。 (42)", 1)
-                }
-            }, checkRunning: { _, _ in [] })
+        for (number, message) in [(42, "该命令退出时状态为非零。"), (nil, "execution error (42)")] {
+            expectInstallerFailure("提权脚本退出码 42 映射为正在运行的应用 · \(message)", {
+                ($0 as? InstallError) == .appIsRunning(name: displayName, bundleID: "test.rrzip.installer")
+            }) {
+                try AppInstaller.installApp(from: app, options: InstallOptions(destinationDirectory: denied),
+                                            authorize: { script, prompt in
+                    try AppInstaller.runAuthorizedScript(script, prompt: prompt) { _, _ in
+                        .failure(number: number, message: message)
+                    }
+                }, checkRunning: { _, _ in [] })
+            }
         }
         let escapedSource = try AppInstaller.shellQuote(app.path)
         expectInstallerFailure("系统取消管理员授权的错误映射", {
             ($0 as? InstallError) == .authorizationCancelled
         }) {
             try AppInstaller.installApp(from: app, options: InstallOptions(destinationDirectory: denied),
-                                        authorize: { script in
-                try AppInstaller.runAuthorizedScript(script) { executable, args in
-                    expect(executable == "/usr/bin/osascript" && args[1].contains("with administrator privileges"),
-                           "目录不可写时选择管理员授权")
-                    expect(args.last == script && script.contains(escapedSource),
-                           "shell 脚本通过 AppleScript 参数按原样传入")
-                    return (Data(), "execution error: 用户已取消。 (-128)", 1)
+                                        authorize: { script, prompt in
+                try AppInstaller.runAuthorizedScript(script, prompt: prompt) { source, arguments in
+                    expect(source == """
+                           on run argv
+                               do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges
+                           end run
+                           """, "执行器接收固定 AppleScript 源码")
+                    expect(arguments == [script, prompt] && script.contains(escapedSource),
+                           "shell 脚本和提示通过 AppleScript 参数按原样传入")
+                    expect(prompt == "rrzip 需要管理员权限以安装「\(displayName)」到应用程序。",
+                           "首次安装的提权提示包含应用的本地化名称")
+                    return .failure(number: -128, message: nil)
                 }
-            })
+            }, checkRunning: { _, _ in [] })
+        }
+        try fixture.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: target.path)
+        defer { try? fixture.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path) }
+        expectInstallerFailure("其它提权脚本错误映射为拷贝失败", {
+            ($0 as? InstallError) == .copyFailed("无法发布新版")
+        }) {
+            try AppInstaller.installApp(from: app, options: InstallOptions(destinationDirectory: directory),
+                                        authorize: { script, prompt in
+                expect(prompt == "rrzip 需要管理员权限以更新「\(displayName)」到应用程序。",
+                       "替换应用的提权提示包含应用的本地化名称")
+                try AppInstaller.runAuthorizedScript(script, prompt: prompt) { _, _ in
+                    .failure(number: 1, message: "无法发布新版")
+                }
+            }, checkRunning: { _, _ in [] })
+        }
+        for message in ["用户已取消。 (-128)", "User canceled.", "User cancelled."] {
+            expectInstallerFailure("提权取消按错误消息回退判定 · \(message)", {
+                ($0 as? InstallError) == .authorizationCancelled
+            }) {
+                try AppInstaller.runAuthorizedScript(script, prompt: "") { _, _ in .failure(number: nil, message: message) }
+            }
+        }
+        expectInstallerFailure("缺少 AppleScript 错误详情时给出提示", {
+            ($0 as? InstallError) == .copyFailed("执行管理员授权脚本失败")
+        }) {
+            try AppInstaller.runAuthorizedScript(script, prompt: "") { _, _ in .failure(number: nil, message: nil) }
         }
         expect(FormalWriteLedger.shared.isEmpty, "取消管理员授权后账本归零")
     }
@@ -578,11 +715,13 @@ func runDMGInstallerTests() {
     print("DMG 挂载与应用安装")
     testDMGPlists()
     testDMGContentPlans()
+    testLocalizedDisplayNames()
     testDMGRelativePathsAndSize()
     testEncryptedDMG()
     testSingleAppZip()
     testInstallVersionAndGuards()
     testInstallDrainsBeforeQuit()
+    testAppleScriptExecution()
     testAuthorizedInstall()
     // 模拟进程退出后，注册表永久关闭。
     testNativeDMGInstall()

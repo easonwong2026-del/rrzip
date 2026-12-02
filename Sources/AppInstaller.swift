@@ -2,6 +2,7 @@
 // Copyright (C) 2026 rrzip contributors
 
 import AppKit
+import Carbon
 import Darwin
 import Foundation
 
@@ -186,7 +187,7 @@ enum AppInstaller {
                            options: InstallOptions = .init(), jobID: UUID? = nil,
                            admission: Admission? = nil,
                            beforeTrashingSource: (() -> Void)? = nil,
-                           authorize: (String) throws -> Void = { try runAuthorizedScript($0) },
+                           authorize: (String, String) throws -> Void = { try runAuthorizedScript($0, prompt: $1) },
                            checkRunning: (String?, URL) -> [pid_t] = runningProcessIDs) throws -> URL {
         guard let admitted = admission ?? Admission(label: sourceApp.lastPathComponent) else {
             throw InstallError.rejectedByTermination
@@ -217,8 +218,10 @@ enum AppInstaller {
             } else {
                 guard options.allowAdminAuthorization else { throw InstallError.destinationNotWritable(target.path) }
                 try TaskRegistry.checkCancellation(jobID)
+                let action = targetType == nil ? "安装" : "更新"
+                let prompt = "rrzip 需要管理员权限以\(action)「\(app.displayName)」到应用程序。"
                 do {
-                    try authorize(authorizationScript(source: app.sourceURL, destination: target))
+                    try authorize(authorizationScript(source: app.sourceURL, destination: target), prompt)
                 } catch AuthorizationError.targetRunning {
                     throw runningError
                 }
@@ -290,16 +293,56 @@ enum AppInstaller {
               fm.isExecutableFile(atPath: program.path) else { return nil }
         let name = root.lastPathComponent
         return AppBundleCandidate(id: root.path, name: name,
-                                  displayName: value("CFBundleDisplayName", in: info) ?? value("CFBundleName", in: info)
-                                    ?? root.deletingPathExtension().lastPathComponent,
+                                  displayName: localizedDisplayName(at: root, info: info),
                                   bundleIdentifier: value("CFBundleIdentifier", in: info),
                                   shortVersion: value("CFBundleShortVersionString", in: info),
                                   bundleVersion: value("CFBundleVersion", in: info), sourceURL: root, size: size)
     }
 
+    static func localizedDisplayName(at root: URL, info: [String: Any]? = nil,
+                                     preferredLanguages: [String] = Locale.preferredLanguages) -> String {
+        func displayName(_ info: [String: Any]?) -> String? {
+            value("CFBundleDisplayName", in: info) ?? value("CFBundleName", in: info)
+        }
+
+        let bundleRoot = root.resolvingSymlinksInPath()
+        if let resources = containedURL(root.appendingPathComponent("Contents/Resources"), within: bundleRoot) {
+            let loctable = readPlist(at: resources.appendingPathComponent("InfoPlist.loctable"), within: bundleRoot)?
+                .compactMapValues { $0 as? [String: Any] } ?? [:]
+            let items = (try? fm.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil)) ?? []
+            var folders: [String: URL] = [:]
+            for item in items where item.pathExtension == "lproj" {
+                guard let folder = containedURL(item, within: bundleRoot),
+                      (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                folders[item.deletingPathExtension().lastPathComponent] = folder
+            }
+            // Foundation picks an arbitrary localization on a miss. Use Base to fall back to Info.plist.
+            let available = Set(folders.keys).union(loctable.keys).union(["Base"]).sorted()
+            let preferred = Bundle.preferredLocalizations(from: available, forPreferences: preferredLanguages + ["Base"])
+            for locale in preferred where locale != "Base" {
+                if let name = displayName(loctable[locale]) { return name }
+                if let folder = folders[locale],
+                   let name = displayName(readPlist(at: folder.appendingPathComponent("InfoPlist.strings"),
+                                                    within: bundleRoot)) {
+                    return name
+                }
+            }
+        }
+        return displayName(info ?? bundleInfo(at: root)) ?? root.deletingPathExtension().lastPathComponent
+    }
+
     private static func bundleInfo(at root: URL) -> [String: Any]? {
-        let plist = root.appendingPathComponent("Contents/Info.plist").resolvingSymlinksInPath()
-        guard (try? ArchivePathGuard.validateContained(plist, within: root.resolvingSymlinksInPath())) != nil,
+        readPlist(at: root.appendingPathComponent("Contents/Info.plist"), within: root.resolvingSymlinksInPath())
+    }
+
+    private static func containedURL(_ url: URL, within root: URL) -> URL? {
+        let resolved = url.resolvingSymlinksInPath()
+        guard (try? ArchivePathGuard.validateContained(resolved, within: root)) != nil else { return nil }
+        return resolved
+    }
+
+    private static func readPlist(at url: URL, within root: URL) -> [String: Any]? {
+        guard let plist = containedURL(url, within: root),
               (try? plist.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               let data = try? Data(contentsOf: plist) else { return nil }
         return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
@@ -427,26 +470,50 @@ enum AppInstaller {
         """
     }
 
+    enum AuthorizedExecutionResult: Equatable {
+        case success(String?)
+        case failure(number: Int?, message: String?)
+    }
+
+    static func executeAppleScript(source: String, arguments: [String]) -> AuthorizedExecutionResult {
+        guard let appleScript = NSAppleScript(source: source) else { return .failure(number: nil, message: nil) }
+        let parameters = NSAppleEventDescriptor.list()
+        for (index, argument) in arguments.enumerated() {
+            parameters.insert(NSAppleEventDescriptor(string: argument), at: index + 1)
+        }
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenApplication),
+                                           targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(parameters, forKeyword: AEKeyword(keyDirectObject))
+        var errorInfo: NSDictionary?
+        let reply: NSAppleEventDescriptor? = appleScript.executeAppleEvent(event, error: &errorInfo)
+        guard errorInfo == nil, let reply else {
+            let info = errorInfo as? [String: Any]
+            return .failure(number: info?[NSAppleScript.errorNumber] as? Int,
+                            message: value(NSAppleScript.errorMessage, in: info)
+                                ?? value(NSAppleScript.errorBriefMessage, in: info))
+        }
+        return .success(reply.stringValue)
+    }
+
     static func runAuthorizedScript(
-        _ script: String,
-        run: (String, [String]) throws -> (stdout: Data, message: String, status: Int32) = {
-            try InstallerProcess.run($0, $1)
-        }
+        _ script: String, prompt: String,
+        run: (String, [String]) -> AuthorizedExecutionResult = executeAppleScript
     ) throws {
-        let result = try run("/usr/bin/osascript", ["-e", """
+        let result = run("""
         on run argv
-            do shell script (item 1 of argv) with administrator privileges
+            do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges
         end run
-        """, script])
-        guard result.status == 0 else {
-            if result.status == runningAppExitStatus || result.message.hasSuffix("(\(runningAppExitStatus))") {
-                throw AuthorizationError.targetRunning
-            }
-            if result.message.contains("(-128)") || result.message.localizedCaseInsensitiveContains("user canceled")
-                || result.message.localizedCaseInsensitiveContains("user cancelled") {
-                throw InstallError.authorizationCancelled
-            }
-            throw InstallError.copyFailed(result.message)
+        """, [script, prompt])
+        guard case let .failure(number, detail) = result else { return }
+        if number == Int(runningAppExitStatus) { throw AuthorizationError.targetRunning }
+        if number == userCanceledErr { throw InstallError.authorizationCancelled }
+        let message = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if message.hasSuffix("(\(runningAppExitStatus))") { throw AuthorizationError.targetRunning }
+        if message.contains("(-128)") || message.localizedCaseInsensitiveContains("user canceled")
+            || message.localizedCaseInsensitiveContains("user cancelled") {
+            throw InstallError.authorizationCancelled
         }
+        throw InstallError.copyFailed(message.isEmpty ? "执行管理员授权脚本失败" : message)
     }
 }

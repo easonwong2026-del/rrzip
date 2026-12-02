@@ -474,12 +474,17 @@ private func testInstallVersionLabels() {
 private func testDMGInstallTransitions() {
     installFlowScenario("运行中应用与安装完成") { fixture, model in
         let source = try fixture.directory("source")
-        _ = try fixture.app("Example.app", in: source)
+        let sourceApp = try fixture.app("Lark.app", in: source)
+        try fixture.localize(sourceApp, as: "飞书")
         let image = try fixture.image("install", from: source)
-        guard openInstallArchive(image, in: model), let flow = model.installation, let volume = flow.volume else { return }
+        guard openInstallArchive(image, in: model), let flow = model.installation,
+              case let .dmg(volume, .singleApp(app)) = flow.content else {
+            return expect(false, "本地化应用进入单应用安装卡")
+        }
+        expect(app.displayName == "飞书", "安装卡使用应用的本地化名称")
         let mountPoint = volume.mounted.mountPoint
         let destination = try fixture.directory("applications")
-        let installed = destination.appendingPathComponent("Example.app")
+        let installed = destination.appendingPathComponent("Lark.app")
         let trace = OSAllocatedUnfairLock(initialState: [String]())
         var hooks = ArchiveInstallFlow.Hooks()
         hooks.install = { input, options, admission in
@@ -487,9 +492,9 @@ private func testDMGInstallTransitions() {
                 $0.append("install")
                 return $0.contains("exit")
             }
-            guard stopped else { throw InstallError.appIsRunning(name: "Example", bundleID: "test.rrzip.installer") }
             guard case .app(let candidate) = input else { throw InstallError.invalidAppBundle(input.name) }
-            return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission)
+            return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission,
+                                               checkRunning: { _, _ in stopped ? [] : [12345] })
         }
         hooks.exitApp = { _, _ in
             trace.withLock { $0.append("unexpected-exit") }
@@ -501,7 +506,8 @@ private func testDMGInstallTransitions() {
             try FileManager.default.removeItem(at: source)
         }
         model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
-        expect(waitUntil { flow.runningAppName == "Example" }, "运行中应用显示退出确认")
+        expect(waitUntil { flow.runningAppName == "飞书" }, "运行中应用的退出确认使用本地化名称")
+        expect(flow.phase == .installing(name: "飞书", completed: 0, total: 1), "安装中使用应用的本地化名称")
         expect(flow.isInstalling && model.formalWrites.appInstalls == 1, "确认期间安装保持进行态且计入收尾")
         flow.answerRunningApp(false)
         expect(waitUntil { model.activeInstallation == nil }, "取消确认结束当次安装")
@@ -512,7 +518,7 @@ private func testDMGInstallTransitions() {
         hooks.exitApp = { _, _ in false }
         model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
         expect(waitUntil { model.activeInstallation == nil }, "应用拒绝退出时结束当次安装")
-        expect(model.notice?.contains("未退出，请手动退出后重试") == true && flow.phase == .ready,
+        expect(model.notice?.contains("「飞书」未退出，请手动退出后重试") == true && flow.phase == .ready,
                "未退出提示手动处理并允许重试")
         expect(trace.withLock { $0 } == ["install", "install"], "应用未退出不执行替换")
 
@@ -526,10 +532,11 @@ private func testDMGInstallTransitions() {
         }
         model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
         expect(waitUntil { model.activeInstallation == nil }, "确认退出后重试并收尾")
-        expect(trace.withLock { $0 } == ["install", "install", "install", "confirm-Example", "exit",
+        expect(trace.withLock { $0 } == ["install", "install", "install", "confirm-飞书", "exit",
                                         "install", "trash-after-detach"], "确认、礼貌退出、安装、卸载、移废纸篓顺序正确")
         expect(flow.result?.applications.map(\.path) == [installed.path] && flow.result?.sourceTrashed == true,
                "安装完成态保存应用路径和源归档清理结果")
+        expect(flow.result?.summary == "已安装「飞书」", "安装完成态继续使用应用的本地化名称")
         expect(fixture.fm.fileExists(atPath: installed.appendingPathComponent("Contents/MacOS/demo").path),
                "再次安装真实拷贝了应用")
         expect(!fixture.fm.fileExists(atPath: image.path) && model.showsDMGInstallCard, "源镜像已移走、保留完成卡")
