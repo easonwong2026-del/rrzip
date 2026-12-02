@@ -35,7 +35,7 @@ Entitlements/  扩展签名用；Assets/ 图标与 7zz；vendor/Catalog.json 格
 | 平台 | macOS 14.0+、`-target arm64-apple-macos14.0`，只出 arm64（Apple Silicon）。`MIN_MACOS` 在 `build.sh` |
 | 语言 | `-swift-version 5`（Swift 5 语言模式，工具链可以是 swiftc 6.x） |
 | 并发 | 三个目标都必须通过 `-strict-concurrency=complete -warnings-as-errors`，零警告 |
-| 许可头 | 每个 `.swift` 首行 `// SPDX-License-Identifier: GPL-3.0-or-later`，次行 `// Copyright (C) 2026 rrzip contributors`；Python 用 `#` 形式 |
+| 许可头 | 每个 `.swift` 首行 `// SPDX-License-Identifier: GPL-3.0-or-later`，次行 `// Copyright (C) 2026 rrzip contributors`；Python 用 `#` 形式，有 shebang 时从第二行开始 |
 | 新增文件 | 主程序自动通配；**只有被扩展或测试复用的实现**才需要登记进 `scripts/sources.sh`（三处消费者，见下） |
 | 签名 | `strip -x` 在 `codesign` 之前；主 app 用 `codesign --force --sign -`，**不加 `--deep`** |
 | 7zz | `Assets/7zz` 是 gitignore 的第三方二进制；**绝不给 7zz 签 `app-sandbox`** |
@@ -92,7 +92,7 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 
 | 命令 | 绿了意味着 |
 |---|---|
-| `check-targets.sh` | `CreateArchiveSheet` / `BatchSheet` / `TaskCard` 都有调用点；`rrzip`、`ArchivePreview`、`ArchiveFinder` 三目标 `-typecheck` 零警告 |
+| `check-targets.sh` | Swift 与 Python 源码的 SPDX 许可头合规；`CreateArchiveSheet` / `BatchSheet` / `TaskCard` 都有调用点；`rrzip`、`ArchivePreview`、`ArchiveFinder` 三目标 `-typecheck` 零警告 |
 | `check-tests.sh` | 输出 `全部通过（N 项）` 且 `N ≥ minimum` |
 | `build.sh` | 产出 `build/rrzip.app` 与 `build/rrzip-<版本>.dmg`，两个 appex 已嵌入并单独签名 |
 | `verify-bundle.sh` | 可执行文件齐、三个 `Info.plist` 合法、三处版本号一致、`codesign --verify --deep --strict` 通过、按包内版本定位到 `build/rrzip-<版本>.dmg` 且 `hdiutil imageinfo` 通过（**不挂载镜像核对内部 app**）、`release-notes.sh v<包内版本>` 能取到段落、CLI 冒烟（`--help` `--version` `--create` `--verify` `--extract`）通过 |
