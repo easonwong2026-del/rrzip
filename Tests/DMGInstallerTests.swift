@@ -126,6 +126,263 @@ private func testDMGPlists() {
     }
 }
 
+private func testDiskutilDMGPlists() {
+    installerScenario("diskutil image plist") { fixture in
+        for encrypted in [0, 1] {
+            let info = try DMGImageInfo.parseDiskutilInfo(plist([
+                "Image Format": "UDZO", "Encryption Info": ["Is Encrypted": encrypted]
+            ]))
+            expect(info.isEncrypted == (encrypted == 1) && info.format == "UDZO",
+                   "diskutil 解析整数加密标记 \(encrypted)")
+        }
+        for flag in [2 as Any, "1" as Any] {
+            expectInstallerFailure("diskutil 拒绝无效加密标记", { $0 is DMGError }) {
+                _ = try DMGImageInfo.parseDiskutilInfo(plist([
+                    "Image Format": "UDZO", "Encryption Info": ["Is Encrypted": flag]
+                ]))
+            }
+        }
+        expectInstallerFailure("diskutil 拒绝缺少映像格式的回执", { $0 is DMGError }) {
+            _ = try DMGImageInfo.parseDiskutilInfo(plist(["Encryption Info": ["Is Encrypted": 0]]))
+        }
+        let mounted = try MountedDMG.parseAttachOutput(plist(["system-entities": [
+            ["dev-entry": "disk6", "content-hint": "Apple_APFS_Container"],
+            ["dev-entry": "disk5", "content-hint": "GUID_partition_scheme"],
+            ["dev-entry": "disk5s1", "content-hint": "Apple_APFS"],
+            ["dev-entry": "disk6s1", "mount-point": "/private/tmp/示例 mount/volume"]
+        ]]), source: fixture.root)
+        expect(mounted.deviceNode == "/dev/disk5" && mounted.mountPoint.path == "/private/tmp/示例 mount/volume",
+               "diskutil APFS 回执将裸设备名规范化并选择物理整盘")
+        for invalid in [["dev-entry": "disk5s1", "mount-point": "relative/volume"],
+                        ["dev-entry": "disk5/../disk6", "mount-point": "/private/tmp/volume"]] {
+            expectInstallerFailure("diskutil 拒绝异常挂载回执", { $0 is DMGError }) {
+                _ = try MountedDMG.parseAttachOutput(plist(["system-entities": [invalid]]), source: fixture.root)
+            }
+        }
+    }
+}
+
+private func testDMGBackendSelection() {
+    expect(DMGSession.detectDiskutilImage { executable, arguments, _ in
+        (Data("--readOnly --nobrowse --mountPoint".utf8), "",
+         executable == "/usr/sbin/diskutil" && arguments == ["image", "attach", "--help"] ? 0 : 1)
+    }, "按 diskutil 挂载能力选择后端")
+    expect(!DMGSession.detectDiskutilImage { _, _, _ in
+        (Data("diskutil [-v] <verb> <options>".utf8), "", 0)
+    }, "旧系统即使返回通用帮助也继续使用 hdiutil")
+    expect(!DMGSession.detectDiskutilImage { _, _, _ in
+        (Data(), "did not recognize verb", 1)
+    }, "旧系统拒绝 image 子命令时回退到 hdiutil")
+    if #available(macOS 27.0, *) {
+        expect(DMGSession.supportsDiskutilImage, "macOS 27 提供 diskutil image")
+    } else {
+        // 运行时允许 macOS 26 上支持相同命令的版本启用新后端。
+        expect(ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 || !DMGSession.supportsDiskutilImage,
+               "macOS 14/15 继续使用 hdiutil")
+    }
+}
+
+private func testDMGBackendMounts() {
+    installerScenario("diskutil backend") { fixture in
+        let diskutil = "/usr/sbin/diskutil"
+        let hdiutil = "/usr/bin/hdiutil"
+        let supportsDiskutil = DMGSession.supportsDiskutilImage
+        let source = try fixture.directory("source")
+        try Data("volume contents".utf8).write(to: source.appendingPathComponent("payload.txt"))
+        let image = try fixture.image("native", from: source, fs: "APFS")
+        var commands: [[String]] = []
+        let trace: DMGSession.ToolRunner = { tool, arguments, input in
+            commands.append([tool] + arguments)
+            return try InstallerProcess.run(tool, arguments, stdin: input)
+        }
+        for preferDiskutil in [false, supportsDiskutil] {
+            commands.removeAll()
+            let mounted = try DMGSession.mount(image, preferDiskutil: preferDiskutil, run: trace)
+            defer { DMGSession.detach(mounted) }
+            let root = mounted.mountPoint.deletingLastPathComponent()
+            let permissions = try fixture.fm.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int
+            let contents = try String(contentsOf: mounted.mountPoint.appendingPathComponent("payload.txt"), encoding: .utf8)
+            expect(permissions == 0o700 && contents == "volume contents", "实际后端只通过私有目录读取 APFS")
+            var ejectAttempts: [[String]] = []
+            DMGSession.markExternalInstallerOpened(mounted)
+            DMGSession.detach(mounted, using: { tool, arguments, input in
+                if arguments.first == "eject" || arguments.first == "detach" {
+                    ejectAttempts.append([tool] + arguments)
+                    return (Data(), "busy", 1)
+                }
+                return try InstallerProcess.run(tool, arguments, stdin: input)
+            })
+            expect(ejectAttempts == [[preferDiskutil ? diskutil : hdiutil, preferDiskutil ? "eject" : "detach", mounted.deviceNode]]
+                   && DMGMountRegistry.shared.contains(source: image), "安装器占用期间两个后端都禁止强制弹出")
+            let unmountedButAttached: Bool
+            if preferDiskutil {
+                try fixture.run(diskutil, ["unmountDisk", mounted.deviceNode])
+                unmountedButAttached = fixture.fm.fileExists(atPath: mounted.deviceNode)
+            } else {
+                unmountedButAttached = false
+            }
+            expect(unmountedButAttached == preferDiskutil, "diskutil unmountDisk 只卸载文件系统")
+            DMGSession.detach(mounted, using: trace)
+            let expected = preferDiskutil ? [[diskutil, "image", "info"], [diskutil, "image", "attach"], [diskutil, "eject"]]
+                : [[hdiutil, "isencrypted"], [hdiutil, "imageinfo"], [hdiutil, "attach"], [hdiutil, "info"],
+                   [hdiutil, "detach"]]
+            expect(commands.count == expected.count && zip(commands, expected).allSatisfy { $0.starts(with: $1) },
+                   preferDiskutil ? "现代 APFS 流程调用 diskutil 探测、挂载及弹出" : "关闭能力开关后完整走旧后端",
+                   "\(commands)")
+            expect(!fixture.fm.fileExists(atPath: root.path), "弹出后移除私有父目录")
+        }
+
+        commands.removeAll()
+        let cancellation = UUID()
+        try TaskRegistry.claim(cancellation)
+        defer { TaskRegistry.release(cancellation) }
+        var cancelledRoot: URL?
+        expectInstallerFailure("取消发生在真实 attach 回执返回前时就地弹出", {
+            if case ArchiveError.cancelled = $0 { return true }
+            return false
+        }) {
+            _ = try DMGSession.mount(image, jobID: cancellation, preferDiskutil: supportsDiskutil) { tool, args, input in
+                let receipt = try trace(tool, args, input)
+                if args.first == "attach" || Array(args.prefix(2)) == ["image", "attach"] {
+                    let mounted = try MountedDMG.parseAttachOutput(receipt.stdout, source: image)
+                    cancelledRoot = mounted.mountPoint.deletingLastPathComponent()
+                    TaskRegistry.cancel(cancellation)
+                }
+                return receipt
+            }
+        }
+        expect(cancelledRoot.map { !fixture.fm.fileExists(atPath: $0.path) } == true
+               && !DMGMountRegistry.shared.contains(source: image), "取消后清理真实设备和私有目录")
+
+        // 支持新命令时先成功挂载，模拟损坏回执。旧系统直接走真实旧后端。
+        var damagedRoot: URL?
+        let recovered = try DMGSession.mount(image, preferDiskutil: supportsDiskutil) { tool, args, input in
+            let receipt = try trace(tool, args, input)
+            if Array(args.prefix(2)) == ["image", "attach"], receipt.status == 0 {
+                let mounted = try MountedDMG.parseAttachOutput(receipt.stdout, source: image)
+                damagedRoot = mounted.mountPoint.deletingLastPathComponent()
+                return (Data(), "damaged response", 0)
+            }
+            return receipt
+        }
+        defer { DMGSession.detach(recovered) }
+        expect(damagedRoot.map { !fixture.fm.fileExists(atPath: $0.path) } ?? !supportsDiskutil,
+               "损坏回执在回退前清理已经挂载的卷和私有目录")
+        DMGSession.detach(recovered)
+
+        let password = "测试 pipe ' $ " + UUID().uuidString
+        let encrypted = try fixture.image("encrypted-backend", from: source, password: password)
+        var modernPassword: Data?
+        let decrypted = try DMGSession.mount(encrypted, password: password, preferDiskutil: supportsDiskutil) {
+            tool, args, input in
+            if Array(args.prefix(2)) == ["image", "attach"], !args.contains(where: { $0.contains(password) }) {
+                modernPassword = input
+            }
+            return try trace(tool, args, input)
+        }
+        defer { DMGSession.detach(decrypted) }
+        let secret = try String(contentsOf: decrypted.mountPoint.appendingPathComponent("payload.txt"), encoding: .utf8)
+        expect(secret == "volume contents" && modernPassword == (supportsDiskutil ? Data(password.utf8) : nil),
+               "实际支持的后端解密并读取，diskutil 的密码通过 EOF 结束的 stdin 传入")
+        DMGSession.detach(decrypted)
+        expect(!fixture.fm.fileExists(atPath: decrypted.mountPoint.deletingLastPathComponent().path),
+               "加密后端弹出后清理私有目录")
+
+        let multilinePassword = password + "\nsecond line"
+        let multiline = try fixture.image("multiline-password", from: source, password: multilinePassword)
+        commands.removeAll()
+        let unlocked = try DMGSession.mount(multiline, password: multilinePassword, preferDiskutil: supportsDiskutil, run: trace)
+        defer { DMGSession.detach(unlocked) }
+        expect(commands.last?.starts(with: [hdiutil, "attach"]) == true
+               && fixture.fm.fileExists(atPath: unlocked.mountPoint.appendingPathComponent("payload.txt").path),
+               "把含换行的真实加密映像交给 hdiutil，完整保留密码")
+    }
+}
+
+private func testDMGLicenseFallback() {
+    installerScenario("diskutil license fallback") { fixture in
+        let source = try fixture.directory("source")
+        try Data("licensed".utf8).write(to: source.appendingPathComponent("payload.txt"))
+        let image = try fixture.image("licensed", from: source)
+        let original = try Data(contentsOf: image)
+        // 在真实 UDIF 夹具的 XML 资源表加入许可，保留已有块映射。
+        var footer = Data(original.suffix(512))
+        let (offset, length) = footer.withUnsafeBytes { bytes in
+            (Int(UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: 216, as: UInt64.self))),
+             Int(UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: 224, as: UInt64.self))))
+        }
+        guard var xml = try PropertyListSerialization.propertyList(from: original.subdata(in: offset..<(offset + length)),
+                                                                   format: nil) as? [String: Any],
+              var resources = xml["resource-fork"] as? [String: Any] else {
+            throw DMGError.invalidImage("测试映像缺少 UDIF 资源表")
+        }
+        let buttons = Data([0, 6, 7]) + Data("English\u{1}A\u{1}D\u{1}P\u{1}S\u{1}M".utf8)
+        resources["STR#"] = [["Attributes": "0x0000", "Data": buttons, "ID": 5000, "Name": "English"]]
+        resources["TEXT"] = [["Attributes": "0x0000", "Data": Data("Sample SLA".utf8), "ID": 5000, "Name": "English"]]
+        resources["LPic"] = [["Attributes": "0x0000", "Data": Data([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+                              "ID": 5000, "Name": ""]]
+        xml["resource-fork"] = resources
+        let encoded = try plist(xml)
+        withUnsafeBytes(of: UInt64(encoded.count).bigEndian) { footer.replaceSubrange(224..<232, with: $0) }
+        try (original.prefix(offset) + encoded + footer).write(to: image)
+
+        let info = try DMGSession.probe(image)
+        expect(info.hasLicenseAgreement, "真实 UDIF 许可协议通过旧后端探测")
+        expectInstallerFailure("真实许可协议映像拒绝后台挂载", { ($0 as? DMGError) == .hasLicenseAgreement }) {
+            let mounted = try DMGSession.mount(image)
+            DMGSession.detach(mounted)
+        }
+        expect(!DMGMountRegistry.shared.contains(source: image), "许可协议预检未登记挂载")
+    }
+}
+
+private func testDMGMultiPartitionFallback() {
+    installerScenario("diskutil multi partition fallback") { fixture in
+        let hdiutil = "/usr/bin/hdiutil"
+        let diskutil = "/usr/sbin/diskutil"
+        let image = fixture.root.appendingPathComponent("two-partitions.dmg")
+        let suffix = UUID().uuidString.prefix(8)
+        let names = ["rrzip-A-\(suffix)", "rrzip-B-\(suffix)"]
+        try fixture.run(hdiutil, ["create", "-size", "48m", "-layout", "GPTSPUD", "-fs", "HFS+",
+                                  "-volname", names[0], image.path])
+        let receipt = try fixture.run(hdiutil, ["attach", "-nomount", "-plist", image.path])
+        let info = try PropertyListSerialization.propertyList(from: receipt, format: nil) as? [String: Any]
+        let entities = info?["system-entities"] as? [[String: Any]]
+        guard let node = entities?.first(where: { $0["content-hint"] as? String == "GUID_partition_scheme" })?["dev-entry"] as? String else {
+            throw DMGError.mountFailed("测试映像未返回整盘设备")
+        }
+        do {
+            try fixture.run(diskutil, ["partitionDisk", node, "GPT", "HFS+", names[0], "20m", "HFS+", names[1], "0b"])
+        } catch {
+            _ = try? fixture.run(diskutil, ["eject", node])
+            throw error
+        }
+        try fixture.run(diskutil, ["eject", node])
+        var failedRoot: URL?
+        var failure: String?
+        let supportsDiskutil = DMGSession.supportsDiskutilImage
+        let mounted = try DMGSession.mount(image, preferDiskutil: supportsDiskutil) { tool, args, input in
+            let result = try InstallerProcess.run(tool, args, stdin: input)
+            if Array(args.prefix(2)) == ["image", "attach"], result.status != 0,
+               let index = args.firstIndex(of: "--mountPoint") {
+                failedRoot = URL(fileURLWithPath: args[index + 1]).deletingLastPathComponent()
+                failure = result.message
+            }
+            return result
+        }
+        defer { DMGSession.detach(mounted) }
+        expect(failedRoot.map { !fixture.fm.fileExists(atPath: $0.path) && failure?.isEmpty == false } ?? !supportsDiskutil,
+               "实际多分区映像触发 diskutil 回退并移除失败挂载点")
+        let root = mounted.mountPoint.deletingLastPathComponent()
+        let contents = try fixture.fm.contentsOfDirectory(atPath: root.path)
+        expect(Set(contents) == Set(names), "hdiutil 将两个卷均挂入私有目录")
+        DMGSession.detach(mounted)
+        let attached = try fixture.run(hdiutil, ["info", "-plist"])
+        expect(!fixture.fm.fileExists(atPath: root.path) && attached.range(of: Data(image.lastPathComponent.utf8)) == nil,
+               "多分区回退结束后两个卷、设备和私有目录均已清理")
+    }
+}
+
 private func testNativeDMGInstall() {
     installerScenario("DMG install") { fixture in
         let initial = try fixture.directory("initial")
@@ -200,8 +457,11 @@ private func testNativeDMGInstall() {
             if case ArchiveError.cancelled = $0 { return true }
             return false
         }) {
-            _ = try DMGSession.mount(update) { arguments, input in
-                let result = try InstallerProcess.run("/usr/bin/hdiutil", arguments, stdin: input)
+            _ = try DMGSession.mount(update, preferDiskutil: DMGSession.supportsDiskutilImage) { tool, arguments, input in
+                let result = try InstallerProcess.run(tool, arguments, stdin: input)
+                guard arguments.first == "attach" || Array(arguments.prefix(2)) == ["image", "attach"] else {
+                    return result
+                }
                 lateMountPoint = (try? MountedDMG.parseAttachOutput(result.stdout, source: update))?.mountPoint
                 DispatchQueue.global(qos: .utility).async {
                     DMGSession.detachAll()
@@ -714,6 +974,11 @@ private func testAuthorizedInstall() {
 func runDMGInstallerTests() {
     print("DMG 挂载与应用安装")
     testDMGPlists()
+    testDiskutilDMGPlists()
+    testDMGBackendSelection()
+    testDMGBackendMounts()
+    testDMGLicenseFallback()
+    testDMGMultiPartitionFallback()
     testDMGContentPlans()
     testLocalizedDisplayNames()
     testDMGRelativePathsAndSize()
