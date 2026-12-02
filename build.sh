@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 source scripts/sources.sh
 
 APP_NAME="rrzip"
-APP_VERSION="2.18.0"
-APP_BUILD="34"
+APP_VERSION="2.18.1"
+APP_BUILD="35"
 BUNDLE="build/${APP_NAME}.app"
 MIN_MACOS="14.0"
 # 主程序与两个扩展都只按这一个架构构建。7z 引擎也跟着只带这一份：
