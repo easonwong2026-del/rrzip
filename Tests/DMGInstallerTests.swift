@@ -232,6 +232,24 @@ private func testDMGBackendMounts() {
             expect(!fixture.fm.fileExists(atPath: root.path), "弹出后移除私有父目录")
         }
 
+        let racing = try DMGSession.mount(image, preferDiskutil: supportsDiskutil, run: trace)
+        defer { DMGSession.detach(racing) }
+        var externallyEjected = false
+        DMGSession.detach(racing, using: { tool, arguments, input in
+            if let verb = arguments.first, verb == "eject" || verb == "detach" {
+                if arguments.count == 3 {
+                    try fixture.run(tool, [verb, racing.deviceNode])
+                    externallyEjected = true
+                    return (Data(), "device already gone", 1)
+                }
+                return (Data(), "busy", 1)
+            }
+            return try InstallerProcess.run(tool, arguments, stdin: input)
+        })
+        expect(externallyEjected && !DMGMountRegistry.shared.contains(source: image)
+               && !fixture.fm.fileExists(atPath: racing.mountPoint.deletingLastPathComponent().path),
+               "外部在强制卸载期间抢先弹出时移除挂载登记和私有目录")
+
         commands.removeAll()
         let cancellation = UUID()
         try TaskRegistry.claim(cancellation)
@@ -288,7 +306,7 @@ private func testDMGBackendMounts() {
         expect(!fixture.fm.fileExists(atPath: decrypted.mountPoint.deletingLastPathComponent().path),
                "加密后端弹出后清理私有目录")
 
-        let multilinePassword = password + "\nsecond line"
+        let multilinePassword = password + "\r\nsecond line"
         let multiline = try fixture.image("multiline-password", from: source, password: multilinePassword)
         commands.removeAll()
         let unlocked = try DMGSession.mount(multiline, password: multilinePassword, preferDiskutil: supportsDiskutil, run: trace)
@@ -569,6 +587,21 @@ private func testEncryptedDMG() {
         expectInstallerFailure("加密 DMG 缺密码", needsDMGPassword) { _ = try DMGSession.mount(image) }
         expectInstallerFailure("加密 DMG 错密码", needsDMGPassword) {
             _ = try DMGSession.mount(image, password: "incorrect")
+        }
+        let nulPassword = password + "\0suffix"
+        expectInstallerFailure("挂载拒绝含 NUL 的加密 DMG 密码", needsDMGPassword) {
+            let mounted = try DMGSession.mount(image, password: nulPassword)
+            DMGSession.detach(mounted)
+        }
+        let verification = UUID()
+        try TaskRegistry.claim(verification)
+        defer { TaskRegistry.release(verification) }
+        try DMGSession.verify(image, password: password, jobID: verification)
+        expectInstallerFailure("整盘校验拒绝含 NUL 的加密 DMG 密码", {
+            if case DMGError.invalidImage = $0 { return true }
+            return false
+        }) {
+            try DMGSession.verify(image, password: nulPassword, jobID: verification)
         }
         let licensed = try plist(["Properties": ["Encrypted": true, "Software License Agreement": true]])
         expectInstallerFailure("加密 DMG 解锁后仍会拒绝带许可协议的挂载", {

@@ -210,6 +210,9 @@ enum DMGSession {
     }
 
     static func verify(_ url: URL, password: String?, jobID: UUID) throws {
+        try TaskRegistry.checkCancellation(jobID)
+        // hdiutil 以 NUL 结束密码，拒绝会被截断的输入。
+        guard password?.utf8.contains(0) != true else { throw DMGError.invalidImage("密码包含无效字符") }
         let result = try InstallerProcess.run(hdiutil, ["verify", "-nocache", "-stdinpass", url.standardizedFileURL.path],
                                               stdin: passwordData(password), jobID: jobID)
         guard result.status == 0 else { throw DMGError.invalidImage(result.message) }
@@ -385,7 +388,8 @@ enum DMGSession {
         }
         if isAttached(), !eject(force: false), isAttached() {
             // 关窗和退出兜底都不能强制卸载交给系统安装程序的卷。
-            guard force, DMGMountRegistry.shared.allowsForcedDetach(mounted), eject(force: true) else { return }
+            guard force, DMGMountRegistry.shared.allowsForcedDetach(mounted),
+                  eject(force: true) || !isAttached() else { return }
         }
         mounts.removeValue(forKey: mounted)
         DMGMountRegistry.shared.didDetach(mounted)
