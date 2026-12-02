@@ -51,9 +51,15 @@ extension ContentView {
                     Image(systemName: "shippingbox")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
-                    Text("未打开归档")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    Group {
+                        if let opening = model.openingArchive, model.isLoading {
+                            Text("正在打开 \(opening.lastPathComponent)…")
+                        } else {
+                            Text("未打开归档")
+                        }
+                    }
+                    .font(TypeScale.bodySmall)
+                    .foregroundStyle(.secondary)
                 }
                 .padding(.leading, 4)
             } else if model.isSearching {

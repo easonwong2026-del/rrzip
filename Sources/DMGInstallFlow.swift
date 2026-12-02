@@ -118,6 +118,19 @@ final class DMGVolume {
         }
     }
 
+    func readInBackground<Value: Sendable>(
+        _ read: @escaping @Sendable (MountedDMG) throws -> Value
+    ) async throws -> Value {
+        guard !Task.isCancelled, beginReading() else { throw ArchiveError.cancelled }
+        defer { endReading() }
+        let task = Task.detached(priority: Task.currentPriority) { [mounted] in try read(mounted) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     @discardableResult
     func detachWhenIdle() -> Task<Void, Never> {
         if let detachTask { return detachTask }
@@ -228,12 +241,14 @@ final class ArchiveInstallFlow {
     private(set) var phase = Phase.ready
     private(set) var installed: [URL] = []
     private(set) var selectedApps: Set<AppBundleCandidate.ID> = []
+    private(set) var appSizes: [AppBundleCandidate.ID: Int64] = [:]
     private(set) var runningAppName: String?
     var showsCard = false
     var bannerDismissed = false
     @ObservationIgnored private var exitConfirmation: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var retired = false
     @ObservationIgnored private var allowsExitConfirmation = true
+    @ObservationIgnored private var appSizeTask: Task<Void, Never>?
 
     init(source: URL, content: Content) {
         self.source = source
@@ -277,6 +292,34 @@ final class ArchiveInstallFlow {
         installed.contains { $0.lastPathComponent == app.name }
     }
 
+    func size(for app: AppBundleCandidate) -> Int64? { appSizes[app.id] ?? app.size }
+
+    func calculateAppSizes(using directorySize: @escaping @Sendable (URL) throws -> Int64) {
+        guard !retired, phase == .ready, appSizeTask == nil, case let .dmg(volume, plan) = content else { return }
+        let apps: [AppBundleCandidate]
+        switch plan {
+        case .singleApp(let app): apps = [app]
+        case .multipleApps(let candidates): apps = candidates
+        case .installerPackages, .plainFiles: return
+        }
+        let pending = apps.filter { size(for: $0) == nil }
+        guard !pending.isEmpty else { return }
+        appSizeTask = Task(priority: .utility) { [weak self] in
+            for app in pending {
+                guard !Task.isCancelled, volume.isAvailable else { break }
+                let size = try? await volume.readInBackground { _ in try directorySize(app.sourceURL) }
+                guard !Task.isCancelled, volume.isAvailable else { break }
+                if let size { self?.appSizes[app.id] = size }
+            }
+            if !Task.isCancelled { self?.appSizeTask = nil }
+        }
+    }
+
+    private func cancelAppSizeCalculation() {
+        appSizeTask?.cancel()
+        appSizeTask = nil
+    }
+
     func select(_ app: AppBundleCandidate, _ selected: Bool) {
         guard phase == .ready, !isInstalled(app) else { return }
         if selected { selectedApps.insert(app.id) } else { selectedApps.remove(app.id) }
@@ -284,6 +327,7 @@ final class ArchiveInstallFlow {
 
     func retire() {
         retired = true
+        cancelAppSizeCalculation()
         stopExitConfirmation()
         volume?.detachWhenIdle()
     }
@@ -316,6 +360,7 @@ final class ArchiveInstallFlow {
             return nil
         }
         guard !inputs.isEmpty, volume?.beginReading() != false else { return nil }
+        cancelAppSizeCalculation()
         var copyOptions = options
         copyOptions.trashSourceOnSuccess = false
         phase = .installing(name: inputs[0].displayName, completed: 0, total: inputs.count)

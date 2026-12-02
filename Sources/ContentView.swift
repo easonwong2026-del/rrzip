@@ -129,7 +129,11 @@ struct ContentView: View {
             if let flow = model.installation, model.showsDMGInstallCard {
                 DMGInstallView(model: model, flow: flow)
             } else if model.current == nil {
-                HomeView(model: model)
+                if let opening = model.openingArchive, model.isLoading {
+                    openingCard(opening)
+                } else {
+                    HomeView(model: model)
+                }
             } else if !model.hasArchiveContents {
                 Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.isCompactMode {
@@ -165,6 +169,20 @@ struct ContentView: View {
             Hairline()
             statusBar
         }
+    }
+
+    private func openingCard(_ archive: URL) -> some View {
+        VStack(spacing: Space.xl) {
+            ProgressView().controlSize(.small)
+            Text(archive.lastPathComponent).font(TypeScale.title).multilineTextAlignment(.center)
+            Text(model.isOpeningDiskImage ? "正在挂载磁盘映像…" : "正在读取归档…")
+                .font(TypeScale.label).foregroundStyle(.secondary)
+        }
+        .padding(Space.xxxl)
+        .frame(maxWidth: Metrics.installCardWidth)
+        .cardSurface()
+        .padding(Space.xxxl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder var archiveInstallAccessory: some View {

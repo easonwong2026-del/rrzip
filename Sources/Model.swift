@@ -98,6 +98,7 @@ final class ArchiveModel {
         /// 同路径换成另一个包之后，旧列表创建的 provider 靠它认出「来源已更换」。
         var expectedIdentity: PayloadCache.SourceIdentity?
         var installation: ArchiveInstallFlow?
+        var entriesLoaded = true
         /// 当前所在目录在包内的前缀，根目录是空串
         var prefix: String = ""
         /// 面包屑显示的名字：根是包名，进入子目录后是目录名
@@ -110,6 +111,7 @@ final class ArchiveModel {
 
     private(set) var trail: [Frame] = [] {
         didSet {
+            if oldValue.last?.id != current?.id { cancelDMGEntriesLoad() }
             let retained = Set(trail.compactMap { $0.installation.map(ObjectIdentifier.init) })
             for flow in oldValue.compactMap(\.installation) where !retained.contains(ObjectIdentifier(flow)) {
                 flow.retire()
@@ -189,6 +191,13 @@ final class ArchiveModel {
     @ObservationIgnored var mountDMG: @Sendable (URL, String?) throws -> MountedDMG = {
         try DMGSession.mount($0, password: $1)
     }
+    @ObservationIgnored var listDMGEntries: @Sendable (URL) throws -> [ArchiveEntry] = {
+        try DMGSession.listEntries(in: $0)
+    }
+    @ObservationIgnored var dmgDirectorySize: @Sendable (URL) throws -> Int64 = {
+        try DMGSession.directorySize(at: $0)
+    }
+    @ObservationIgnored var pendingExtractionURL = PendingExtraction.fileURL
     /// 仅测试注入：原地添加遇到同名项时代替「覆盖 / 取消」模态框，返回是否覆盖。
     /// 正式路径上永远是 nil。
     var testingOverwriteConfirmation: (@MainActor ([String]) -> Bool)?
@@ -232,9 +241,56 @@ final class ArchiveModel {
         }
     }
 
+    @ObservationIgnored private var dmgEntriesTask: Task<Void, Never>?
+    private(set) var isLoadingDMGEntries = false
+
+    private func cancelDMGEntriesLoad() {
+        guard let task = dmgEntriesTask else { return }
+        task.cancel()
+        dmgEntriesTask = nil
+        isLoadingDMGEntries = false
+    }
+
     func browseDiskImage() {
-        guard let installation, installation.volume?.isAvailable == true, !installation.isInstalling else { return }
-        installation.showsCard = false
+        guard let frame = current, let flow = frame.installation, let volume = flow.volume,
+              volume.isAvailable, flow.phase == .ready, activeInstallation !== flow,
+              dmgEntriesTask == nil else { return }
+        if frame.entriesLoaded {
+            flow.showsCard = false
+            status = "\(visibleEntries.count) 个项目 · \(frame.archive.lastPathComponent)"
+            return
+        }
+
+        let generation = loadGeneration
+        let list = listDMGEntries
+        isLoadingDMGEntries = true
+        dmgEntriesTask = Task(priority: .userInitiated) {
+            let result: Result<[ArchiveEntry], Error>
+            do {
+                result = .success(try await volume.readInBackground { try list($0.mountPoint) })
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled else { return }
+            dmgEntriesTask = nil
+            isLoadingDMGEntries = false
+            guard generation == loadGeneration, current?.id == frame.id, volume.isAvailable,
+                  flow.phase == .ready, activeInstallation !== flow else { return }
+            switch result {
+            case .success(let entries):
+                // ArchiveIndex 按帧 ID 缓存。新帧沿用原安装流程，挂载卷仍由它持有。
+                trail[trail.count - 1] = Frame(
+                    archive: frame.archive, entries: entries, engine: frame.engine,
+                    detection: frame.detection, isNested: frame.isNested,
+                    archiveSize: frame.archiveSize, archiveModified: frame.archiveModified,
+                    expectedIdentity: frame.expectedIdentity, installation: flow, prefix: frame.prefix
+                )
+                flow.showsCard = false
+                status = "\(visibleEntries.count) 个项目 · \(frame.archive.lastPathComponent)"
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     func returnToInstallCard() {
@@ -242,6 +298,7 @@ final class ArchiveModel {
         selection = []
         searchText = ""
         installation.showsCard = true
+        status = "已就绪 · \(installation.source.lastPathComponent)"
     }
 
     func dismissZipInstallBanner() {
@@ -267,6 +324,7 @@ final class ArchiveModel {
         let password = passwords[frame.archive.path]
         let shouldTrashSource = trashSource && canTrashInstallSource
         activeInstallation = installation
+        cancelDMGEntriesLoad()
         Task {
             let message = await installation.install(password: password, expectedIdentity: frame.expectedIdentity,
                                                      options: options, admission: admission, trashSource: shouldTrashSource,
@@ -282,6 +340,8 @@ final class ArchiveModel {
                 if let result = installation.result {
                     status = result.sourceTrashed ? "\(result.summary) · 源归档已移至废纸篓" : result.summary
                     if result.sourceTrashed { selection = []; searchText = "" }
+                } else {
+                    installation.calculateAppSizes(using: dmgDirectorySize)
                 }
                 if let message { notice = message }
             }
@@ -469,6 +529,7 @@ final class ArchiveModel {
                                archiveModified: root.archiveModified,
                                expectedIdentity: root.expectedIdentity,
                                installation: root.installation,
+                               entriesLoaded: root.entriesLoaded,
                                prefix: accumulated))
         }
         trail = stack
@@ -484,6 +545,7 @@ final class ArchiveModel {
                          archiveModified: frame.archiveModified,
                          expectedIdentity: frame.expectedIdentity,
                          installation: frame.installation,
+                         entriesLoaded: frame.entriesLoaded,
                          prefix: entry.path)
         trail.append(next)
         selection = []
@@ -711,7 +773,8 @@ final class ArchiveModel {
 
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
-    private var openingArchive: URL?
+    private(set) var openingArchive: URL?
+    private(set) var isOpeningDiskImage = false
     var rootArchive: URL? { openingArchive ?? trail.first?.archive }
     var shouldReopenRootArchive: Bool {
         guard openingArchive == nil, let installation = trail.first?.installation else { return false }
@@ -729,21 +792,34 @@ final class ArchiveModel {
         }
         let parentFrameID = resetTrail ? nil : current?.id
         loadTask?.cancel()
+        cancelDMGEntriesLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
         let previousMount = trail.compactMap { $0.installation?.volume }
             .first { $0.mounted.source.standardizedFileURL == url.standardizedFileURL }
         let detaching = resetTrail ? previousMount?.detachWhenIdle() : nil
+        let detection = FormatDetector.detect(url)
         openingArchive = resetTrail ? url : nil
+        isOpeningDiskImage = resetTrail && detection?.format.id == "dmg"
         isLoading = true
         status = "正在读取 \(url.lastPathComponent)…"
+        // 先退休旧帧并取消它的读取，再等待同一映像卸载。
+        if isOpeningDiskImage || detaching != nil {
+            trail = []
+            selection = []
+            searchText = ""
+        }
         loadTask = Task {
             defer {
-                if loadGeneration == generation { openingArchive = nil }
+                if loadGeneration == generation {
+                    openingArchive = nil
+                    isOpeningDiskImage = false
+                }
             }
             await detaching?.value
             await performLoad(
                 url: url,
+                detection: detection,
                 resetTrail: resetTrail,
                 restorePrefix: restorePrefix,
                 generation: generation,
@@ -757,6 +833,7 @@ final class ArchiveModel {
         loadTask = nil
         loadGeneration &+= 1
         openingArchive = nil
+        isOpeningDiskImage = false
         trail = []
         selection = []
         searchText = ""
@@ -766,6 +843,7 @@ final class ArchiveModel {
 
     private func performLoad(
         url: URL,
+        detection: FormatDetection?,
         resetTrail: Bool,
         restorePrefix: String? = nil,
         generation: UInt64,
@@ -782,14 +860,7 @@ final class ArchiveModel {
         // 放到第一个 await 之后就不算数了——await 期间用户可以按下锁定，
         // 那样快照到的是锁定之后的代次，拿它批准提交刚读到的旧密码正好反了。
         let lockGenerationBeforeLoad = payloads.generation(for: url)
-        let detection = FormatDetector.detect(url)
         let nativeDMG = detection?.format.id == "dmg"
-        // 切换到加密映像后，取消解锁时不会继续显示上一份归档。
-        if nativeDMG, resetTrail, generation == loadGeneration, !Task.isCancelled {
-            trail = []
-            selection = []
-            searchText = ""
-        }
         testingBeforeListing?()
         // 列表之前的文件版本。列表解出来的条目必须对应「读出它的那个文件」：
         // 只取列表之后的身份，会漏掉「列表 → 取身份」之间被换包的窗口，
@@ -799,28 +870,37 @@ final class ArchiveModel {
         }.value
         var listing: (entries: [ArchiveEntry], engine: ArchiveEngine)?
         var installation: ArchiveInstallFlow?
+        var entriesLoaded = true
         var committed = false
         defer {
             if !committed { installation?.retire() }
         }
         let mountDMG = self.mountDMG
+        let list = listDMGEntries
         while generation == loadGeneration, !Task.isCancelled {
             do {
                 let password = passphrase
                 if nativeDMG {
-                    let (mounted, entries, plan) = try await Task.detached(priority: .userInitiated) {
+                    let task = Task.detached(priority: .userInitiated) {
                         let mounted = try mountDMG(url, password)
                         do {
-                            let entries = try DMGSession.listEntries(in: mounted.mountPoint)
-                            let plan = AppInstaller.inspectMountedDMG(at: mounted.mountPoint, entries: entries)
+                            if Task.isCancelled { throw ArchiveError.cancelled }
+                            let plan = AppInstaller.inspectMountedDMG(at: mounted.mountPoint, entries: nil)
+                            let entries = plan == .plainFiles ? try list(mounted.mountPoint) : []
                             return (mounted, entries, plan)
                         } catch {
                             DMGSession.detach(mounted)
                             throw error
                         }
-                    }.value
+                    }
+                    let (mounted, entries, plan) = try await withTaskCancellationHandler {
+                        try await task.value
+                    } onCancel: {
+                        task.cancel()
+                    }
                     installation = ArchiveInstallFlow(source: url, content: .dmg(DMGVolume(mounted), plan))
                     listing = (entries, .libarchive)
+                    entriesLoaded = plan == .plainFiles
                 } else {
                     listing = try await Task.detached(priority: .userInitiated) {
                         try ArchiveService.listWithEngine(url, password: password)
@@ -910,7 +990,8 @@ final class ArchiveModel {
             archiveSize: identity?.size,
             archiveModified: identity?.modified,
             expectedIdentity: identity,
-            installation: installation
+            installation: installation,
+            entriesLoaded: entriesLoaded
         )
         // 换包就是换浏览上下文：旧关键词留在输入框里，新包会被旧条件筛成
         // 「没有匹配的文件」，看起来像空包。打开另一个包、进嵌套包都按这个语义走。
@@ -925,12 +1006,19 @@ final class ArchiveModel {
         committed = true
         selection = []
         isLoading = false
-        if let prefix = restorePrefix, !prefix.isEmpty {
-            jump(to: prefix)          // 编辑后回到原来那一层
-            status = "\(visibleEntries.count) 个项目 · \(url.lastPathComponent)"
+        if installation?.showsCard == true {
+            if case .license? = installation?.content {
+                status = "需要阅读许可协议 · \(url.lastPathComponent)"
+            } else {
+                status = "已就绪 · \(url.lastPathComponent)"
+            }
         } else {
+            if let prefix = restorePrefix, !prefix.isEmpty {
+                jump(to: prefix)          // 编辑后回到原来那一层
+            }
             status = "\(visibleEntries.count) 个项目 · \(url.lastPathComponent)"
         }
+        installation?.calculateAppSizes(using: dmgDirectorySize)
         // 加载期间被锁定过：继续显示锁定态，别用条目数把提示盖掉
         if payloads.isLocked(url) {
             status = "已锁定 · \(entries.count) 个项目"
@@ -945,13 +1033,14 @@ final class ArchiveModel {
     /// 访达那边点的「解压到此处 / 解压到包名」因为要密码没做完。
     /// 把包交过来只是手段，真正要做的事记在 PendingExtraction 里，这里收尾。
     private func resumePendingExtractionIfNeeded(for url: URL) {
-        guard let pending = PendingExtraction.read(),
+        guard let pending = PendingExtraction.read(from: pendingExtractionURL),
               pending.archives.contains(url.path) else { return }
         let remaining = pending.archives.filter { $0 != url.path }
         if remaining.isEmpty {
-            PendingExtraction.clear()
+            PendingExtraction.clear(pendingExtractionURL)
         } else {
-            PendingExtraction.write(archives: remaining.map { URL(fileURLWithPath: $0) }, mode: pending.mode)
+            PendingExtraction.write(archives: remaining.map { URL(fileURLWithPath: $0) },
+                                    mode: pending.mode, to: pendingExtractionURL)
         }
 
         // 太久以前的记录不动手：用户可能只是顺手打开了同名的另一个包
@@ -1350,7 +1439,10 @@ final class ArchiveModel {
                     }
                     try await Task.detached {
                         if let mounted {
-                            try DMGSession.copyEntries(frame.entries, selecting: paths, in: mounted,
+                            let entries = frame.entriesLoaded ? frame.entries
+                                : try DMGSession.listEntries(in: mounted.mountPoint, jobID: jobID)
+                            try TaskRegistry.checkCancellation(jobID)
+                            try DMGSession.copyEntries(entries, selecting: paths, in: mounted,
                                                        to: destination, jobID: jobID, progress: onProgress)
                         } else {
                             try ArchiveService.extract(frame.archive, entries: paths, to: destination,
@@ -1471,7 +1563,15 @@ final class ArchiveModel {
         guard volume?.beginReading() != false else { return (nil, .sourceChanged) }
         if let volume, entry.isDirectory {
             do {
-                try DMGSession.validateDirectoryExport(entry.path, entries: source.frame.entries, in: volume.mounted)
+                let frame = source.frame
+                if frame.entriesLoaded {
+                    try DMGSession.validateDirectoryExport(entry.path, entries: frame.entries, in: volume.mounted)
+                } else {
+                    try await volume.readInBackground { mounted in
+                        let entries = try DMGSession.listEntries(in: mounted.mountPoint)
+                        try DMGSession.validateDirectoryExport(entry.path, entries: entries, in: mounted)
+                    }
+                }
             } catch {
                 volume.endReading()
                 return (nil, .extractionFailed)
@@ -1660,6 +1760,7 @@ extension ArchiveModel: TerminationHost {
         loadTask?.cancel()
         loadTask = nil
         openingArchive = nil
+        isOpeningDiskImage = false
         trail = []
         cancelWindowWork()
         payloads.close()
