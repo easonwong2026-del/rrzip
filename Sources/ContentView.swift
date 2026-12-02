@@ -174,8 +174,8 @@ struct ContentView: View {
     private func openingCard(_ archive: URL) -> some View {
         VStack(spacing: Space.xl) {
             ProgressView().controlSize(.small)
-            Text(archive.lastPathComponent).font(TypeScale.title).multilineTextAlignment(.center)
-            Text(model.isOpeningDiskImage ? "正在挂载磁盘映像…" : "正在读取归档…")
+            Text(archive.lastPathComponent).font(TypeScale.display).multilineTextAlignment(.center)
+            Text(model.openingArchiveMessage)
                 .font(TypeScale.label).foregroundStyle(.secondary)
         }
         .padding(Space.xxxl)

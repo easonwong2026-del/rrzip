@@ -111,7 +111,7 @@ final class ArchiveModel {
 
     private(set) var trail: [Frame] = [] {
         didSet {
-            if oldValue.last?.id != current?.id { cancelDMGEntriesLoad() }
+            if oldValue.last?.id != current?.id { oldValue.last?.installation?.cancelEntriesLoad() }
             let retained = Set(trail.compactMap { $0.installation.map(ObjectIdentifier.init) })
             for flow in oldValue.compactMap(\.installation) where !retained.contains(ObjectIdentifier(flow)) {
                 flow.retire()
@@ -191,10 +191,10 @@ final class ArchiveModel {
     @ObservationIgnored var mountDMG: @Sendable (URL, String?) throws -> MountedDMG = {
         try DMGSession.mount($0, password: $1)
     }
-    @ObservationIgnored var listDMGEntries: @Sendable (URL) throws -> [ArchiveEntry] = {
+    @ObservationIgnored var listDMGEntries: @Sendable (URL) async throws -> [ArchiveEntry] = {
         try DMGSession.listEntries(in: $0)
     }
-    @ObservationIgnored var dmgDirectorySize: @Sendable (URL) throws -> Int64 = {
+    @ObservationIgnored var dmgDirectorySize: @Sendable (URL) async throws -> Int64 = {
         try DMGSession.directorySize(at: $0)
     }
     @ObservationIgnored var pendingExtractionURL = PendingExtraction.fileURL
@@ -241,20 +241,11 @@ final class ArchiveModel {
         }
     }
 
-    @ObservationIgnored private var dmgEntriesTask: Task<Void, Never>?
-    private(set) var isLoadingDMGEntries = false
-
-    private func cancelDMGEntriesLoad() {
-        guard let task = dmgEntriesTask else { return }
-        task.cancel()
-        dmgEntriesTask = nil
-        isLoadingDMGEntries = false
-    }
+    var isLoadingDMGEntries: Bool { installation?.isLoadingEntries == true }
 
     func browseDiskImage() {
-        guard let frame = current, let flow = frame.installation, let volume = flow.volume,
-              volume.isAvailable, flow.phase == .ready, activeInstallation !== flow,
-              dmgEntriesTask == nil else { return }
+        guard let frame = current, let flow = frame.installation, flow.volume?.isAvailable == true,
+              flow.phase == .ready, activeInstallation !== flow else { return }
         if frame.entriesLoaded {
             flow.showsCard = false
             status = "\(visibleEntries.count) 个项目 · \(frame.archive.lastPathComponent)"
@@ -262,19 +253,8 @@ final class ArchiveModel {
         }
 
         let generation = loadGeneration
-        let list = listDMGEntries
-        isLoadingDMGEntries = true
-        dmgEntriesTask = Task(priority: .userInitiated) {
-            let result: Result<[ArchiveEntry], Error>
-            do {
-                result = .success(try await volume.readInBackground { try list($0.mountPoint) })
-            } catch {
-                result = .failure(error)
-            }
-            guard !Task.isCancelled else { return }
-            dmgEntriesTask = nil
-            isLoadingDMGEntries = false
-            guard generation == loadGeneration, current?.id == frame.id, volume.isAvailable,
+        flow.loadEntries(using: listDMGEntries) { [weak self] result in
+            guard let self, generation == loadGeneration, current?.id == frame.id, flow.volume?.isAvailable == true,
                   flow.phase == .ready, activeInstallation !== flow else { return }
             switch result {
             case .success(let entries):
@@ -298,7 +278,7 @@ final class ArchiveModel {
         selection = []
         searchText = ""
         installation.showsCard = true
-        status = "已就绪 · \(installation.source.lastPathComponent)"
+        if job == nil { status = "已就绪 · \(installation.source.lastPathComponent)" }
     }
 
     func dismissZipInstallBanner() {
@@ -324,7 +304,6 @@ final class ArchiveModel {
         let password = passwords[frame.archive.path]
         let shouldTrashSource = trashSource && canTrashInstallSource
         activeInstallation = installation
-        cancelDMGEntriesLoad()
         Task {
             let message = await installation.install(password: password, expectedIdentity: frame.expectedIdentity,
                                                      options: options, admission: admission, trashSource: shouldTrashSource,
@@ -773,8 +752,17 @@ final class ArchiveModel {
 
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private enum OpeningPhase { case reading, detaching, mounting }
+    private var openingPhase: OpeningPhase?
     private(set) var openingArchive: URL?
-    private(set) var isOpeningDiskImage = false
+    var isOpeningDiskImage: Bool { openingPhase == .detaching || openingPhase == .mounting }
+    var openingArchiveMessage: String {
+        switch openingPhase {
+        case .detaching: return "正在卸载上一个映像…"
+        case .mounting: return "正在挂载磁盘映像…"
+        case .reading, nil: return "正在读取归档…"
+        }
+    }
     var rootArchive: URL? { openingArchive ?? trail.first?.archive }
     var shouldReopenRootArchive: Bool {
         guard openingArchive == nil, let installation = trail.first?.installation else { return false }
@@ -792,19 +780,20 @@ final class ArchiveModel {
         }
         let parentFrameID = resetTrail ? nil : current?.id
         loadTask?.cancel()
-        cancelDMGEntriesLoad()
+        installation?.cancelEntriesLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
         let previousMount = trail.compactMap { $0.installation?.volume }
             .first { $0.mounted.source.standardizedFileURL == url.standardizedFileURL }
         let detaching = resetTrail ? previousMount?.detachWhenIdle() : nil
         let detection = FormatDetector.detect(url)
+        let phaseAfterDetach: OpeningPhase = detection?.format.id == "dmg" ? .mounting : .reading
         openingArchive = resetTrail ? url : nil
-        isOpeningDiskImage = resetTrail && detection?.format.id == "dmg"
+        openingPhase = resetTrail ? (detaching == nil ? phaseAfterDetach : .detaching) : nil
         isLoading = true
         status = "正在读取 \(url.lastPathComponent)…"
         // 先退休旧帧并取消它的读取，再等待同一映像卸载。
-        if isOpeningDiskImage || detaching != nil {
+        if isOpeningDiskImage {
             trail = []
             selection = []
             searchText = ""
@@ -813,10 +802,14 @@ final class ArchiveModel {
             defer {
                 if loadGeneration == generation {
                     openingArchive = nil
-                    isOpeningDiskImage = false
+                    openingPhase = nil
                 }
             }
-            await detaching?.value
+            if let detaching {
+                await detaching.value
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                openingPhase = phaseAfterDetach
+            }
             await performLoad(
                 url: url,
                 detection: detection,
@@ -833,7 +826,7 @@ final class ArchiveModel {
         loadTask = nil
         loadGeneration &+= 1
         openingArchive = nil
-        isOpeningDiskImage = false
+        openingPhase = nil
         trail = []
         selection = []
         searchText = ""
@@ -886,7 +879,7 @@ final class ArchiveModel {
                         do {
                             if Task.isCancelled { throw ArchiveError.cancelled }
                             let plan = AppInstaller.inspectMountedDMG(at: mounted.mountPoint, entries: nil)
-                            let entries = plan == .plainFiles ? try list(mounted.mountPoint) : []
+                            let entries = plan == .plainFiles ? try await list(mounted.mountPoint) : []
                             return (mounted, entries, plan)
                         } catch {
                             DMGSession.detach(mounted)
@@ -1760,7 +1753,7 @@ extension ArchiveModel: TerminationHost {
         loadTask?.cancel()
         loadTask = nil
         openingArchive = nil
-        isOpeningDiskImage = false
+        openingPhase = nil
         trail = []
         cancelWindowWork()
         payloads.close()

@@ -115,21 +115,16 @@ struct DMGInstallView: View {
         }
     }
 
-    private var browseButton: some View {
-        Button {
-            model.browseDiskImage()
-        } label: {
+    @ViewBuilder private var browseButton: some View {
+        if model.isLoadingDMGEntries {
             HStack(spacing: Space.s) {
-                if model.isLoadingDMGEntries {
-                    ProgressView().controlSize(.small)
-                    Text("正在读取镜像内容…")
-                } else {
-                    Text("浏览镜像内容")
-                }
+                ProgressView().controlSize(.small)
+                Text("正在读取镜像内容…")
             }
+        } else {
+            Button("浏览镜像内容") { model.browseDiskImage() }
+                .buttonStyle(.borderless)
         }
-        .buttonStyle(.borderless)
-        .disabled(model.isLoadingDMGEntries)
     }
 
     private func installButton(_ title: String) -> some View {

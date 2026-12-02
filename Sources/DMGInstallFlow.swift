@@ -119,11 +119,11 @@ final class DMGVolume {
     }
 
     func readInBackground<Value: Sendable>(
-        _ read: @escaping @Sendable (MountedDMG) throws -> Value
+        _ read: @escaping @Sendable (MountedDMG) async throws -> Value
     ) async throws -> Value {
         guard !Task.isCancelled, beginReading() else { throw ArchiveError.cancelled }
         defer { endReading() }
-        let task = Task.detached(priority: Task.currentPriority) { [mounted] in try read(mounted) }
+        let task = Task.detached(priority: Task.currentPriority) { [mounted] in try await read(mounted) }
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
@@ -249,6 +249,7 @@ final class ArchiveInstallFlow {
     @ObservationIgnored private var retired = false
     @ObservationIgnored private var allowsExitConfirmation = true
     @ObservationIgnored private var appSizeTask: Task<Void, Never>?
+    private var entriesTask: Task<Void, Never>?
 
     init(source: URL, content: Content) {
         self.source = source
@@ -294,7 +295,31 @@ final class ArchiveInstallFlow {
 
     func size(for app: AppBundleCandidate) -> Int64? { appSizes[app.id] ?? app.size }
 
-    func calculateAppSizes(using directorySize: @escaping @Sendable (URL) throws -> Int64) {
+    var isLoadingEntries: Bool { entriesTask != nil }
+
+    func loadEntries(using list: @escaping @Sendable (URL) async throws -> [ArchiveEntry],
+                     completion: @escaping (Swift.Result<[ArchiveEntry], Error>) -> Void) {
+        guard !retired, phase == .ready, entriesTask == nil, let volume, volume.isAvailable else { return }
+        entriesTask = Task(priority: .userInitiated) { [weak self] in
+            let result: Swift.Result<[ArchiveEntry], Error>
+            do {
+                result = .success(try await volume.readInBackground { try await list($0.mountPoint) })
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled else { return }
+            self?.entriesTask = nil
+            completion(result)
+        }
+    }
+
+    func cancelEntriesLoad() {
+        guard let entriesTask else { return }
+        entriesTask.cancel()
+        self.entriesTask = nil
+    }
+
+    func calculateAppSizes(using directorySize: @escaping @Sendable (URL) async throws -> Int64) {
         guard !retired, phase == .ready, appSizeTask == nil, case let .dmg(volume, plan) = content else { return }
         let apps: [AppBundleCandidate]
         switch plan {
@@ -307,7 +332,7 @@ final class ArchiveInstallFlow {
         appSizeTask = Task(priority: .utility) { [weak self] in
             for app in pending {
                 guard !Task.isCancelled, volume.isAvailable else { break }
-                let size = try? await volume.readInBackground { _ in try directorySize(app.sourceURL) }
+                let size = try? await volume.readInBackground { _ in try await directorySize(app.sourceURL) }
                 guard !Task.isCancelled, volume.isAvailable else { break }
                 if let size { self?.appSizes[app.id] = size }
             }
@@ -327,6 +352,7 @@ final class ArchiveInstallFlow {
 
     func retire() {
         retired = true
+        cancelEntriesLoad()
         cancelAppSizeCalculation()
         stopExitConfirmation()
         volume?.detachWhenIdle()
@@ -360,6 +386,7 @@ final class ArchiveInstallFlow {
             return nil
         }
         guard !inputs.isEmpty, volume?.beginReading() != false else { return nil }
+        cancelEntriesLoad()
         cancelAppSizeCalculation()
         var copyOptions = options
         copyOptions.trashSourceOnSuccess = false

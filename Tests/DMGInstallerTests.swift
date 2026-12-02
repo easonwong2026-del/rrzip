@@ -286,7 +286,7 @@ private func testDMGRelativePathsAndSize() {
                "规范化卷路径后逐字节保留相对路径、排序和过滤规则", "\(entries.map(\.path))")
         expect(entries.first { $0.path == "链接" }?.symlinkTarget == "目录/.Trashes", "目录软链保留原目标")
         let size = try DMGSession.directorySize(at: root)
-        expect(size == 15, "应用大小只统计普通文件，不跟随目录软链")
+        expect(size == 8, "应用大小跳过 .DS_Store 且不跟随目录软链")
     }
 }
 

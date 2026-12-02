@@ -299,6 +299,7 @@ enum DMGSession {
         return entries
     }
 
+    // 安装卡片展示用的估算体积：不跟随软链，硬链接按文件条目计。
     static func directorySize(at directory: URL) throws -> Int64 {
         try checkReadCancellation(nil)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
@@ -313,6 +314,10 @@ enum DMGSession {
         var size: Int64 = 0
         for case let file as URL in files {
             try checkReadCancellation(nil)
+            if file.lastPathComponent == ".DS_Store" {
+                files.skipDescendants()
+                continue
+            }
             let values = try file.resourceValues(forKeys: keys)
             if values.isSymbolicLink != true, values.isRegularFile == true {
                 size += min(max(0, Int64(values.fileSize ?? 0)), Int64.max - size)
