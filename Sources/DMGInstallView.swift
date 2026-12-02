@@ -189,7 +189,7 @@ struct InstalledAppActions: View {
             } else if !applications.isEmpty {
                 Menu("打开应用") {
                     ForEach(applications, id: \.self) { app in
-                        Button(app.deletingPathExtension().lastPathComponent) { open(app) }
+                        Button(AppInstaller.localizedDisplayName(at: app)) { open(app) }
                     }
                 }
                 .menuStyle(.button)

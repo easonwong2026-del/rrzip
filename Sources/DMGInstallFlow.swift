@@ -187,7 +187,7 @@ final class ArchiveInstallFlow {
 
         var summary: String {
             applications.count == 1
-                ? "已安装「\(applications[0].deletingPathExtension().lastPathComponent)」"
+                ? "已安装「\(AppInstaller.localizedDisplayName(at: applications[0]))」"
                 : "已安装 \(applications.count) 个应用"
         }
     }
