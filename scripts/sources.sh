@@ -26,12 +26,17 @@ SHARED_STATE=(
     Sources/UniquePath.swift
 )
 
-# 主程序与测试共用的模型、界面流程和写入协调，扩展不编入这些文件。
+# test.sh 使用的主程序源码，扩展不编入这些文件。
 APP_ONLY=(
+    Sources/Model.swift
     Sources/ModelLoading.swift
     Sources/ModelInstall.swift
     Sources/ModelExport.swift
     Sources/ModelJobs.swift
+    Sources/Palette.swift
+    Sources/Batch.swift
+    Sources/Thumbnails.swift
+    Sources/SaveAs.swift
     Sources/CLI.swift
     Sources/ArchiveWriter.swift
     Sources/ArchiveIndex.swift

@@ -50,7 +50,6 @@ Entitlements/  扩展签名用；Assets/ 图标与 7zz；vendor/Catalog.json 格
 - `APP_ONLY`：主程序与测试共用、**扩展不编入**的模型 / 界面流程 / 写入协调
 - `FINDER_CORE`：访达菜单判定（`FinderSync/MenuBuilder.swift`）
 - `QUICKLOOK_CORE`：快速查看入口（测试也用真实控制器）
-- `scripts/test.sh` 另有一处硬编码清单（`Model` / `Palette` / `Batch` / `Thumbnails` / `SaveAs`），改这几个文件名要同步
 - 判断口径：要被扩展编进去 → `ARCHIVE_CORE` / `SHARED_STATE` / `FINDER_CORE` / `QUICKLOOK_CORE`；只被测试调用 → `APP_ONLY`；两者都不是 → 不要动清单。
 
 7-Zip 与沙盒：
