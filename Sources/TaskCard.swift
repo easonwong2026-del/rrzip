@@ -46,7 +46,7 @@ struct TaskCard: View {
                     Text("\(job.title)…")
                         .font(.system(size: 12, weight: .medium))
                     Text(job.detail)
-                        .font(.system(size: 10.5))
+                        .font(TypeScale.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -66,7 +66,7 @@ struct TaskCard: View {
             }
 
             if let fraction = job.fraction {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.m) {
                     ProgressView(value: min(max(fraction, 0), 1))
                         .tint(Palette.brand)
                         .accessibilityLabel("\(job.title)进度")
@@ -83,7 +83,7 @@ struct TaskCard: View {
                     .accessibilityLabel("\(job.title)正在进行")
             }
         }
-        .padding(12)
+        .padding(Space.xl)
         .frame(width: 330)
         .background(Palette.card, in: RoundedRectangle(cornerRadius: Metrics.radiusCard, style: .continuous))
         .overlay(
