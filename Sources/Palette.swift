@@ -59,6 +59,7 @@ enum Palette {
                                               darkAlpha: 0.20, lightAlpha: 0.14)
     static let selectionStroke = Color.adaptive(dark: 0x2FD3C5, light: 0x00C4B8,
                                                 darkAlpha: 0.36, lightAlpha: 0.26)
+    static let entryHoverOpacity: Double = 0.045
     /// 卡片 / 分组底色
     static let surface = 0.035
     /// 拖放悬停遮罩：可加入 / 可打开用品牌色，不可加入用中性语义色
@@ -120,8 +121,10 @@ enum Metrics {
     static let radiusPill: CGFloat = 4
     static let radiusRow: CGFloat = 6
     static let radiusThumb: CGFloat = 8
+    static let radiusIconTile: CGFloat = 9
     static let radiusCard: CGFloat = 10
     static let radiusHero: CGFloat = 18
+    static let entrySelectionStrokeWidth: CGFloat = 0.5
     static let installCardWidth: CGFloat = 440
     static let installHeroIcon: CGFloat = 72
     static let installRowIcon: CGFloat = 32

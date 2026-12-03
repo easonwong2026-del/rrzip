@@ -29,7 +29,7 @@ struct EntryRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Space.m) {
             EntryThumbnail(entry: entry, model: model, side: 20, corner: 4)
                 .frame(width: 20, height: 20)
 
@@ -55,7 +55,7 @@ struct EntryRow: View {
                     .help("嵌套压缩包，双击展开")
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: Space.m)
 
             Text(entry.isDirectory ? "—" : entry.displaySize)
                 .font(TypeScale.data())
@@ -67,18 +67,18 @@ struct EntryRow: View {
                 .foregroundStyle(.tertiary)
                 .frame(width: Metrics.dateColumn, alignment: .trailing)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, Space.m)
         .frame(height: rowHeight)
         .background(
             RoundedRectangle(cornerRadius: Metrics.radiusRow, style: .continuous)
                 .fill(selected
                       ? Palette.selectionFill
-                      : (hovering ? Color.primary.opacity(0.045) : .clear))
+                      : (hovering ? Color.primary.opacity(Palette.entryHoverOpacity) : .clear))
         )
         .overlay(
             RoundedRectangle(cornerRadius: Metrics.radiusRow, style: .continuous)
                 .strokeBorder(selected ? Palette.selectionStroke : .clear,
-                              lineWidth: 0.5)
+                              lineWidth: Metrics.entrySelectionStrokeWidth)
         )
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.activate(entry) }
@@ -165,27 +165,27 @@ struct ColumnRow: View {
     }
 
     var row: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Space.s) {
             EntryThumbnail(entry: entry, model: model, side: 16, corner: 3)
                 .frame(width: 16, height: 16)
             Text(entry.name)
                 .font(TypeScale.bodySmall)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer(minLength: 4)
+            Spacer(minLength: Space.xs)
             if entry.isDirectory {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.quaternary)
             }
         }
-        .padding(.horizontal, 6)
-        .frame(height: 24)
+        .padding(.horizontal, Space.s)
+        .frame(height: Metrics.columnRowHeight)
         .background(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(selected
                       ? Palette.selectionFill
-                      : (hovering ? Color.primary.opacity(0.045) : .clear))
+                      : (hovering ? Color.primary.opacity(Palette.entryHoverOpacity) : .clear))
         )
         .padding(.horizontal, 5)
         .contentShape(Rectangle())
@@ -236,17 +236,17 @@ struct IconTile: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 9)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, Space.xs)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: Metrics.radiusIconTile, style: .continuous)
                 .fill(selected
                       ? Palette.selectionFill
-                      : (hovering ? Color.primary.opacity(0.045) : .clear))
+                      : (hovering ? Color.primary.opacity(Palette.entryHoverOpacity) : .clear))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: Metrics.radiusIconTile, style: .continuous)
                 .strokeBorder(selected ? Palette.selectionStroke : .clear,
-                              lineWidth: 0.5)
+                              lineWidth: Metrics.entrySelectionStrokeWidth)
         )
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.activate(entry) }
