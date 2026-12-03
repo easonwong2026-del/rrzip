@@ -100,7 +100,7 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 
 断言基线规则：
 
-- 以当前 `main` 的 `scripts/check-tests.sh` 里的 `minimum` 为准（当前基线为 2732 项断言）。未合并的 PR 里的数字不算生效基线。
+- 断言门槛以 `scripts/check-tests.sh` 的 `minimum` 为唯一准则。
 - **只增不减**：数真的变多就在同一次提交里上调 `minimum`；数变少说明断言被删或 7zz 用例被跳过，去修根因，不要下调基线。
 - 数量变化要同步 `README.md` 里「完整套件运行 **N 项断言**」。
 - 加用例：放进对应主题文件的 `runXxxTests()`（`Tests/main.swift` 只做分组入口），断言统一用 `expect(_:_:_:)`。
