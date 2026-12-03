@@ -73,8 +73,10 @@ enum InstallError: LocalizedError, Equatable {
 }
 
 enum AppInstaller {
+    typealias Authorize = (String, String) throws -> Void
+
     static let defaultDestination = URL(fileURLWithPath: "/Applications", isDirectory: true)
-    private static let installLock = NSLock()
+    private static let installLock = DispatchSemaphore(value: 1)
     private static var fm: FileManager { .default }
     private static let runningAppExitStatus: Int32 = 42
     private enum AuthorizationError: Error { case targetRunning }
@@ -187,15 +189,16 @@ enum AppInstaller {
                            options: InstallOptions = .init(), jobID: UUID? = nil,
                            admission: Admission? = nil,
                            beforeTrashingSource: (() -> Void)? = nil,
-                           authorize: (String, String) throws -> Void = { try runAuthorizedScript($0, prompt: $1) },
+                           authorize: Authorize = { try runAuthorizedScript($0, prompt: $1) },
+                           beforePublish: () throws -> Void = {},
+                           onLockWait: ((URL) -> Void)? = nil,
                            checkRunning: (String?, URL) -> [pid_t] = runningProcessIDs) throws -> URL {
         guard let admitted = admission ?? Admission(label: sourceApp.lastPathComponent) else {
             throw InstallError.rejectedByTermination
         }
         defer { if admission == nil { admitted.finish() } }
 
-        let destination = try installLock.withLock {
-            try TaskRegistry.checkCancellation(jobID)
+        let destination = try withInstallLock(jobID: jobID, onWait: { onLockWait?(sourceApp) }) {
             guard let app = appBundle(at: sourceApp) else { throw InstallError.invalidAppBundle(sourceApp.path) }
             let directory = options.destinationDirectory.resolvingSymlinksInPath().standardizedFileURL
             let target = directory.appendingPathComponent(app.name, isDirectory: true)
@@ -214,7 +217,11 @@ enum AppInstaller {
             if fm.isWritableFile(atPath: directory.path),
                targetType == nil || fm.isWritableFile(atPath: target.path) {
                 try installDirectly(from: app.sourceURL, to: target, replacing: targetType != nil, jobID: jobID,
-                                    beforeCommit: checkTargetIsIdle)
+                                    beforeCommit: {
+                    try checkTargetIsIdle()
+                    try TaskRegistry.checkCancellation(jobID)
+                    try beforePublish()
+                })
             } else {
                 guard options.allowAdminAuthorization else { throw InstallError.destinationNotWritable(target.path) }
                 try TaskRegistry.checkCancellation(jobID)
@@ -238,9 +245,23 @@ enum AppInstaller {
         return destination
     }
 
+    private static func withInstallLock<T>(jobID: UUID?, onWait: () -> Void, _ work: () throws -> T) throws -> T {
+        try TaskRegistry.checkCancellation(jobID)
+        while installLock.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+            onWait()
+            try TaskRegistry.checkCancellation(jobID)
+        }
+        defer { installLock.signal() }
+        try TaskRegistry.checkCancellation(jobID)
+        return try work()
+    }
+
     static func installAppFromZip(archive: URL, candidate: ZipAppCandidate, password: String? = nil,
                                   options: InstallOptions = .init(), jobID: UUID? = nil,
-                                  admission: Admission? = nil) throws -> URL {
+                                  admission: Admission? = nil,
+                                  authorize: Authorize = { try runAuthorizedScript($0, prompt: $1) },
+                                  beforePublish: () throws -> Void = {},
+                                  onLockWait: ((URL) -> Void)? = nil) throws -> URL {
         try TaskRegistry.checkCancellation(jobID)
         let staging = try makePrivateDirectory(in: fm.temporaryDirectory, prefix: "rrzip-zip-install-")
         defer { try? fm.removeItem(at: staging) }
@@ -275,7 +296,8 @@ enum AppInstaller {
         guard appBundle(at: app) != nil else { throw InstallError.invalidAppBundle(inspected.name) }
         try validateBundleLinks(in: app)
         return try installApp(from: app, sourceArchiveForTrash: archive, options: options, jobID: jobID,
-                              admission: admission)
+                              admission: admission, authorize: authorize, beforePublish: beforePublish,
+                              onLockWait: onLockWait)
     }
 
     private static func appBundle(at url: URL, size: Int64? = nil) -> AppBundleCandidate? {
@@ -381,9 +403,8 @@ enum AppInstaller {
                                                    prefix: ".rrzip-install-")
             defer { try? fm.removeItem(at: staging) }
             let stagedApp = staging.appendingPathComponent(source.lastPathComponent, isDirectory: true)
-            try ditto(["--", source.path, stagedApp.path])
+            try ditto(["--", source.path, stagedApp.path], jobID: jobID)
             try beforeCommit()
-            try TaskRegistry.checkCancellation(jobID)
             if replacing {
                 _ = try fm.replaceItemAt(destination, withItemAt: stagedApp, options: .usingNewMetadataOnly)
             } else {
