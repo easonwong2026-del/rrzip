@@ -229,8 +229,8 @@ struct BatchSheet: View {
             .frame(width: 120)
             .disabled(runner.running)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.xxl)
+        .padding(.vertical, Space.l)
     }
 
     private var list: some View {
@@ -257,7 +257,7 @@ struct BatchSheet: View {
                             .font(.system(size: 9.5).monospacedDigit())
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Space.xxl)
                     .padding(.vertical, 5)
                     Divider().padding(.leading, 38)
                 }
@@ -317,8 +317,8 @@ struct BatchSheet: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.xxl)
+        .padding(.vertical, Space.l)
         .background(.bar)
         .overlay(alignment: .top) { Hairline() }
     }
