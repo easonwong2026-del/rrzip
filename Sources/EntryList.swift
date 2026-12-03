@@ -150,7 +150,7 @@ extension ContentView {
     }
 
     var listHeader: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Space.m) {
             headerCell("名称", key: .name, leading: 28, alignLeading: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             headerCell("大小", key: .size, leading: 0, alignLeading: false)
@@ -160,7 +160,7 @@ extension ContentView {
         }
         .font(TypeScale.caption.weight(.semibold))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Space.m * 2)
         .frame(height: 26)
         .background(Color.primary.opacity(0.025))
         .overlay(alignment: .bottom) { Hairline() }
@@ -218,8 +218,8 @@ extension ContentView {
                     .id(entry.id)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
             .background(EntryScrollTopMarker(tick: entryScrollTopTick))
             .overlay { listRevealMarker }
         }
@@ -239,7 +239,7 @@ extension ContentView {
             metrics: { index, contentHeight in
                 // 从底部反推：不用假设顶部内边距，行高是唯一常量
                 let height = listRowHeight
-                let y = contentHeight - 6 - CGFloat(entries.count - index) * height
+                let y = contentHeight - Space.s - CGFloat(entries.count - index) * height
                 return (y: y, height: height)
             }
         )
@@ -299,7 +299,7 @@ extension ContentView {
                     ColumnRow(entry: entry, model: model, hover: hover, selected: selected)
                 }
             }
-            .padding(.bottom, 6)
+            .padding(.bottom, Space.s)
             .overlay {
                 // 只有最后一列会承接键盘导航，其余列不用跟
                 if isLast {
@@ -309,7 +309,7 @@ extension ContentView {
                         index: model.firstSelectedIndex,
                         metrics: { index, contentHeight in
                             let height = Metrics.columnRowHeight
-                            return (y: contentHeight - 6 - CGFloat(items.count - index) * height,
+                            return (y: contentHeight - Space.s - CGFloat(items.count - index) * height,
                                     height: height)
                         }
                     )
