@@ -4,6 +4,39 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+argument_count=$#
+optimization=-O
+test_args=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --fast) optimization=-Onone ;;
+        --only)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                echo '错误：--only 需要逗号分隔的测试组名' >&2
+                exit 2
+            fi
+            test_args+=("$1" "$2")
+            shift
+            ;;
+        -h|--help)
+            if [ "$argument_count" -ne 1 ]; then
+                echo '错误：-h/--help 必须单独使用' >&2
+                exit 2
+            fi
+            printf '%s\n' '用法：./scripts/test.sh [--fast] [--only group1,group2]' \
+                '      ./scripts/test.sh -h | --help' \
+                '  --fast  使用 -Onone 编译（默认 -O）' \
+                '  --only  按组名的前缀筛选，忽略大小写（默认运行全部组）'
+            exit 0
+            ;;
+        *)
+            printf '错误：未知选项 %s（用 --help 查看用法）\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
 # 测试期止血："在访达中显示"每调一次就新开一个访达窗口（不复用），一轮完整套件会在
 # 临时目录里唤起好几次，跑几轮累积几十个窗口后 Finder 常驻内存与 CPU 都下不来。
 # 只关测试进程里的唤起，真实用户不设这个变量，行为不变。
@@ -46,15 +79,14 @@ fi
 
 echo "==> 编译测试"
 mkdir -p build
-xcrun swiftc -O -swift-version 5 -strict-concurrency=complete -warnings-as-errors \
+xcrun swiftc "$optimization" -swift-version 5 -strict-concurrency=complete -warnings-as-errors \
     -target arm64-apple-macos14.0 \
     -framework UserNotifications -framework QuickLookUI -larchive \
     -o build/rrzip-tests \
     "${ARCHIVE_CORE[@]}" "${SHARED_STATE[@]}" "${APP_ONLY[@]}" "${FINDER_CORE[@]}" \
-    Sources/Model.swift Sources/Palette.swift Sources/Batch.swift Sources/Thumbnails.swift Sources/SaveAs.swift \
     "${QUICKLOOK_CORE[@]}" Tests/*.swift
 
 if [ -x "$ROOT/Assets/7zz" ]; then cp "$ROOT/Assets/7zz" build/7zz; fi
 
 echo "==> 运行"
-./build/rrzip-tests "$FIX"
+./build/rrzip-tests "$FIX" "${test_args[@]}"
