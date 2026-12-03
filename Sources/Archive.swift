@@ -3,6 +3,7 @@
 //
 import Darwin
 import Foundation
+import os
 
 /// 一层归档的条目
 struct ArchiveEntry: Identifiable, Hashable {
@@ -480,19 +481,16 @@ enum Tar {
 
 /// 每个任务独立占位，子进程退出后仍保留占位，供引擎回退或密码重试使用。
 enum TaskRegistry {
-    private struct State {
+    private struct State: Sendable {
         var claimed: Set<UUID> = []
         var processes: [UUID: Process] = [:]
         var cancelledIDs: Set<UUID> = []
     }
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var state = State()
+    private static let state = OSAllocatedUnfairLock(initialState: State())
 
-    private static func withState<T>(_ body: (inout State) -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body(&state)
+    private static func withState<T: Sendable>(_ body: @Sendable (inout State) -> T) -> T {
+        state.withLock(body)
     }
 
     static func claim(_ id: UUID) throws {
@@ -605,17 +603,11 @@ enum SevenZip {
     private static let percentRegex = try? NSRegularExpression(pattern: #"(\d{1,3})%"#)
     private static let diagnosticBufferLimit = 65_536
 
-    /// 测试用：最近启动过的 7zz 参数（按顺序，只留最后 64 次）。用来证明拦截发生在
-    /// **启动 7zz 之前**。正式路径上只是一个有界的小记录，不影响任何行为。
-    nonisolated(unsafe) private static var testingLaunches: [[String]] = []
-    private static let testingLock = NSLock()
-    static var launchLog: [[String]] {
-        testingLock.lock(); defer { testingLock.unlock() }
-        return testingLaunches
-    }
+    /// 测试用：按顺序保留最近 64 次 7zz 启动的脱敏参数，用来证明拦截发生在启动之前。
+    private static let testingLaunches = OSAllocatedUnfairLock(initialState: [[String]]())
+    static var launchLog: [[String]] { testingLaunches.withLock { $0 } }
     static func clearLaunchLog() {
-        testingLock.lock(); defer { testingLock.unlock() }
-        testingLaunches = []
+        testingLaunches.withLock { $0 = [] }
     }
 
     @discardableResult
@@ -635,10 +627,15 @@ enum SevenZip {
         }
         process.arguments = fullArgs
         if let cwd { process.currentDirectoryURL = cwd }
-        testingLock.lock()
-        testingLaunches.append(fullArgs)
-        if testingLaunches.count > 64 { testingLaunches.removeFirst(testingLaunches.count - 64) }
-        testingLock.unlock()
+        let redactedArgs = fullArgs.map { argument in
+            // 按字节识别 ASCII 开关，覆盖以组合字符开头的口令。
+            let bytes = argument.utf8
+            return bytes.starts(with: "-p".utf8) && bytes.count > 2 ? "-p***" : argument
+        }
+        testingLaunches.withLock { launches in
+            launches.append(redactedArgs)
+            if launches.count > 64 { launches.removeFirst(launches.count - 64) }
+        }
 
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = "en_US.UTF-8"

@@ -491,13 +491,14 @@ private func testDMGInstallTransitions() {
         let installed = destination.appendingPathComponent("Lark.app")
         let trace = OSAllocatedUnfairLock(initialState: [String]())
         var hooks = ArchiveInstallFlow.Hooks()
-        hooks.install = { input, options, admission in
+        hooks.install = { input, options, admission, jobID, authorize, beforePublish in
             let stopped = trace.withLock {
                 $0.append("install")
                 return $0.contains("exit")
             }
             guard case .app(let candidate) = input else { throw InstallError.invalidAppBundle(input.name) }
-            return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission,
+            return try AppInstaller.installApp(from: candidate.sourceURL, options: options, jobID: jobID,
+                                               admission: admission, authorize: authorize, beforePublish: beforePublish,
                                                checkRunning: { _, _ in stopped ? [] : [12345] })
         }
         hooks.exitApp = { _, _ in
@@ -538,7 +539,7 @@ private func testDMGInstallTransitions() {
         }
         expect(waitUntil { work.started.contains("解压") }, "安装前解压任务已开始")
         var failedHooks = hooks
-        failedHooks.install = { _, _, _ in throw InstallError.copyFailed("测试安装失败") }
+        failedHooks.install = { _, _, _, _, _, _ in throw InstallError.copyFailed("测试安装失败") }
         model.installCurrentApp(trashSource: false, options: fixture.option(destination), hooks: failedHooks)
         expect(model.status == "正在解压…", "开始安装时保留解压任务状态")
         expect(waitUntil { model.activeInstallation == nil }, "解压期间失败的安装已收尾")
@@ -620,12 +621,13 @@ private func testWindowLeavesDuringCopy() {
             let finishCopy = DispatchSemaphore(value: 0)
             defer { finishCopy.signal() }
             var hooks = ArchiveInstallFlow.Hooks()
-            hooks.install = { input, options, admission in
+            hooks.install = { input, options, admission, jobID, authorize, beforePublish in
                 copying.withLock { $0 = true }
                 guard case .app(let candidate) = input, finishCopy.wait(timeout: .now() + 15) == .success else {
                     throw InstallError.copyFailed("测试等待超时")
                 }
-                return try AppInstaller.installApp(from: candidate.sourceURL, options: options, admission: admission)
+                return try AppInstaller.installApp(from: candidate.sourceURL, options: options, jobID: jobID,
+                                                   admission: admission, authorize: authorize, beforePublish: beforePublish)
             }
             model.installCurrentApp(trashSource: false, options: fixture.option(destination), hooks: hooks)
             expect(waitUntil { copying.withLock { $0 } }, "已开始读取安装来源")
@@ -694,6 +696,284 @@ private func testZipInstallBanner() {
 }
 
 @MainActor
+private func testCancelZipInstall() {
+    installFlowScenario("取消 ZIP 安装与等待授权") { fixture, model in
+        let source = try fixture.directory("source")
+        let name = "Example.app"
+        let app = try fixture.app(name, in: source, version: "2.0")
+        let archive = fixture.root.appendingPathComponent("app.zip")
+        try fixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, archive.path])
+        guard openInstallArchive(archive, in: model), let flow = model.installation else { return }
+        let destination = try fixture.directory("applications")
+        let oldApp = try fixture.app(name, in: destination, version: "1.0")
+        let plist = oldApp.appendingPathComponent("Contents/Info.plist")
+        let original = try Data(contentsOf: plist)
+        let receivedID = OSAllocatedUnfairLock(initialState: UUID?.none)
+        let receivedCancel = OSAllocatedUnfairLock(initialState: false)
+        let resumeCopy = DispatchSemaphore(value: 0)
+        defer { resumeCopy.signal() }
+        var hooks = ArchiveInstallFlow.Hooks()
+        let install = hooks.install
+        hooks.install = { input, options, admission, jobID, authorize, beforePublish in
+            do {
+                return try install(input, options, admission, jobID, authorize) {
+                    receivedID.withLock { $0 = jobID }
+                    guard resumeCopy.wait(timeout: .now() + 15) == .success else {
+                        throw InstallError.copyFailed("测试等待超时")
+                    }
+                    try beforePublish()
+                }
+            } catch ArchiveError.cancelled {
+                receivedCancel.withLock { $0 = true }
+                throw ArchiveError.cancelled
+            }
+        }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        let copying = waitUntil { receivedID.withLock { $0 } != nil }
+        expect(copying && flow.isInstalling && flow.canCancelInstall, "ZIP 已复制到同卷暂存，发布前仍可取消")
+        guard let jobID = receivedID.withLock({ $0 }) else { return }
+        let staged = try fixture.fm.contentsOfDirectory(atPath: destination.path)
+        expect(staged.contains { $0.hasPrefix(".rrzip-install-") }, "发布前目标同卷已有暂存")
+        flow.cancelInstall()
+        expect(flow.isInstalling && !flow.canCancelInstall && flow.installProgressMessage == "正在取消安装…",
+               "ZIP 在执行体收尾前显示正在取消")
+        expect(TaskRegistry.wasCancelled(jobID), "取消的是 ZIP 安装钩子收到的任务 ID")
+        resumeCopy.signal()
+        expect(waitUntil { model.activeInstallation == nil }, "取消的 ZIP 安装收尾")
+        expect(receivedCancel.withLock { $0 } && flow.phase == .ready && model.notice == "已取消安装",
+               "ZIP 安装器观察到取消并回到就绪")
+        expect(!TaskRegistry.wasCancelled(jobID) && model.formalWrites.isEmpty, "取消后释放任务 ID 和安装登记")
+        let entries = try fixture.fm.contentsOfDirectory(atPath: destination.path)
+        expect(entries == [name] && (try? Data(contentsOf: plist)) == original,
+               "取消后目标只保留原样的旧应用")
+        expect(fixture.fm.fileExists(atPath: archive.path), "取消后保留选中了回收的源 ZIP")
+
+        try fixture.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: destination.path)
+        defer { try? fixture.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path) }
+        let resumeAuthorization = DispatchSemaphore(value: 0)
+        defer { resumeAuthorization.signal() }
+        hooks.install = { input, options, admission, jobID, authorize, beforePublish in
+            receivedID.withLock { $0 = jobID }
+            return try install(input, options, admission, jobID, authorize, beforePublish)
+        }
+        hooks.authorize = { _, _ in
+            guard resumeAuthorization.wait(timeout: .now() + 15) == .success else {
+                throw InstallError.copyFailed("测试等待超时")
+            }
+            throw InstallError.authorizationCancelled
+        }
+        model.installCurrentApp(trashSource: false, options: InstallOptions(destinationDirectory: destination), hooks: hooks)
+        let authorizing = waitUntil { flow.isInstalling && flow.installProgressMessage == "正在等待授权，无法取消" }
+        expect(authorizing && !flow.canCancelInstall, "ZIP 提权时禁用取消并显示原因")
+        guard authorizing, let retryID = receivedID.withLock({ $0 }) else { return }
+        flow.cancelInstall()
+        expect(retryID != jobID && !TaskRegistry.wasCancelled(retryID), "重试使用新的 ID，等待授权时不提交取消")
+        resumeAuthorization.signal()
+        expect(waitUntil { model.activeInstallation == nil } && flow.phase == .ready && model.notice == "已取消安装",
+               "系统取消授权后回到就绪")
+    }
+}
+
+@MainActor
+private func testQuitAfterZipPublish() {
+    installFlowScenario("ZIP 最终发布与退出") { fixture, model in
+        let source = try fixture.directory("source")
+        let app = try fixture.app("Example.app", in: source, version: "2.0")
+        let archive = fixture.root.appendingPathComponent("app.zip")
+        try fixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, archive.path])
+        guard openInstallArchive(archive, in: model), let flow = model.installation else { return }
+        let destination = try fixture.directory("applications")
+        try fixture.app("Example.app", in: destination, version: "1.0")
+        let coordinator = TerminationCoordinator()
+        coordinator.host = model
+        coordinator.defersPrompt = false
+        coordinator.ask = { .cancelAndQuit }
+        defer { FormalWriteLedger.shared.reset() }
+        let committing = OSAllocatedUnfairLock(initialState: UUID?.none)
+        let published = OSAllocatedUnfairLock(initialState: false)
+        let publish = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        defer { publish.signal(); finish.signal() }
+        var hooks = ArchiveInstallFlow.Hooks()
+        let install = hooks.install
+        hooks.install = { input, options, admission, jobID, authorize, beforePublish in
+            let url = try install(input, options, admission, jobID, authorize) {
+                try beforePublish()
+                committing.withLock { $0 = jobID }
+                guard publish.wait(timeout: .now() + 15) == .success else {
+                    throw InstallError.copyFailed("测试等待超时")
+                }
+            }
+            published.withLock { $0 = true }
+            guard finish.wait(timeout: .now() + 15) == .success else { throw InstallError.copyFailed("测试等待超时") }
+            return url
+        }
+        hooks.trash = { try FileManager.default.removeItem(at: $0) }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { committing.withLock { $0 } != nil }, "进入最终提交后暂停实际发布")
+        guard let jobID = committing.withLock({ $0 }) else { return }
+        expect(!flow.canCancelInstall && flow.installProgressMessage == "正在完成安装…"
+               && AppInstaller.inspectExistingApp(named: "Example.app", in: destination)?.shortVersion == "1.0",
+               "旧版仍在时就已关闭最终发布的取消入口")
+        flow.cancelInstall()
+        expect(!TaskRegistry.wasCancelled(jobID), "进入最终发布后拒绝取消")
+        publish.signal()
+        expect(waitUntil { published.withLock { $0 } }, "新版已发布但安装结果尚未交回流程")
+        expect(!flow.canCancelInstall && model.activeInstallation === flow
+               && AppInstaller.inspectExistingApp(named: "Example.app", in: destination)?.shortVersion == "2.0",
+               "最终发布返回前保持禁用取消并保留新版")
+        expect(coordinator.requestTermination() == .terminateLater && coordinator.state == .cancelling
+               && coordinator.terminateCount == 0 && !TaskRegistry.wasCancelled(jobID), "退出等待已进入最终提交的任务")
+        expect(fixture.fm.fileExists(atPath: archive.path), "源 ZIP 等安装结果确认后才回收")
+        finish.signal()
+        expect(waitUntil { coordinator.terminateCount == 1 && model.activeInstallation == nil }, "最终提交和回收收尾后退出")
+        expect(flow.result?.sourceTrashed == true && !fixture.fm.fileExists(atPath: archive.path),
+               "最终提交成功且未受理取消，按原选择回收源 ZIP")
+    }
+}
+
+@MainActor
+private func testQuitWhileWaitingForInstallLock() {
+    installFlowScenario("取消等待安装锁的 ZIP") { fixture, first in
+        let registry = WindowSessionRegistry()
+        let second = registry.makeModel()
+        registry.register(first)
+        registry.register(second)
+        defer { second.closeWindow() }
+        let destination = try fixture.directory("applications")
+        let name = "Example.app"
+        try fixture.app(name, in: destination, version: "1.0")
+        func makeZip(_ version: String) throws -> URL {
+            let folder = try fixture.directory(version)
+            let app = try fixture.app(name, in: folder, version: version)
+            let zip = folder.appendingPathComponent("app.zip")
+            try fixture.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, zip.path])
+            return zip
+        }
+        let firstZip = try makeZip("2.0")
+        let secondZip = try makeZip("3.0")
+        guard openInstallArchive(firstZip, in: first), let firstFlow = first.installation,
+              openInstallArchive(secondZip, in: second), let secondFlow = second.installation else { return }
+        try fixture.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: destination.path)
+        defer { try? fixture.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path) }
+        let releaseAuthorization = DispatchSemaphore(value: 0)
+        defer { releaseAuthorization.signal() }
+        var firstHooks = ArchiveInstallFlow.Hooks()
+        firstHooks.authorize = { script, _ in
+            guard releaseAuthorization.wait(timeout: .now() + 30) == .success else {
+                throw InstallError.copyFailed("测试等待超时")
+            }
+            let result = try InstallerProcess.run("/bin/sh", ["-c", script])
+            guard result.status == 0 else { throw InstallError.copyFailed(result.message) }
+        }
+        first.installCurrentApp(trashSource: false, options: InstallOptions(destinationDirectory: destination), hooks: firstHooks)
+        let authorizing = waitUntil { firstFlow.installProgressMessage == "正在等待授权，无法取消" }
+        expect(authorizing, "第一个同名 ZIP 安装持锁等待模拟授权")
+        guard authorizing else { return }
+        try fixture.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
+
+        let blocked = OSAllocatedUnfairLock(initialState: Optional<(id: UUID, staging: URL)>.none)
+        var secondHooks = ArchiveInstallFlow.Hooks()
+        secondHooks.install = { input, options, admission, jobID, authorize, beforePublish in
+            guard case let .zip(archive, candidate, password) = input else { throw InstallError.invalidAppBundle(input.name) }
+            return try AppInstaller.installAppFromZip(archive: archive, candidate: candidate, password: password,
+                                                      options: options, jobID: jobID, admission: admission,
+                                                      authorize: authorize, beforePublish: beforePublish, onLockWait: { app in
+                blocked.withLock { $0 = (jobID, app.deletingLastPathComponent().deletingLastPathComponent()) }
+            })
+        }
+        second.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: secondHooks)
+        expect(waitUntil { blocked.withLock { $0 } != nil }, "第二个同名 ZIP 解包后实际等待安装锁")
+        guard let worker = blocked.withLock({ $0 }) else { return }
+        let beforeCancel = try fixture.fm.contentsOfDirectory(atPath: destination.path)
+        expect(fixture.fm.fileExists(atPath: worker.staging.path) && beforeCancel == [name]
+               && AppInstaller.inspectExistingApp(named: name, in: destination)?.shortVersion == "1.0",
+               "等待者已持有 ZIP 解包暂存，同一目标尚未开始复制或发布")
+
+        let coordinator = TerminationCoordinator()
+        coordinator.host = registry
+        coordinator.defersPrompt = false
+        coordinator.ask = { .cancelAndQuit }
+        defer { FormalWriteLedger.shared.reset() }
+        expect(coordinator.workload.appInstalls == 2 && coordinator.requestTermination() == .terminateLater,
+               "两个安装计入退出收尾")
+        expect(TaskRegistry.wasCancelled(worker.id), "取消并退出标记等待安装锁的任务")
+        expect(waitUntil(5) { second.activeInstallation == nil }, "持锁安装仍在授权时等待者独立退出")
+        expect(secondFlow.phase == .ready && second.notice == "已取消安装" && fixture.fm.fileExists(atPath: secondZip.path)
+               && !fixture.fm.fileExists(atPath: worker.staging.path), "等待者清理 ZIP 暂存并保留源归档")
+        expect(first.activeInstallation === firstFlow && coordinator.workload.appInstalls == 1
+               && coordinator.terminateCount == 0, "退出只等待仍在授权的安装")
+        releaseAuthorization.signal()
+        expect(waitUntil { coordinator.terminateCount == 1 && first.activeInstallation == nil }, "持锁安装结束后正常退出")
+        expect(AppInstaller.inspectExistingApp(named: name, in: destination)?.shortVersion == "2.0"
+               && firstFlow.result?.applications.count == 1 && secondFlow.installed.isEmpty,
+               "同一目标只由持锁安装发布，等待者没有覆盖它")
+    }
+}
+
+@MainActor
+private func testQuitDuringMultiAppInstall(afterFirstPublish: Bool = false) {
+    installFlowScenario(afterFirstPublish ? "首个应用发布后取消多应用安装" : "退出时取消多应用安装") { fixture, model in
+        let source = try fixture.directory("source")
+        let destination = try fixture.directory("applications")
+        for name in ["A.app", "B.app", "C.app"] { try fixture.app(name, in: source, version: "2.0") }
+        try fixture.app("B.app", in: destination, version: "1.0")
+        let image = try fixture.image("multi-cancel", from: source)
+        guard openInstallArchive(image, in: model), let flow = model.installation else { return }
+        let registry = WindowSessionRegistry()
+        registry.register(model)
+        let coordinator = TerminationCoordinator()
+        coordinator.host = registry
+        coordinator.defersPrompt = false
+        coordinator.ask = { .cancelAndQuit }
+        defer { FormalWriteLedger.shared.reset() }
+        let staged = OSAllocatedUnfairLock(initialState: UUID?.none)
+        let resumeCommit = DispatchSemaphore(value: 0)
+        defer { resumeCommit.signal() }
+        var hooks = ArchiveInstallFlow.Hooks()
+        hooks.install = { input, options, admission, jobID, authorize, beforePublish in
+            guard case .app(let app) = input else { throw InstallError.invalidAppBundle(input.name) }
+            func pause() {
+                staged.withLock { $0 = jobID }
+                _ = resumeCommit.wait(timeout: .now() + 15)
+            }
+            var checks = 0
+            let url = try AppInstaller.installApp(from: app.sourceURL, options: options, jobID: jobID,
+                                                 admission: admission, authorize: authorize, beforePublish: beforePublish,
+                                                 checkRunning: { _, _ in
+                checks += 1
+                if !afterFirstPublish, app.name == "B.app", checks == 2 { pause() }
+                return []
+            })
+            if afterFirstPublish, app.name == "A.app" { pause() }
+            return url
+        }
+        model.installCurrentApp(trashSource: true, options: fixture.option(destination), hooks: hooks)
+        expect(waitUntil { staged.withLock { $0 } != nil }, "多应用安装到达预定取消点")
+        guard let jobID = staged.withLock({ $0 }) else { return }
+        let beforeCancel = try fixture.fm.contentsOfDirectory(atPath: destination.path)
+        if afterFirstPublish {
+            expect(flow.canCancelInstall && flow.installed.isEmpty && Set(beforeCancel) == ["A.app", "B.app"],
+                   "首个应用已发布尚未回报，可以取消后续安装")
+        } else {
+            expect(beforeCancel.contains { $0.hasPrefix(".rrzip-install-") }, "第二个应用已写入同卷暂存尚未发布")
+        }
+        expect(coordinator.requestTermination() == .terminateLater && coordinator.state == .cancelling,
+               "取消并退出等待安装收尾")
+        expect(TaskRegistry.wasCancelled(jobID) && coordinator.terminateCount == 0, "退出协调取消安装且等待清理")
+        resumeCommit.signal()
+        expect(waitUntil { coordinator.terminateCount == 1 && model.activeInstallation == nil }, "回滚后正常退出")
+        let afterCancel = try fixture.fm.contentsOfDirectory(atPath: destination.path)
+        expect(Set(afterCancel) == ["A.app", "B.app"] && flow.installed.map(\.lastPathComponent) == ["A.app"],
+               "保留已完成的 A 和先前的 B，后续 C 未安装，暂存已清理")
+        expect(AppInstaller.inspectExistingApp(named: "B.app", in: destination)?.shortVersion == "1.0",
+               "取消安装保留 B 的旧版本")
+        expect(flow.phase == .ready && model.notice == "已安装 1 个应用。已取消安装"
+               && fixture.fm.fileExists(atPath: image.path), "部分安装给出取消提示并保留源 DMG")
+    }
+}
+
+@MainActor
 private func testNestedZipKeepsSource() {
     installFlowScenario("嵌套 ZIP 禁用回收") { fixture, model in
         let source = try fixture.directory("source")
@@ -745,6 +1025,11 @@ func runDMGInstallFlowTests() {
         testReopenFinishedDMG()
         testWindowLeavesDuringCopy()
         testZipInstallBanner()
+        testCancelZipInstall()
+        testQuitAfterZipPublish()
+        testQuitWhileWaitingForInstallLock()
+        testQuitDuringMultiAppInstall()
+        testQuitDuringMultiAppInstall(afterFirstPublish: true)
         testNestedZipKeepsSource()
     }
 }

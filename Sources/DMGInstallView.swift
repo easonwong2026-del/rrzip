@@ -47,6 +47,13 @@ struct DMGInstallView: View {
             } else {
                 ProgressView().controlSize(.small)
             }
+            if let message = flow.installProgressMessage {
+                Text(message).font(TypeScale.label).foregroundStyle(.secondary)
+            }
+            Button("取消安装") { flow.cancelInstall() }
+                .buttonStyle(.bordered)
+                .font(TypeScale.bodySmall)
+                .disabled(!flow.canCancelInstall)
         case .ready:
             readyContent
         }

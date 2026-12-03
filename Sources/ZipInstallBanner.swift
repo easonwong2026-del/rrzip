@@ -57,7 +57,12 @@ struct ZipInstallBanner: View {
                 .font(TypeScale.bodySmall.weight(.medium))
                 .disabled(model.activeInstallation != nil || model.isTerminating)
         case .installing:
-            ProgressView("正在安装…").controlSize(.small).font(TypeScale.bodySmall)
+            ProgressView(flow.installProgressMessage ?? "正在安装…").controlSize(.small).font(TypeScale.bodySmall)
+            Button("取消安装") { flow.cancelInstall() }
+                .buttonStyle(.bordered)
+                .font(TypeScale.bodySmall)
+                .fixedSize()
+                .disabled(!flow.canCancelInstall)
         case .finished(let result):
             InstalledAppActions(applications: result.applications)
         }

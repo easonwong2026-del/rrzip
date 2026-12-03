@@ -177,7 +177,8 @@ final class TerminationCoordinator {
                 lines.append("有 \(batchVerifications) 批校验正在进行，可以等待完成或取消。")
             }
             if appInstalls > 0 {
-                lines.append("有 \(appInstalls) 项应用安装正在进行，退出会等待安装收尾。")
+                lines.append("有 \(appInstalls) 项应用安装正在进行。取消时会停止可取消的安装并等待清理。"
+                             + "正在等待管理员授权的安装无法取消，请先处理系统授权。")
             }
             if jobs > 0 {
                 lines.append("「取消任务并退出」会取消队列里的压缩 / 解压，并等待它们收尾。")

@@ -374,6 +374,17 @@ private func testDMGMultiPartitionFallback() {
         guard let node = entities?.first(where: { $0["content-hint"] as? String == "GUID_partition_scheme" })?["dev-entry"] as? String else {
             throw DMGError.mountFailed("测试映像未返回整盘设备")
         }
+        let attachedInfo = try fixture.run(hdiutil, ["info", "-plist"])
+        let attachedImages = (try PropertyListSerialization.propertyList(from: attachedInfo, format: nil)
+                              as? [String: Any])?["images"] as? [[String: Any]]
+        guard attachedImages?.contains(where: { attached in
+            guard let path = attached["image-path"] as? String,
+                  URL(fileURLWithPath: path).resolvingSymlinksInPath() == image.resolvingSymlinksInPath(),
+                  let attachedEntities = attached["system-entities"] as? [[String: Any]] else { return false }
+            return attachedEntities.contains { $0["dev-entry"] as? String == node }
+        }) == true else {
+            throw DMGError.mountFailed("测试映像与整盘设备归属不符")
+        }
         do {
             try fixture.run(diskutil, ["partitionDisk", node, "GPT", "HFS+", names[0], "20m", "HFS+", names[1], "0b"])
         } catch {
