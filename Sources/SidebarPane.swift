@@ -22,8 +22,8 @@ extension ContentView {
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.horizontal, Space.xxl)
+            .padding(.top, Space.l)
             .padding(.bottom, 5)
 
             ScrollView {
@@ -46,8 +46,8 @@ extension ContentView {
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.bottom, Space.l)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -82,7 +82,7 @@ struct SidebarRow: View {
             .frame(height: 24)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Metrics.radiusRow, style: .continuous)
                     .fill(isSelected
                           ? Palette.selectionFill
                           : (hovering ? Color.primary.opacity(0.05) : .clear))
