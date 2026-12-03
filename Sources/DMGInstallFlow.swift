@@ -222,16 +222,16 @@ final class ArchiveInstallFlow {
         var exitApp: @MainActor (String?, URL) async -> Bool = {
             await ArchiveInstallFlow.requestNormalExit(bundleID: $0, destination: $1)
         }
-        var install: @Sendable (Input, InstallOptions, AppInstaller.Admission, UUID, AppInstaller.Authorize) throws -> URL = {
-            input, options, admission, jobID, authorize in
+        var install: @Sendable (Input, InstallOptions, AppInstaller.Admission, UUID, AppInstaller.Authorize,
+                               () throws -> Void) throws -> URL = { input, options, admission, jobID, authorize, beforePublish in
             switch input {
             case .app(let candidate):
                 return try AppInstaller.installApp(from: candidate.sourceURL, options: options, jobID: jobID,
-                                                   admission: admission, authorize: authorize)
+                                                   admission: admission, authorize: authorize, beforePublish: beforePublish)
             case let .zip(archive, candidate, password):
                 return try AppInstaller.installAppFromZip(archive: archive, candidate: candidate,
                                                          password: password, options: options, jobID: jobID,
-                                                         admission: admission, authorize: authorize)
+                                                         admission: admission, authorize: authorize, beforePublish: beforePublish)
             }
         }
         var authorize: @Sendable (String, String) throws -> Void = { try AppInstaller.runAuthorizedScript($0, prompt: $1) }
@@ -418,9 +418,10 @@ final class ArchiveInstallFlow {
         var copyOptions = options
         copyOptions.trashSourceOnSuccess = false
         installJobID = jobID
-        let problem = await installInputs(inputs, options: copyOptions, admission: admission, jobID: jobID,
+        let failure = await installInputs(inputs, options: copyOptions, admission: admission, jobID: jobID,
                                           expectedIdentity: expectedIdentity, hooks: hooks)
         installJobID = nil
+        let problem = TaskRegistry.wasCancelled(jobID) ? "已取消安装" : failure
         isCancellingInstall = false
         volume?.endReading()
         guard let problem else {
@@ -443,7 +444,7 @@ final class ArchiveInstallFlow {
                 try TaskRegistry.checkCancellation(jobID)
                 phase = .installing(name: input.displayName, completed: index, total: inputs.count)
                 let url = try await installOne(input, options: options, admission: admission, jobID: jobID,
-                                               expectedIdentity: expectedIdentity, hooks: hooks)
+                                               isLast: index == inputs.count - 1, expectedIdentity: expectedIdentity, hooks: hooks)
                 installed.append(url)
                 if case .app(let app) = input { selectedApps.remove(app.id) }
             } catch ArchiveError.cancelled, InstallError.authorizationCancelled {
@@ -456,7 +457,7 @@ final class ArchiveInstallFlow {
     }
 
     private func installOne(_ input: Input, options: InstallOptions, admission: AppInstaller.Admission, jobID: UUID,
-                            expectedIdentity: PayloadCache.SourceIdentity?, hooks: Hooks) async throws -> URL {
+                            isLast: Bool, expectedIdentity: PayloadCache.SourceIdentity?, hooks: Hooks) async throws -> URL {
         let install = hooks.install
         let authorize = hooks.authorize
         let perform: @Sendable () throws -> URL = {
@@ -465,7 +466,7 @@ final class ArchiveInstallFlow {
                let expectedIdentity, PayloadCache.SourceIdentity.capture(archive) != expectedIdentity {
                 throw ArchiveError.tool("归档已更改，请重新打开后再安装")
             }
-            return try install(input, options, admission, jobID) { script, prompt in
+            return try install(input, options, admission, jobID, { script, prompt in
                 // 把最后一次取消检查和进入授权合在同一次主线程操作中。
                 try DispatchQueue.main.sync {
                     try TaskRegistry.checkCancellation(jobID)
@@ -473,7 +474,14 @@ final class ArchiveInstallFlow {
                 }
                 defer { DispatchQueue.main.sync { self.isAwaitingInstallAuthorization = false } }
                 try authorize(script, prompt)
-            }
+                if isLast { DispatchQueue.main.sync { self.installJobID = nil } }
+            }, {
+                // Cancel and final publication compete on the main actor before the installer writes the target.
+                try DispatchQueue.main.sync {
+                    try TaskRegistry.checkCancellation(jobID)
+                    if isLast { self.installJobID = nil }
+                }
+            })
         }
         do {
             return try await Task.detached(priority: .userInitiated, operation: perform).value
