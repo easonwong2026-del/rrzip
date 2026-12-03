@@ -768,7 +768,7 @@ private func testSevenZipAddEncryption() {
             expect(false, "加密 ZIP 带密码添加", "\(error)")
         }
         let addArgs = lastAddArguments() ?? []
-        expect(addArgs.contains("-ppw123") && addArgs.contains("-mem=AES256"),
+        expect(addArgs.contains("-p***") && addArgs.contains("-mem=AES256"),
                "加密 ZIP 添加显式带 -mem=AES256", "\(addArgs)")
         expect(!addArgs.contains("-mhe=on"), "ZIP 不带 7z 的 -mhe=on")
         do {
@@ -822,7 +822,7 @@ private func testSevenZipAddEncryption() {
         SevenZip.clearLaunchLog()
         try? SevenZip.add(header7z, items: [two], password: "pw123")
         let headerArgs = lastAddArguments() ?? []
-        expect(headerArgs.contains("-ppw123") && headerArgs.contains("-mhe=on"),
+        expect(headerArgs.contains("-p***") && headerArgs.contains("-mhe=on"),
                "头加密 7z 添加显式带 -mhe=on（不降级成明文头）", "\(headerArgs)")
         expect(!headerArgs.contains("-mem=AES256"), "7z 不带 ZIP 的 -mem")
         var stillNeedsPassword = false
