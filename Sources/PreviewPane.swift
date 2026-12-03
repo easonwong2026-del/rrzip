@@ -116,34 +116,34 @@ struct PreviewPane: View {
         } else if let player {
             VideoPlayer(player: player)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(10)
+                .clipShape(RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous))
+                .padding(Space.l)
         } else if let image {
             imageStage(image)
                 .overlay(alignment: .bottomTrailing) { zoomControls }
         } else if let pdf {
             PDFKitView(document: pdf)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
                 )
-                .padding(10)
+                .padding(Space.l)
         } else if let text {
             ScrollView {
                 Text(text)
                     .font(TypeScale.mono)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
+                    .padding(Space.l)
             }
             .background(Color.primary.opacity(0.02))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
             )
-            .padding(10)
+            .padding(Space.l)
         } else {
             placeholder(symbol: fallbackIcon(entry),
                         tint: FileKind(entry).tint,
@@ -163,11 +163,11 @@ struct PreviewPane: View {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: max(0, proxy.size.width - 20),
-                           height: max(0, proxy.size.height - 20))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(width: max(0, proxy.size.width - 2 * Space.l),
+                           height: max(0, proxy.size.height - 2 * Space.l))
+                    .clipShape(RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: Metrics.radiusThumb, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
                     )
                     .contentShape(Rectangle())
@@ -181,7 +181,7 @@ struct PreviewPane: View {
                     .frame(width: image.size.width * zoom, height: image.size.height * zoom)
                     .contentShape(Rectangle())
                     .onTapGesture { zoom = 0 }
-                    .padding(10)
+                    .padding(Space.l)
             }
         }
     }
