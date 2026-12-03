@@ -4,13 +4,14 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+argument_count=$#
 optimization=-O
 test_args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --fast) optimization=-Onone ;;
         --only)
-            if [ "$#" -lt 2 ]; then
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
                 echo '错误：--only 需要逗号分隔的测试组名' >&2
                 exit 2
             fi
@@ -18,7 +19,12 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         -h|--help)
+            if [ "$argument_count" -ne 1 ]; then
+                echo '错误：-h/--help 必须单独使用' >&2
+                exit 2
+            fi
             printf '%s\n' '用法：./scripts/test.sh [--fast] [--only group1,group2]' \
+                '      ./scripts/test.sh -h | --help' \
                 '  --fast  使用 -Onone 编译（默认 -O）' \
                 '  --only  按组名的前缀筛选，忽略大小写（默认运行全部组）'
             exit 0
