@@ -24,7 +24,8 @@ FinderSync/    访达扩展（入口 + MenuBuilder 菜单判定）
 QuickLook/     快速查看扩展入口
 Tests/         自建断言框架，入口 Tests/main.swift，断言用 Tests/Support.swift 的 expect
 scripts/       构建、门禁、发版、安装脚本（sources.sh 是共享源文件清单）
-Docs/ DESIGN.md README.md RELEASE_NOTES.md  PRD-v*.md   文档与历史需求
+Docs/ DESIGN.md README.md RELEASE_NOTES.md   文档
+Docs/archive/  历史 PRD 与单版发布说明
 Entitlements/  扩展签名用；Assets/ 图标与 7zz；vendor/Catalog.json 格式目录数据源
 ```
 
@@ -99,7 +100,7 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 
 断言基线规则：
 
-- 以当前 `main` 的 `scripts/check-tests.sh` 里的 `minimum` 为准（#37 之后是 1212；#36 是 1110）。未合并的 PR（例如仍 OPEN 的 #31）里的数字不算生效基线。
+- 断言门槛以 `scripts/check-tests.sh` 的 `minimum` 为唯一准则。
 - **只增不减**：数真的变多就在同一次提交里上调 `minimum`；数变少说明断言被删或 7zz 用例被跳过，去修根因，不要下调基线。
 - 数量变化要同步 `README.md` 里「完整套件运行 **N 项断言**」。
 - 加用例：放进对应主题文件的 `runXxxTests()`（`Tests/main.swift` 只做分组入口），断言统一用 `expect(_:_:_:)`。
@@ -109,7 +110,7 @@ shasum -a 256 Assets/7zz   # 期望 8e495531e1b2b8cb169ca583493922d4ab3860077564
 
 1. `build.sh`：改 `APP_VERSION`（`X.Y.Z`）与 `APP_BUILD`（递增整数）。三个 plist 都由脚本生成，不要手改。
 2. `RELEASE_NOTES.md`：顶部加 `### X.Y.Z 主题`（形如 `### 2.15.0 退出前先收尾`：版本号不带 `v`，后接空格与主题）。`scripts/release-notes.sh` 的匹配是 `### ` + 版本号，且版本号之后必须**不是数字、不是点，或已到行尾**（查 `2.15.0` 时，标题 `### 2.150` 不算命中）；入参带不带 `v` 都接受（`KEY=${VERSION#v}`）。`verify-bundle.sh` 会用当前版本实跑一次，缺段落直接红。
-3. 需要单版附件时再写 `RELEASE_NOTES-vX.Y.Z.md`（历史惯例，可选）。
+3. 需要单版附件时再写 `Docs/archive/RELEASE_NOTES-vX.Y.Z.md`（历史惯例，可选）。
 4. `README.md`：功能表、命令行、断言数、已知限制与实现对齐。
 5. 本机全绿：`check-targets.sh`、`check-tests.sh`、`build.sh && verify-bundle.sh`。
 6. 打 tag 前确认 tag 名与 **`v` + 包内 `CFBundleShortVersionString`** 完全一致：`release.yml` 比较 `[ "v${VERSION}" = "${GITHUB_REF_NAME}" ]`，不一致直接失败。
@@ -137,4 +138,4 @@ CI：`ci.yml`（PR / push `main`）与 `release.yml`（`v*` tag）都支持 `wor
 
 ## 参考
 
-`README.md`（用户视角功能与限制）· `DESIGN.md`（界面标准，改界面先改它）· `Docs/finder-ipc-design.md`（访达 IPC 与权限收敛）· `RELEASE_NOTES.md`（逐版变更）· `PRD-v*.md`（历史需求，不作当前实现依据）
+`README.md`（用户视角功能与限制）· `DESIGN.md`（界面标准，改界面先改它）· `Docs/finder-ipc-design.md`（访达 IPC 与权限收敛）· `RELEASE_NOTES.md`（逐版变更）· `Docs/archive/PRD-v*.md`（历史需求，不作当前实现依据）

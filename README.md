@@ -157,7 +157,11 @@ rrzip/
 │   ├── ArchiveStash.swift     # 暂存区布局、导出和打包
 │   ├── PreviewPane.swift      # 右侧详情与预览
 │   ├── Batch.swift            # 批量解压 / 校验面板
-│   ├── Archive.swift          # 条目模型 + bsdtar / 7zz 双引擎封装（含增删、进度、取消）
+│   ├── ArchiveTypes.swift     # 归档条目、格式、错误与引擎类型
+│   ├── ArchivePathGuard.swift # 解压路径与链接检查
+│   ├── TaskRegistry.swift     # 任务登记与取消
+│   ├── TarEngine.swift        # 系统 bsdtar 引擎封装
+│   ├── SevenZipEngine.swift   # 7zz 引擎封装，含增删与进度
 │   ├── ArchiveService.swift   # 统一入口：按格式选引擎 + 失败回退（打开/批量/暂存/QL 共用）
 │   ├── FormatCatalog.swift    # 格式目录（数据来自 MacPacker，生成文件）
 │   ├── FormatDetector.swift   # 后缀 + 魔数识别
