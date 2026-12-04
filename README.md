@@ -143,11 +143,17 @@ rrzip/
 │   ├── ContentView.swift      # 主界面骨架：状态与布局，子视图拆在下面几个文件
 │   ├── MainToolbar.swift      # 工具栏：打开 / 暂存 / 新建 / 搜索 / 视图切换 / 更多
 │   ├── Chrome.swift           # 面包屑、状态条、轻提示、拖放遮罩
-│   ├── EntryList.swift        # 列表、分栏、图标网格、暂存条、行视图
+│   ├── EntryList.swift        # 列表容器、分栏与图标网格的调用点、暂存条
+│   ├── EntryRowViews.swift    # 条目行、列行、图标格与选中修饰键辅助
+│   ├── EntryScrollViews.swift # AppKit 滚动跟随与顶部 / 定位标记桥接
 │   ├── DetailPane.swift       # 右侧详情栏与信息卡
 │   ├── SidebarPane.swift      # 左侧目录树
 │   ├── TaskCard.swift         # 长任务进度卡
-│   ├── Model.swift            # 打开、密码、嵌套浏览、任务队列与工作模式
+│   ├── Model.swift            # 窗口模型的状态、视图 / 工作模式与最近打开
+│   ├── ModelLoading.swift     # 打开、密码、嵌套浏览与目录加载
+│   ├── ModelInstall.swift     # DMG / ZIP 安装卡片的模型状态与入口
+│   ├── ModelExport.swift      # 解压、导出与另存为流程
+│   ├── ModelJobs.swift        # 任务队列、取消与退出协调
 │   ├── ArchiveWriter.swift    # 创建、原地编辑、原子写入与分卷回滚
 │   ├── InPlaceAdd.swift      # 原地添加的门禁（能不能改）、同名冲突分类与预检（这批能不能加），纯逻辑
 │   ├── DropRouter.swift      # 拖入分区路由（内容区加入 / 顶部打开 / 首页 / 暂存条）、悬停文案与高亮状态，纯逻辑
