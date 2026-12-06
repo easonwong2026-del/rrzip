@@ -681,4 +681,65 @@ private func testArchiveEntryAndIndexAlgorithms() {
     ]
     let tree = ArchiveIndex.buildTree(from: unsortedIndex)
     expect(tree.map(\.name) == ["a", "z"], "buildTree 对乱序/重复目录输入仍去重并排序")
+
+    // 5. ext 对含空格后缀与 4+ 前导点与 NSString.pathExtension 一致
+    for (path, expected) in [("foo.txt copy", ""), ("report.v1 final", ""),
+                             ("backup.zip ", ""), ("a. ", "")] {
+        let actual = ArchiveEntry(path: path, size: 1, modified: "", mode: "-rw-r--r--").ext
+        expect(actual == expected, "ext 遇 ASCII 空格拒绝：\(path.debugDescription)",
+               "实际=\(actual) 期望=\(expected)")
+    }
+    for (path, expected) in [("....txt", "txt"), ("a/....zip", "zip"), ("....zip", "zip")] {
+        let actual = ArchiveEntry(path: path, size: 1, modified: "", mode: "-rw-r--r--").ext
+        expect(actual == expected, "ext 4+ 前导点对齐 NSString：\(path.debugDescription)",
+               "实际=\(actual) 期望=\(expected)")
+    }
+    expect(ArchiveEntry(path: "a/....zip", size: 1, modified: "", mode: "-rw-r--r--").isArchive,
+           "4+ 前导点的 .zip 仍识别为归档格式")
+
+    // 6. 65 位有效数字与混合非 ASCII 时排序回退 Foundation，与 localizedStandardCompare 一致
+    let longDigits = "1" + String(repeating: "0", count: 64)
+    func sortedByFoundation(_ names: [String]) -> [String] {
+        names.map { ArchiveEntry(path: "d/\($0)", size: 1, modified: "", mode: "-rw-r--r--") }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .map(\.path)
+    }
+    for names in [["2", longDigits], ["15", longDigits, "12é"], ["a", "B"], ["ch", "ci"]] {
+        let entries = names.map {
+            ArchiveEntry(path: "d/\($0)", size: 1, modified: "", mode: "-rw-r--r--")
+        }
+        let actual = ArchiveIndex.sortEntries(entries, by: .name, ascending: true).map(\.path)
+        let expected = sortedByFoundation(names)
+        expect(actual == expected, "sortEntries 与 localizedStandardCompare 一致：\(names.debugDescription)",
+               "实际=\(actual) 期望=\(expected)")
+    }
+
+    // 7. 无尾 `/` 显式目录仍归入目录区并排在普通文件之前
+    let explicitDirEntries = [
+        ArchiveEntry(path: "b_dir", size: 0, modified: "", mode: "drwxr-xr-x"),
+        ArchiveEntry(path: "z_dir/f.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+        ArchiveEntry(path: "a_file.txt", size: 1, modified: "", mode: "-rw-r--r--")
+    ]
+    let explicitChildren = ArchiveIndex.children(of: "", in: explicitDirEntries)
+    expect(explicitChildren.map(\.path) == ["b_dir", "z_dir/", "a_file.txt"],
+           "children 把无尾 / 显式目录排在普通文件之前",
+           "实际=\(explicitChildren.map(\.path))")
+    expect(ArchiveIndex.childCount(of: "", in: explicitDirEntries) == explicitChildren.count,
+           "childCount 与 children.count 在显式目录场景一致")
+
+    // 8. NFC 目录与 NFD 子文件规范等价（与 buildChildIndex 一致）
+    let nfcDir = "caf\u{00E9}/"
+    let nfdEntries = [
+        ArchiveEntry(path: nfcDir, size: 0, modified: "", mode: "drwxr-xr-x"),
+        ArchiveEntry(path: "cafe\u{0301}/a.txt", size: 1, modified: "", mode: "-rw-r--r--")
+    ]
+    expect(ArchiveIndex.childCount(of: nfcDir, in: nfdEntries) == 1,
+           "childCount 对 NFC 前缀与 NFD 子文件规范等价",
+           "实际=\(ArchiveIndex.childCount(of: nfcDir, in: nfdEntries))")
+    expect(ArchiveIndex.children(of: nfcDir, in: nfdEntries).map(\.path) == ["cafe\u{0301}/a.txt"],
+           "children 对 NFC 前缀与 NFD 子文件规范等价",
+           "实际=\(ArchiveIndex.children(of: nfcDir, in: nfdEntries).map(\.path))")
+    expect(ArchiveIndex.buildChildIndex(nfdEntries)[nfcDir]?.count == 1,
+           "buildChildIndex 对 NFC/NFD 目录归为同一层",
+           "实际=\(ArchiveIndex.buildChildIndex(nfdEntries)[nfcDir]?.count ?? -1)")
 }

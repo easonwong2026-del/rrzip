@@ -63,11 +63,19 @@ struct ArchiveEntry: Identifiable, Hashable {
         while firstNonDot < end, utf8[firstNonDot] == 0x2E {
             firstNonDot = utf8.index(after: firstNonDot)
         }
+        // 全是点（"." / ".." / "..."）：NSString.pathExtension 返回空
         guard firstNonDot < end else { return "" }
+        // 对齐 NSString.pathExtension 的前导点规则：1–3 个前导点不参与分隔，
+        // 4 个及以上允许最后一个前导点作分隔符（"....txt" -> "txt"）。
+        let leadingDots = utf8.distance(from: start, to: firstNonDot)
+        let lowerBound = leadingDots >= 4 ? utf8.index(before: firstNonDot) : firstNonDot
         var cursor = end
-        while cursor > firstNonDot {
+        while cursor > lowerBound {
             let prev = utf8.index(before: cursor)
-            if utf8[prev] == 0x2E {
+            let byte = utf8[prev]
+            // NSString.pathExtension 遇到 ASCII 空格即拒绝（"foo.txt copy" -> ""）
+            if byte == 0x20 { return "" }
+            if byte == 0x2E {
                 let extStart = cursor
                 guard extStart < end else { return "" }
                 return Self.lowercasedASCIIFast(path, from: extStart, to: end)

@@ -93,14 +93,18 @@ final class ArchiveIndex {
 
     // MARK: - 搜索过滤（零缓存单次调用）
 
-    /// 与 `entry.path.localizedCaseInsensitiveContains(keyword)` 100% 等价的过滤实现：
-    /// 非土耳其/阿塞拜疆 locale 下，对纯 ASCII 关键词和纯 ASCII 路径使用每调用现建的
+    /// 与 `entry.path.localizedCaseInsensitiveContains(keyword)` 等价的过滤实现。
+    /// 契约：`keyword` 为空时直接原样透传 `entries`（调用方 `displayEntries` 已提前拦截空关键词，
+    /// 因为 Foundation 对空关键词返回 false 即空数组），不做逐项 Foundation 比较。
+    /// 非土耳其式 locale 下，对纯 ASCII 关键词和纯 ASCII 路径使用每调用现建的
     /// Boyer-Moore-Horspool 字节搜索，遇到任何非 ASCII 字节自动回退到 Foundation。
     nonisolated static func filterEntries(_ entries: [ArchiveEntry], matching keyword: String) -> [ArchiveEntry] {
         guard !keyword.isEmpty else { return entries }
 
-        let lang = Locale.current.language.languageCode?.identifier
-        let safeASCIILocale = (lang != "tr" && lang != "az")
+        // 零缓存运行时探针：土耳其/阿塞拜疆/太鲁阁等 locale 下 "I"/"i" 的大小写折叠不对称，
+        // 逐字节 ASCII 折叠会与 Foundation 不等价，此时整体回退 Foundation。
+        let safeASCIILocale = "I".localizedCaseInsensitiveContains("i")
+            && "i".localizedCaseInsensitiveContains("I")
         let needleBytes = Array(keyword.utf8)
         let needleIsASCII = safeASCIILocale && needleBytes.allSatisfy { $0 < 0x80 }
 
@@ -114,7 +118,7 @@ final class ArchiveIndex {
             let b = needleBytes[i]
             lowerNeedle[i] = (b >= 65 && b <= 90) ? (b | 32) : b
         }
-        // Boyer-Moore-Horspool 坏字符跳跃表（128 字节 ASCII 表，局部构建、调用结束即释放）
+        // Boyer-Moore-Horspool 坏字符跳跃表（128 项 ASCII 表，局部构建、调用结束即释放）
         var shift = [Int](repeating: m, count: 128)
         if m > 1 {
             for i in 0..<(m - 1) {
@@ -161,16 +165,34 @@ final class ArchiveIndex {
 
     // MARK: - 排序（Schwartzian 键提取 + ASCII 自然序快路径）
 
-    /// 当前 locale 是否确认不含 ASCII 字母二合字母（digraph contraction），
+    /// 当前 locale 是否确认不含 ASCII 字母二合字母（digraph contraction）与大小写反转，
     /// 从而保证纯可打印 ASCII 字符在主权重上的自然序快路径与 `localizedStandardCompare` 完全等价。
+    ///
+    /// 仅靠 languageCode 白名单不足以判断：`en_US_POSIX` 的 languageCode 仍是 `en` 但大小写排序反转，
+    /// `AppleCollationOrder`（如 `cs`）可在 en/zh 区域另设二合字母顺序。因此这里叠加三层零缓存判定：
+    /// 标识符/POSIX 排除、`AppleCollationOrder` 安全集合、以及每次调用现做的两条 Foundation 探针。
     nonisolated private static func allowsASCIINaturalFastPath() -> Bool {
-        guard let code = Locale.current.language.languageCode?.identifier else { return true }
+        if Locale.current.identifier.uppercased().contains("POSIX") { return false }
+        if Locale.current.collation.identifier == "posix" { return false }
+        if let order = UserDefaults.standard.string(forKey: "AppleCollationOrder"), !order.isEmpty {
+            switch order {
+            case "standard", "en", "zh", "ja", "ko", "pinyin", "stroke":
+                break
+            default:
+                return false
+            }
+        }
+        guard let code = Locale.current.language.languageCode?.identifier else { return false }
         switch code {
-        case "en", "zh", "ja", "ko", "C", "POSIX":
-            return true
+        case "en", "zh", "ja", "ko":
+            break
         default:
             return false
         }
+        // 轻量探针：直接以 Foundation 实测确认无大小写反转、无二合字母收缩
+        guard "a".localizedStandardCompare("B") == .orderedAscending else { return false }
+        guard "ch".localizedStandardCompare("ci") == .orderedAscending else { return false }
+        return true
     }
 
     nonisolated private static func isPrintableASCII(_ s: String) -> Bool {
@@ -208,6 +230,9 @@ final class ArchiveIndex {
                         while jb < bc && bb[jb] >= 48 && bb[jb] <= 57 { jb += 1 }
                         let lenA = ja - sigA
                         let lenB = jb - sigB
+                        // Foundation 的 localizedStandardCompare 数字段只在 64 位有效数字内做数值比较，
+                        // 65 位起退回逐字符比较。超过即回退，避免与 Foundation 结果反转并破坏严格弱序。
+                        if lenA > 64 || lenB > 64 { return nil }
                         if lenA != lenB {
                             return lenA < lenB ? .orderedAscending : .orderedDescending
                         }
@@ -461,34 +486,58 @@ final class ArchiveIndex {
         return build("")
     }
 
+    /// 前缀是否可安全走逐字节快路径：纯 ASCII 且为空或以 `/` 结尾。
+    /// 非 ASCII 前缀（NFC/NFD 目录，如 `caf\u{00E9}/` 与 `cafe\u{0301}/`）必须回退
+    /// `String.hasPrefix`，否则规范等价的目录会在字形簇中间被切开而漏匹配。
+    nonisolated private static func isByteSafePrefix(_ prefix: String) -> Bool {
+        guard prefix.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        return prefix.isEmpty || prefix.utf8.last == 0x2F
+    }
+
     /// 统计某前缀下直接子项数量（不构造 ArchiveEntry、不排序），供 `pushFolder` 状态栏计数使用。
     nonisolated static func childCount(of prefix: String, in entries: [ArchiveEntry]) -> Int {
-        let prefixBytes = Array(prefix.utf8)
-        let prefixLen = prefixBytes.count
         var seenDirs = Set<Substring>()
         var seenFiles = Set<Substring>()
-        for entry in entries {
-            let path = entry.path
-            let utf8 = path.utf8
-            guard utf8.count > prefixLen else { continue }
-            var idx = utf8.startIndex
-            var matched = true
-            for b in prefixBytes {
-                if utf8[idx] != b { matched = false; break }
-                idx = utf8.index(after: idx)
+
+        if Self.isByteSafePrefix(prefix) {
+            let prefixBytes = Array(prefix.utf8)
+            let prefixLen = prefixBytes.count
+            for entry in entries {
+                let path = entry.path
+                let utf8 = path.utf8
+                guard utf8.count > prefixLen else { continue }
+                var idx = utf8.startIndex
+                var matched = true
+                for b in prefixBytes {
+                    if utf8[idx] != b { matched = false; break }
+                    idx = utf8.index(after: idx)
+                }
+                guard matched else { continue }
+                let restStart = idx
+                var slashIdx: String.UTF8View.Index?
+                var scan = restStart
+                while scan < utf8.endIndex {
+                    if utf8[scan] == 0x2F { slashIdx = scan; break }
+                    scan = utf8.index(after: scan)
+                }
+                if let slash = slashIdx {
+                    seenDirs.insert(path[restStart..<slash])
+                } else {
+                    seenFiles.insert(path[restStart..<utf8.endIndex])
+                }
             }
-            guard matched else { continue }
-            let restStart = idx
-            var slashIdx: String.UTF8View.Index?
-            var scan = restStart
-            while scan < utf8.endIndex {
-                if utf8[scan] == 0x2F { slashIdx = scan; break }
-                scan = utf8.index(after: scan)
-            }
-            if let slash = slashIdx {
-                seenDirs.insert(path[restStart..<slash])
-            } else {
-                seenFiles.insert(path[restStart..<utf8.endIndex])
+        } else {
+            for entry in entries {
+                let path = entry.path
+                guard path.hasPrefix(prefix) else { continue }
+                let restStart = path.index(path.startIndex, offsetBy: prefix.count)
+                guard restStart < path.endIndex else { continue }
+                let rest = path[restStart...]
+                if let slash = rest.firstIndex(of: "/") {
+                    seenDirs.insert(path[restStart..<slash])
+                } else {
+                    seenFiles.insert(rest)
+                }
             }
         }
         return seenDirs.count + seenFiles.count
@@ -496,41 +545,63 @@ final class ArchiveIndex {
 
     /// 把扁平路径折叠成一层目录视图
     nonisolated static func children(of prefix: String, in entries: [ArchiveEntry]) -> [ArchiveEntry] {
-        let prefixBytes = Array(prefix.utf8)
-        let prefixLen = prefixBytes.count
         var seenDirs = Set<Substring>()
         var seenFiles = Set<Substring>()
         var dirs: [ArchiveEntry] = []
         var files: [ArchiveEntry] = []
 
-        for entry in entries {
-            let path = entry.path
-            let utf8 = path.utf8
-            guard utf8.count > prefixLen else { continue }
-            var idx = utf8.startIndex
-            var matched = true
-            for b in prefixBytes {
-                if utf8[idx] != b { matched = false; break }
-                idx = utf8.index(after: idx)
-            }
-            guard matched else { continue }
-            let restStart = idx
-            var slashIdx: String.UTF8View.Index?
-            var scan = restStart
-            while scan < utf8.endIndex {
-                if utf8[scan] == 0x2F { slashIdx = scan; break }
-                scan = utf8.index(after: scan)
-            }
-            if let slash = slashIdx {
-                let dirSlice = path[restStart..<slash]
-                if seenDirs.insert(dirSlice).inserted {
-                    let dirPath = String(path[path.startIndex...slash])
-                    dirs.append(ArchiveEntry(path: dirPath, size: 0, modified: entry.modified, mode: "drwxr-xr-x"))
+        if Self.isByteSafePrefix(prefix) {
+            let prefixBytes = Array(prefix.utf8)
+            let prefixLen = prefixBytes.count
+            for entry in entries {
+                let path = entry.path
+                let utf8 = path.utf8
+                guard utf8.count > prefixLen else { continue }
+                var idx = utf8.startIndex
+                var matched = true
+                for b in prefixBytes {
+                    if utf8[idx] != b { matched = false; break }
+                    idx = utf8.index(after: idx)
                 }
-            } else {
-                let fileSlice = path[restStart..<utf8.endIndex]
-                if seenFiles.insert(fileSlice).inserted {
-                    files.append(entry)
+                guard matched else { continue }
+                let restStart = idx
+                var slashIdx: String.UTF8View.Index?
+                var scan = restStart
+                while scan < utf8.endIndex {
+                    if utf8[scan] == 0x2F { slashIdx = scan; break }
+                    scan = utf8.index(after: scan)
+                }
+                if let slash = slashIdx {
+                    let dirSlice = path[restStart..<slash]
+                    if seenDirs.insert(dirSlice).inserted {
+                        let dirPath = String(path[path.startIndex...slash])
+                        dirs.append(ArchiveEntry(path: dirPath, size: 0, modified: entry.modified,
+                                                 mode: "drwxr-xr-x"))
+                    }
+                } else {
+                    let fileSlice = path[restStart..<utf8.endIndex]
+                    if seenFiles.insert(fileSlice).inserted {
+                        // 无尾 `/` 的显式目录（7zz / tar 常见）仍按目录归位
+                        if entry.isDirectory { dirs.append(entry) } else { files.append(entry) }
+                    }
+                }
+            }
+        } else {
+            for entry in entries {
+                let path = entry.path
+                guard path.hasPrefix(prefix) else { continue }
+                let restStart = path.index(path.startIndex, offsetBy: prefix.count)
+                guard restStart < path.endIndex else { continue }
+                let rest = path[restStart...]
+                if let slash = rest.firstIndex(of: "/") {
+                    let dirSlice = path[restStart..<slash]
+                    if seenDirs.insert(dirSlice).inserted {
+                        let dirPath = String(path[path.startIndex...slash])
+                        dirs.append(ArchiveEntry(path: dirPath, size: 0, modified: entry.modified,
+                                                 mode: "drwxr-xr-x"))
+                    }
+                } else if seenFiles.insert(rest).inserted {
+                    if entry.isDirectory { dirs.append(entry) } else { files.append(entry) }
                 }
             }
         }
