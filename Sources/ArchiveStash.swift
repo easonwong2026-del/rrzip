@@ -170,11 +170,20 @@ extension ArchiveModel {
         guard let frame = current else { return }
         let items = selectionOrder.filter { selection.contains($0.id) }
         guard !items.isEmpty else { return }
+        var existingPaths = Set<String>()
+        existingPaths.reserveCapacity(stash.count)
+        for existing in stash where existing.archive == frame.archive {
+            existingPaths.insert(existing.path)
+        }
+        var added: [StashItem] = []
+        added.reserveCapacity(items.count)
         for entry in items where !entry.isDirectory {
-            let item = StashItem(archive: frame.archive, path: entry.path, size: entry.size)
-            if !stash.contains(where: { $0.archive == item.archive && $0.path == item.path }) {
-                updateStash { $0.append(item) }
+            if existingPaths.insert(entry.path).inserted {
+                added.append(StashItem(archive: frame.archive, path: entry.path, size: entry.size))
             }
+        }
+        if !added.isEmpty {
+            updateStash { $0.append(contentsOf: added) }
         }
         stashStore.remember(passwords[frame.archive.path], for: frame.archive)
         isStashVisible = true
@@ -352,6 +361,7 @@ extension ArchiveModel {
 
             var files: [URL] = []
             var fileNames: Set<String> = []
+            var nextIndexByName: [String: Int] = [:]
             for (index, item) in items.enumerated() {
                 try checkCancelled()
                 status = "正在解压暂存项 \(index + 1)/\(items.count)…"
@@ -383,8 +393,11 @@ extension ArchiveModel {
                 let base = file.deletingPathExtension().lastPathComponent
                 let requested = packedFiles
                     .appendingPathComponent("\(base)-\(item.archive.deletingPathExtension().lastPathComponent)")
-                let renamed = UniquePath.file(ext.isEmpty ? requested : requested.appendingPathExtension(ext),
-                                              avoidingFilenames: fileNames)
+                let candidate = ext.isEmpty ? requested : requested.appendingPathExtension(ext)
+                let key = candidate.lastPathComponent.lowercased()
+                var cursor = nextIndexByName[key] ?? 1
+                let renamed = UniquePath.file(candidate, avoidingFilenames: fileNames, nextIndex: &cursor)
+                nextIndexByName[key] = cursor
                 try FileManager.default.moveItem(at: file, to: renamed)
                 fileNames.insert(renamed.lastPathComponent.lowercased())
                 files.append(renamed)

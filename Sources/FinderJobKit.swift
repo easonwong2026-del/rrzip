@@ -31,7 +31,11 @@ enum FinderJobPlanner {
     static func planExtraction(of archives: [URL], mode: FinderSettings.ExtractStrategy)
         -> [PlannedExtraction] {
         var reserved: Set<String> = []
+        reserved.reserveCapacity(archives.count)
+        // 单次规划内的单调游标：同基名目录只增不删，避免对已占用的序号重复 lstat。
+        var nextIndexByTarget: [String: Int] = [:]
         var plans: [PlannedExtraction] = []
+        plans.reserveCapacity(archives.count)
 
         for archive in archives {
             let destination: URL
@@ -46,9 +50,10 @@ enum FinderJobPlanner {
                 let parent = archive.deletingLastPathComponent()
                 let base = archive.deletingPathExtension().lastPathComponent
                 let name = base.isEmpty ? "归档" : base
-                destination = uniqueDirectory(
-                    parent.appendingPathComponent(name, isDirectory: true),
-                    avoiding: reserved)
+                let requested = parent.appendingPathComponent(name, isDirectory: true)
+                var cursor = nextIndexByTarget[requested.path] ?? 1
+                destination = UniquePath.directory(requested, avoiding: reserved, nextIndex: &cursor)
+                nextIndexByTarget[requested.path] = cursor
                 policy = .skip
             }
 

@@ -268,6 +268,7 @@ func runArchiveTests() {
     testFormatDetection()
     testInPlaceEditing()
     testChildIndex()
+    testBatchStashAndPathDedup()
     testAtomicWrite()
     testVerify()
 }
@@ -376,4 +377,86 @@ private func testSevenZipVerifyPasswordDiagnostics() {
             expect(batch.jobs.allSatisfy { $0.state == .skipped }, "批量校验把两种数据加密归档标记为跳过")
         }
     } catch { expect(false, "条目级密码诊断", "\(error)") }
+}
+
+private func testBatchStashAndPathDedup() {
+    print("批量算法 · 暂存批量去重、同名冲突保序与单调碰撞游标")
+
+    // 1. FinderJobPlanner.planExtraction(.newFolder) 在磁盘存在空洞时保持最小可用序号
+    let gapDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("rrzip-gap-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: gapDir) }
+    do {
+        try FileManager.default.createDirectory(at: gapDir.appendingPathComponent("dup", isDirectory: true),
+                                                withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gapDir.appendingPathComponent("dup 3", isDirectory: true),
+                                                withIntermediateDirectories: true)
+        let archives = (0..<3).map { gapDir.appendingPathComponent("dup.\($0 == 0 ? "zip" : "7z")") }
+        let names = FinderJobPlanner.planExtraction(of: archives, mode: .newFolder)
+            .map(\.destination.lastPathComponent)
+        expect(names == ["dup 2", "dup 4", "dup 5"], "单调游标在磁盘存在序号空洞时仍选出最小可用序号",
+               "实际=\(names)")
+
+        // 2. UniquePath.file 单调游标：复合扩展名 + 磁盘/保留集合空洞
+        let baseArchive = gapDir.appendingPathComponent("backup.tar.gz")
+        try Data().write(to: baseArchive)
+        var reserved: Set<String> = ["backup 3.tar.gz"]
+        var cursor = 1
+        var allocated: [String] = []
+        for _ in 0..<3 {
+            let url = UniquePath.file(baseArchive, avoidingFilenames: reserved, nextIndex: &cursor)
+            reserved.insert(url.lastPathComponent.lowercased())
+            allocated.append(url.lastPathComponent)
+        }
+        expect(allocated == ["backup 2.tar.gz", "backup 4.tar.gz", "backup 5.tar.gz"],
+               "UniquePath.file 单调游标保留复合后缀并跳过磁盘与保留集空洞",
+               "实际=\(allocated)")
+        expect(cursor == 6, "UniquePath.file 单调游标递增至下一待探测序号", "实际=\(cursor)")
+
+        // 3. InPlaceAddConflict.classify 并行集合去重并保留首次出现顺序
+        let d1 = gapDir.appendingPathComponent("d1", isDirectory: true)
+        let d2 = gapDir.appendingPathComponent("d2", isDirectory: true)
+        try FileManager.default.createDirectory(at: d1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: d2, withIntermediateDirectories: true)
+        let f1b = d1.appendingPathComponent("b.txt")
+        let f1a = d1.appendingPathComponent("a.txt")
+        let f2b = d2.appendingPathComponent("b.txt")
+        let f2a = d2.appendingPathComponent("a.txt")
+        for f in [f1b, f1a, f2b, f2a] { try Data("x".utf8).write(to: f) }
+        let existing = [
+            ArchiveEntry(path: "a.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+            ArchiveEntry(path: "b.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+            ArchiveEntry(path: "b.txt", size: 0, modified: "", mode: "drwxr-xr-x")
+        ]
+        let classified = InPlaceAddConflict.classify(items: [f1b, f1a, f2b, f2a], existing: existing)
+        expect(classified == .overwritable(["b.txt", "a.txt"]),
+               "InPlaceAddConflict.classify 保持首次出现顺序、去重且同名条目取首项",
+               "实际=\(classified)")
+    } catch {
+        expect(false, "批量路径去重测试准备失败", "\(error)")
+    }
+
+    // 4. ArchiveModel.addSelectionToStash 批量去重与跨包保留
+    MainActor.assumeIsolated {
+        let model = ArchiveModel()
+        let aURL = URL(fileURLWithPath: "/tmp/a.zip")
+        let bURL = URL(fileURLWithPath: "/tmp/b.zip")
+        let list = [
+            ArchiveEntry(path: "dir/", size: 0, modified: "", mode: "drwxr-xr-x"),
+            ArchiveEntry(path: "x.txt", size: 10, modified: "", mode: "-rw-r--r--"),
+            ArchiveEntry(path: "y.txt", size: 20, modified: "", mode: "-rw-r--r--")
+        ]
+        model.trail = [ArchiveModel.Frame(archive: aURL, entries: list, engine: .libarchive)]
+        model.selection = Set(list.map(\.id))
+        model.addSelectionToStash()
+        expect(model.stash.map(\.path) == ["x.txt", "y.txt"], "批量加入暂存跳过目录并保留顺序")
+        model.selection = Set(list.map(\.id))
+        model.addSelectionToStash()
+        expect(model.stash.count == 2, "同包重复加入不产生重复项")
+        model.trail = [ArchiveModel.Frame(archive: bURL, entries: list, engine: .libarchive)]
+        model.selection = ["x.txt"]
+        model.addSelectionToStash()
+        expect(model.stash.count == 3, "不同归档同名路径允许共存")
+        model.clearStash()
+    }
 }

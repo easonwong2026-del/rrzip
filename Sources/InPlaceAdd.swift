@@ -238,8 +238,14 @@ enum InPlaceAddConflict: Equatable {
     case typeConflict(String)
 
     static func classify(items: [URL], existing: [ArchiveEntry]) -> InPlaceAddConflict {
-        let existingByName = Dictionary(existing.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        var existingByName: [String: ArchiveEntry] = [:]
+        existingByName.reserveCapacity(existing.count)
+        for entry in existing {
+            let name = entry.name
+            if existingByName[name] == nil { existingByName[name] = entry }
+        }
         var overwritable: [String] = []
+        var seenOverwritable = Set<String>()
         for item in items {
             let name = item.lastPathComponent
             guard let entry = existingByName[name] else { continue }
@@ -247,7 +253,7 @@ enum InPlaceAddConflict: Equatable {
             _ = FileManager.default.fileExists(atPath: item.path, isDirectory: &isDirectory)
             // 类型对不上直接拒绝，不等其余项看完：这一批无论如何都加不进去
             if entry.isDirectory != isDirectory.boolValue { return .typeConflict(name) }
-            if !overwritable.contains(name) { overwritable.append(name) }
+            if seenOverwritable.insert(name).inserted { overwritable.append(name) }
         }
         return overwritable.isEmpty ? .none : .overwritable(overwritable)
     }
