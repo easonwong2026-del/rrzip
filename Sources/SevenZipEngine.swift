@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 rrzip contributors
 //
+import Darwin
 import Foundation
 import os
 
@@ -203,44 +204,308 @@ enum SevenZip {
         }
     }
 
+    private static func daysFromCivil(year y0: Int, month m: Int, day d: Int) -> Int64 {
+        let y = m <= 2 ? y0 - 1 : y0
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return Int64(era * 146_097 + doe - 719_468)
+    }
+
+    private static func isValidCivilDate(year: Int, month: Int, day: Int) -> Bool {
+        guard month >= 1 && month <= 12 && day >= 1 else { return false }
+        let maxDay: Int
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            maxDay = leap ? 29 : 28
+        default: return false
+        }
+        return day <= maxDay
+    }
+
+    /// 单遍 UTF-8 字节扫描解析 `7zz l -slt -ba` 块状输出：
+    /// 消除全量 `[Substring]` 拆分、每条目 `[String: String]` 字典分配、无关字段字符串拷贝以及 ICU DateFormatter 开销。
     static func parseList(_ raw: String) -> [ArchiveEntry] {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        // 检查当前本地时区在 2000 年之后是否存在夏令时切换（每次调用现查，零跨调用缓存）
+        let tz = TimeZone.current
+        let y2000 = Date(timeIntervalSince1970: 946_684_800)
+        let fixedPost2000Offset: Int64? = tz.nextDaylightSavingTimeTransition(after: y2000) == nil
+            ? Int64(tz.secondsFromGMT(for: y2000)) : nil
+        var lazyFormatter: DateFormatter?
 
-        var entries: [ArchiveEntry] = []
-        var current: [String: String] = [:]
-
-        func flush() {
-            defer { current = [:] }
-            guard let path = current["Path"], !path.isEmpty else { return }
-            let attributes = current["Attributes"]
-            let posixMode = attributes?.split(whereSeparator: \.isWhitespace).last
-                .flatMap { $0.count == 10 ? String($0) : nil }
-            let mode = current["Mode"].flatMap { $0.isEmpty ? nil : $0 } ?? posixMode
-            let isFolder = current["Folder"] == "+" || mode?.hasPrefix("d") == true
-            let size = Int64(current["Size"] ?? "0") ?? 0
-            let modified = current["Modified"] ?? ""
-            entries.append(ArchiveEntry(
-                path: path + (isFolder ? "/" : ""),
-                size: isFolder ? 0 : size,
-                modified: String(modified.prefix(16)),
-                mode: mode ?? (isFolder ? "drwxr-xr-x" : attributes ?? "-rw-r--r--"),
-                modifiedDate: formatter.date(from: String(modified.prefix(19))),
-                symlinkTarget: (current["Symbolic Link"].flatMap { $0.isEmpty ? nil : $0 }
-                    ?? current["Target"]).flatMap { $0.isEmpty ? nil : $0 }
-            ))
+        func parseDate(in utf8: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> Date? {
+            let len = end - start
+            guard len >= 19 else {
+                guard len > 0 else { return nil }
+                let fmt = lazyFormatter ?? {
+                    let f = DateFormatter()
+                    f.locale = Locale(identifier: "en_US_POSIX")
+                    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                    lazyFormatter = f
+                    return f
+                }()
+                let text = String(decoding: utf8[start..<end], as: UTF8.self)
+                return fmt.date(from: text)
+            }
+            if utf8[start + 4] == 45 && utf8[start + 7] == 45 && utf8[start + 10] == 32
+                && utf8[start + 13] == 58 && utf8[start + 16] == 58 {
+                func d2(_ offset: Int) -> Int? {
+                    let a = utf8[start + offset]
+                    let b = utf8[start + offset + 1]
+                    guard a >= 48 && a <= 57 && b >= 48 && b <= 57 else { return nil }
+                    return Int(a - 48) * 10 + Int(b - 48)
+                }
+                if let yHi = d2(0), let yLo = d2(2), let mo = d2(5), let da = d2(8),
+                   let ho = d2(11), let mi = d2(14), let se = d2(17) {
+                    let year = yHi * 100 + yLo
+                    guard isValidCivilDate(year: year, month: mo, day: da),
+                          ho <= 23, mi <= 59, se <= 59 else { return nil }
+                    if let offset = fixedPost2000Offset, year >= 2000 && year <= 2200 {
+                        let days = daysFromCivil(year: year, month: mo, day: da)
+                        let epoch = days * 86_400 + Int64(ho * 3600 + mi * 60 + se) - offset
+                        return Date(timeIntervalSince1970: Double(epoch))
+                    }
+                    if year >= 1900 && year <= 2200 {
+                        var t = tm()
+                        t.tm_year = Int32(year - 1900)
+                        t.tm_mon = Int32(mo - 1)
+                        t.tm_mday = Int32(da)
+                        t.tm_hour = Int32(ho)
+                        t.tm_min = Int32(mi)
+                        t.tm_sec = Int32(se)
+                        t.tm_isdst = -1
+                        var copy = t
+                        let epoch = mktime(&copy)
+                        if epoch != -1 || copy.tm_year == t.tm_year {
+                            if copy.tm_year == t.tm_year && copy.tm_mon == t.tm_mon
+                                && copy.tm_mday == t.tm_mday && copy.tm_hour == t.tm_hour
+                                && copy.tm_min == t.tm_min && copy.tm_sec == t.tm_sec {
+                                return Date(timeIntervalSince1970: Double(epoch))
+                            }
+                        }
+                        return nil
+                    }
+                }
+            }
+            let fmt = lazyFormatter ?? {
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "en_US_POSIX")
+                f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                lazyFormatter = f
+                return f
+            }()
+            let text = String(decoding: utf8[start..<min(end, start + 19)], as: UTF8.self)
+            return fmt.date(from: text)
         }
 
-        for line in raw.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.isEmpty { flush(); continue }
-            guard let range = line.range(of: " = ") else { continue }
-            let key = String(line[line.startIndex..<range.lowerBound])
-            let value = String(line[range.upperBound...])
-            current[key] = value
+        @inline(__always)
+        func eqBytes(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ target: StaticString) -> Bool {
+            let count = target.utf8CodeUnitCount
+            let ptr = target.utf8Start
+            for i in 0..<count {
+                if buf[start + i] != ptr[i] { return false }
+            }
+            return true
         }
-        flush()
-        return entries
+
+        @inline(__always)
+        func parseInt64(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> Int64 {
+            guard start < end else { return 0 }
+            var i = start
+            var neg = false
+            if buf[i] == 45 { neg = true; i += 1 }
+            guard i < end else { return 0 }
+            var val: Int64 = 0
+            while i < end {
+                let b = buf[i]
+                guard b >= 48 && b <= 57 else { return 0 }
+                let (m, o1) = val.multipliedReportingOverflow(by: 10)
+                let (a, o2) = m.addingReportingOverflow(Int64(b - 48))
+                if o1 || o2 { return 0 }
+                val = a
+                i += 1
+            }
+            return neg ? -val : val
+        }
+
+        func scanBuffer(_ buf: UnsafeBufferPointer<UInt8>) -> [ArchiveEntry] {
+            var entries: [ArchiveEntry] = []
+            var pathStart = -1, pathEnd = -1
+            var attrStart = -1, attrEnd = -1
+            var modeStart = -1, modeEnd = -1
+            var modStart = -1, modEnd = -1
+            var symStart = -1, symEnd = -1
+            var tgtStart = -1, tgtEnd = -1
+            var folderPlus = false
+            var sizeVal: Int64 = 0
+
+            func reset() {
+                pathStart = -1; pathEnd = -1
+                attrStart = -1; attrEnd = -1
+                modeStart = -1; modeEnd = -1
+                modStart = -1; modEnd = -1
+                symStart = -1; symEnd = -1
+                tgtStart = -1; tgtEnd = -1
+                folderPlus = false
+                sizeVal = 0
+            }
+
+            func flush() {
+                defer { reset() }
+                guard pathStart >= 0, pathEnd > pathStart else { return }
+
+                // 从 Attributes 提取最后一个空白分隔的 10 字符 POSIX 权限段
+                var posixMode: String?
+                var attributesStr: String?
+                if attrStart >= 0 {
+                    var tokEnd = attrEnd
+                    while tokEnd > attrStart && (buf[tokEnd - 1] == 32 || buf[tokEnd - 1] == 9) {
+                        tokEnd -= 1
+                    }
+                    var tokStart = tokEnd
+                    while tokStart > attrStart && buf[tokStart - 1] != 32 && buf[tokStart - 1] != 9 {
+                        tokStart -= 1
+                    }
+                    if tokEnd - tokStart == 10 {
+                        var asciiOnly = true
+                        for k in tokStart..<tokEnd where buf[k] >= 0x80 { asciiOnly = false; break }
+                        if asciiOnly {
+                            posixMode = String(decoding: buf[tokStart..<tokEnd], as: UTF8.self)
+                        } else {
+                            let s = String(decoding: buf[tokStart..<tokEnd], as: UTF8.self)
+                            if s.count == 10 { posixMode = s }
+                        }
+                    } else if tokEnd > tokStart {
+                        let s = String(decoding: buf[tokStart..<tokEnd], as: UTF8.self)
+                        if s.count == 10 { posixMode = s }
+                    }
+                }
+
+                let modeStr: String?
+                if modeStart >= 0 && modeEnd > modeStart {
+                    modeStr = String(decoding: buf[modeStart..<modeEnd], as: UTF8.self)
+                } else {
+                    modeStr = posixMode
+                }
+
+                let isFolder = folderPlus || modeStr?.utf8.first == 0x64
+                var path = String(decoding: buf[pathStart..<pathEnd], as: UTF8.self)
+                if isFolder { path += "/" }
+
+                let finalMode: String
+                if let modeStr {
+                    finalMode = modeStr
+                } else if isFolder {
+                    finalMode = "drwxr-xr-x"
+                } else if attrStart >= 0 {
+                    attributesStr = String(decoding: buf[attrStart..<attrEnd], as: UTF8.self)
+                    finalMode = attributesStr ?? "-rw-r--r--"
+                } else {
+                    finalMode = "-rw-r--r--"
+                }
+
+                let modifiedDisplay: String
+                let modifiedDate: Date?
+                if modStart >= 0 && modEnd > modStart {
+                    let displayEnd = min(modEnd, modStart + 16)
+                    modifiedDisplay = String(decoding: buf[modStart..<displayEnd], as: UTF8.self)
+                    modifiedDate = parseDate(in: buf, start: modStart, end: modEnd)
+                } else {
+                    modifiedDisplay = ""
+                    modifiedDate = nil
+                }
+
+                let symlinkTarget: String?
+                if symStart >= 0 && symEnd > symStart {
+                    symlinkTarget = String(decoding: buf[symStart..<symEnd], as: UTF8.self)
+                } else if tgtStart >= 0 && tgtEnd > tgtStart {
+                    symlinkTarget = String(decoding: buf[tgtStart..<tgtEnd], as: UTF8.self)
+                } else {
+                    symlinkTarget = nil
+                }
+
+                entries.append(ArchiveEntry(
+                    path: path,
+                    size: isFolder ? 0 : sizeVal,
+                    modified: modifiedDisplay,
+                    mode: finalMode,
+                    modifiedDate: modifiedDate,
+                    symlinkTarget: symlinkTarget
+                ))
+            }
+
+            let count = buf.count
+            var pos = 0
+            while pos < count {
+                let lineStart = pos
+                while pos < count && buf[pos] != 0x0A { pos += 1 }
+                let lineEnd = pos
+                if pos < count { pos += 1 }
+
+                if lineEnd == lineStart {
+                    flush()
+                    continue
+                }
+                // 查找首个 " = " (0x20 0x3D 0x20)
+                var sep = -1
+                if lineEnd - lineStart >= 3 {
+                    var i = lineStart
+                    let limit = lineEnd - 2
+                    while i < limit {
+                        if buf[i] == 0x20 && buf[i + 1] == 0x3D && buf[i + 2] == 0x20 {
+                            sep = i
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                guard sep >= 0 else { continue }
+                let keyLen = sep - lineStart
+                let valStart = sep + 3
+                switch keyLen {
+                case 4:
+                    if eqBytes(buf, lineStart, "Path") {
+                        pathStart = valStart; pathEnd = lineEnd
+                    } else if eqBytes(buf, lineStart, "Size") {
+                        sizeVal = parseInt64(buf, valStart, lineEnd)
+                    } else if eqBytes(buf, lineStart, "Mode") {
+                        modeStart = valStart; modeEnd = lineEnd
+                    }
+                case 6:
+                    if eqBytes(buf, lineStart, "Folder") {
+                        folderPlus = (lineEnd - valStart == 1 && buf[valStart] == 0x2B)
+                    } else if eqBytes(buf, lineStart, "Target") {
+                        tgtStart = valStart; tgtEnd = lineEnd
+                    }
+                case 8:
+                    if eqBytes(buf, lineStart, "Modified") {
+                        modStart = valStart; modEnd = lineEnd
+                    }
+                case 10:
+                    if eqBytes(buf, lineStart, "Attributes") {
+                        attrStart = valStart; attrEnd = lineEnd
+                    }
+                case 13:
+                    if eqBytes(buf, lineStart, "Symbolic Link") {
+                        symStart = valStart; symEnd = lineEnd
+                    }
+                default:
+                    break
+                }
+            }
+            flush()
+            return entries
+        }
+
+        if let result = raw.utf8.withContiguousStorageIfAvailable(scanBuffer) {
+            return result
+        }
+        let contiguous = Array(raw.utf8)
+        return contiguous.withUnsafeBufferPointer(scanBuffer)
     }
 
     /// listfile 的参数尾段。**必须写在 `--` 之前**：7-Zip 的 `--` 只终止开关解析，

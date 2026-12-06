@@ -112,9 +112,59 @@ enum InProcessArchive {
                 throw Self.mapError(handle, fallback: "无法读取归档", ignoringPath: url.path)
             }
 
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            var lazyFormatter: DateFormatter?
+            func formatTimestamp(_ seconds: Int64, fallbackDate: Date) -> String {
+                var sec = time_t(seconds)
+                var t = tm()
+                if localtime_r(&sec, &t) != nil {
+                    let year = Int(t.tm_year) + 1900
+                    let month = Int(t.tm_mon) + 1
+                    let day = Int(t.tm_mday)
+                    let hour = Int(t.tm_hour)
+                    let minute = Int(t.tm_min)
+                    if year >= 0 && year <= 9999 {
+                        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                            UInt8(48 + (year / 1000) % 10),
+                            UInt8(48 + (year / 100) % 10),
+                            UInt8(48 + (year / 10) % 10),
+                            UInt8(48 + year % 10),
+                            45, // '-'
+                            UInt8(48 + (month / 10) % 10),
+                            UInt8(48 + month % 10),
+                            45, // '-'
+                            UInt8(48 + (day / 10) % 10),
+                            UInt8(48 + day % 10),
+                            32, // ' '
+                            UInt8(48 + (hour / 10) % 10),
+                            UInt8(48 + hour % 10),
+                            58, // ':'
+                            UInt8(48 + (minute / 10) % 10),
+                            UInt8(48 + minute % 10)
+                        )
+                        return withUnsafeBytes(of: &buf) { raw in
+                            String(decoding: raw, as: UTF8.self)
+                        }
+                    }
+                }
+                let fmt = lazyFormatter ?? {
+                    let f = DateFormatter()
+                    f.locale = Locale(identifier: "en_US_POSIX")
+                    f.dateFormat = "yyyy-MM-dd HH:mm"
+                    lazyFormatter = f
+                    return f
+                }()
+                return fmt.string(from: fallbackDate)
+            }
+
+            func trimMode(_ ptr: UnsafePointer<CChar>) -> String {
+                var start = 0
+                var len = strlen(ptr)
+                while start < len && (ptr[start] == 32 || ptr[start] == 9) { start += 1 }
+                while len > start && (ptr[len - 1] == 32 || ptr[len - 1] == 9) { len -= 1 }
+                let raw = UnsafeRawBufferPointer(start: ptr.advanced(by: start), count: len - start)
+                return String(decoding: raw, as: UTF8.self)
+            }
 
             var entries: [ArchiveEntry] = []
             if let limit { entries.reserveCapacity(max(0, min(limit, 512))) }
@@ -151,13 +201,16 @@ enum InProcessArchive {
                 if size > 0 { totalBytes += min(size, Int64.max - totalBytes) }
                 if let limit, entries.count >= limit { continue }
                 let path = String(cString: pathPointer)
-                let modifiedDate = C.hasMtime(entry) != 0
-                    ? Date(timeIntervalSince1970: Double(C.mtime(entry)) + Double(C.mtimeNanos(entry)) / 1e9) : nil
-                let mode = C.strmode(entry).map { String(cString: $0).trimmingCharacters(in: .whitespaces) }
+                let hasMtime = C.hasMtime(entry) != 0
+                let mtimeSec = hasMtime ? C.mtime(entry) : 0
+                let modifiedDate: Date? = hasMtime
+                    ? Date(timeIntervalSince1970: Double(mtimeSec) + Double(C.mtimeNanos(entry)) / 1e9) : nil
+                let modifiedText = modifiedDate.map { formatTimestamp(mtimeSec, fallbackDate: $0) } ?? "—"
+                let mode = C.strmode(entry).map(trimMode)
                 entries.append(ArchiveEntry(
                     path: path,
                     size: size,
-                    modified: modifiedDate.map { formatter.string(from: $0) } ?? "—",
+                    modified: modifiedText,
                     mode: mode ?? "----------",
                     modifiedDate: modifiedDate,
                     symlinkTarget: C.symlink(entry).map { String(cString: $0) }
