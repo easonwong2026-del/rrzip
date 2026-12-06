@@ -538,4 +538,71 @@ private func testParsersAndFormatDetection() {
     } catch {
         expect(false, "InProcessArchive.listSummary 回归验证", "\(error)")
     }
+
+    // 5. Tar.parse 超长数字防溢出回归（不得 SIGTRAP 崩溃且语义与旧实现等价）
+    let overflowDay = Tar.parse("-rw-r--r-- 0 root wheel 10 Jan 99999999999999999999 2024 a.txt", now: refNow)
+    expect(overflowDay?.path == "a.txt" && overflowDay?.size == 10 && overflowDay?.modifiedDate == nil,
+           "Tar.parse 超长日期天字段不崩溃且 modifiedDate 为 nil")
+    expect(Tar.parse("-rw-r--r-- 0 root wheel 10 Jan 1 99999999999999999999 a.txt", now: refNow) == nil,
+           "Tar.parse 超长年份字段不崩溃并拒绝")
+    expect(Tar.parse("-rw-r--r-- 0 root wheel 10 Jan 1 12:99999999999999999999 a.txt", now: refNow) == nil,
+           "Tar.parse 超长分钟字段不崩溃并拒绝")
+
+    // 6. Tar.parse 与 SevenZip.parseList 在 UTC≥0 夏令时回拨重叠时段与旧实现精确对齐
+    let savedTZ = NSTimeZone.default
+    defer { NSTimeZone.default = savedTZ }
+    for (tzID, tarLine, tarNowComps, tarExpectedComps, szTime) in [
+        (
+            "Europe/London",
+            "-rw-r--r-- 0 root wheel 10 Oct 27 01:30 a.txt",
+            DateComponents(year: 2024, month: 11, day: 1),
+            DateComponents(year: 2024, month: 10, day: 27, hour: 1, minute: 30),
+            "2024-10-27 01:30:00"
+        ),
+        (
+            "Australia/Sydney",
+            "-rw-r--r-- 0 root wheel 10 Apr  7 02:30 a.txt",
+            DateComponents(year: 2024, month: 4, day: 10),
+            DateComponents(year: 2024, month: 4, day: 7, hour: 2, minute: 30),
+            "2024-04-07 02:30:00"
+        )
+    ] {
+        if let tz = TimeZone(identifier: tzID) {
+            NSTimeZone.default = tz
+            let cal = Calendar(identifier: .gregorian)
+            let dstNow = cal.date(from: tarNowComps)!
+            let expectedTar = cal.date(from: tarExpectedComps)
+            let actualTar = Tar.parse(tarLine, now: dstNow)?.modifiedDate
+            expect(actualTar == expectedTar,
+                   "Tar.parse 在 \(tzID) 夏令时回拨重叠时段与 Calendar 精确一致",
+                   "实际=\(String(describing: actualTar)) 期望=\(String(describing: expectedTar))")
+
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            let expectedSz = fmt.date(from: szTime)
+            let actualSz = SevenZip.parseList("Path = dst.txt\nModified = \(szTime)\n").first?.modifiedDate
+            expect(actualSz == expectedSz,
+                   "SevenZip.parseList 在 \(tzID) 夏令时回拨重叠时段与 DateFormatter 精确一致",
+                   "实际=\(String(describing: actualSz)) 期望=\(String(describing: expectedSz))")
+        } else {
+            expect(false, "加载测试时区 \(tzID)")
+        }
+    }
+    if let london = TimeZone(identifier: "Europe/London") {
+        NSTimeZone.default = london
+        let gapEntry = SevenZip.parseList("Path = gap.txt\nModified = 2024-03-31 01:30:00\n").first
+        expect(gapEntry?.modifiedDate == nil, "SevenZip.parseList 在 Europe/London 春季跳变不存在时刻返回 nil")
+    }
+
+    // 7. SevenZip.parseList CRLF (\r\n) 多条目解析回归
+    let crlfEntries = SevenZip.parseList(
+        "Path = a.txt\r\nSize = 42\r\nAttributes = A -rw-r--r--\r\n\r\nPath = b.txt\r\nSize = 7\r\n"
+    )
+    expect(crlfEntries.count == 2, "SevenZip.parseList 正确按 CRLF 空行拆出两条记录", "实际=\(crlfEntries.count)")
+    expect(crlfEntries.first?.path == "a.txt" && crlfEntries.first?.size == 42
+           && crlfEntries.first?.mode == "-rw-r--r--",
+           "SevenZip.parseList CRLF 首条路径/大小/权限无尾 \\r 污染")
+    expect(crlfEntries.last?.path == "b.txt" && crlfEntries.last?.size == 7,
+           "SevenZip.parseList CRLF 次条路径与大小准确")
 }

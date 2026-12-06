@@ -122,7 +122,7 @@ enum InProcessArchive {
                     let day = Int(t.tm_mday)
                     let hour = Int(t.tm_hour)
                     let minute = Int(t.tm_min)
-                    if year >= 0 && year <= 9999 {
+                    if year >= 1583 && year <= 9999 {
                         var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                                   UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
                             UInt8(48 + (year / 1000) % 10),

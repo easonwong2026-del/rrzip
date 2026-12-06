@@ -163,7 +163,7 @@ enum Tar {
     }
 
     private static func makeLocalDate(year: Int, month: Int, day: Int, hour: Int, minute: Int, tz: TimeZone) -> Date? {
-        guard isValidCivilDate(year: year, month: month, day: day), hour <= 23, minute <= 59 else {
+        guard year >= 1583, isValidCivilDate(year: year, month: month, day: day), hour <= 23, minute <= 59 else {
             return Calendar(identifier: .gregorian).date(from: DateComponents(
                 year: year, month: month, day: day, hour: hour, minute: minute
             ))
@@ -173,7 +173,9 @@ enum Tar {
         let off1 = Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(utcGuess))))
         let candidate = utcGuess - off1
         let off2 = Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate))))
-        if off1 == off2 {
+        if off1 == off2,
+           Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate - 7200)))) == off2,
+           Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate + 7200)))) == off2 {
             return Date(timeIntervalSince1970: Double(candidate))
         }
         return Calendar(identifier: .gregorian).date(from: DateComponents(
@@ -256,14 +258,18 @@ enum Tar {
             guard skipSpaces() else { return nil }
             let dayStart = pos
             var day = 0
+            var dayOverflow = false
             while pos < n && buf[pos] >= 48 && buf[pos] <= 57 {
-                day = day * 10 + Int(buf[pos] - 48)
+                let (m, o1) = day.multipliedReportingOverflow(by: 10)
+                let (a, o2) = m.addingReportingOverflow(Int(buf[pos] - 48))
+                if o1 || o2 { dayOverflow = true } else { day = a }
                 pos += 1
             }
             guard pos > dayStart, skipSpaces() else { return nil }
             let ytStart = pos
             var firstNum = 0
             while pos < n && buf[pos] >= 48 && buf[pos] <= 57 {
+                if pos - ytStart >= 4 { return nil }
                 firstNum = firstNum * 10 + Int(buf[pos] - 48)
                 pos += 1
             }
@@ -277,6 +283,7 @@ enum Tar {
                 let minStart = pos
                 var minute = 0
                 while pos < n && buf[pos] >= 48 && buf[pos] <= 57 {
+                    if pos - minStart >= 2 { return nil }
                     minute = minute * 10 + Int(buf[pos] - 48)
                     pos += 1
                 }
@@ -306,8 +313,8 @@ enum Tar {
 
             let modified = String(decoding: buf[dateStart..<dateEnd], as: UTF8.self)
             var modifiedDate: Date?
-            if let month {
-                let tz = TimeZone.current
+            if let month, !dayOverflow {
+                let tz = NSTimeZone.default
                 if let year = parsedYear {
                     modifiedDate = makeLocalDate(year: year, month: month, day: day, hour: 0, minute: 0, tz: tz)
                 } else if let hour = parsedHour, let minute = parsedMin {

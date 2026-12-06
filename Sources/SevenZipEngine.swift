@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 rrzip contributors
 //
-import Darwin
 import Foundation
 import os
 
@@ -230,8 +229,8 @@ enum SevenZip {
     /// 单遍 UTF-8 字节扫描解析 `7zz l -slt -ba` 块状输出：
     /// 消除全量 `[Substring]` 拆分、每条目 `[String: String]` 字典分配、无关字段字符串拷贝以及 ICU DateFormatter 开销。
     static func parseList(_ raw: String) -> [ArchiveEntry] {
-        // 检查当前本地时区在 2000 年之后是否存在夏令时切换（每次调用现查，零跨调用缓存）
-        let tz = TimeZone.current
+        // 检查当前默认时区在 2000 年之后是否存在夏令时切换（每次调用现查，零跨调用缓存）
+        let tz = NSTimeZone.default
         let y2000 = Date(timeIntervalSince1970: 946_684_800)
         let fixedPost2000Offset: Int64? = tz.nextDaylightSavingTimeTransition(after: y2000) == nil
             ? Int64(tz.secondsFromGMT(for: y2000)) : nil
@@ -270,24 +269,16 @@ enum SevenZip {
                         return Date(timeIntervalSince1970: Double(epoch))
                     }
                     if year >= 1900 && year <= 2200 {
-                        var t = tm()
-                        t.tm_year = Int32(year - 1900)
-                        t.tm_mon = Int32(mo - 1)
-                        t.tm_mday = Int32(da)
-                        t.tm_hour = Int32(ho)
-                        t.tm_min = Int32(mi)
-                        t.tm_sec = Int32(se)
-                        t.tm_isdst = -1
-                        var copy = t
-                        let epoch = mktime(&copy)
-                        if epoch != -1 || copy.tm_year == t.tm_year {
-                            if copy.tm_year == t.tm_year && copy.tm_mon == t.tm_mon
-                                && copy.tm_mday == t.tm_mday && copy.tm_hour == t.tm_hour
-                                && copy.tm_min == t.tm_min && copy.tm_sec == t.tm_sec {
-                                return Date(timeIntervalSince1970: Double(epoch))
-                            }
+                        let utcGuess = daysFromCivil(year: year, month: mo, day: da) * 86_400
+                            + Int64(ho * 3600 + mi * 60 + se)
+                        let off1 = Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(utcGuess))))
+                        let candidate = utcGuess - off1
+                        let off2 = Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate))))
+                        if off1 == off2,
+                           Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate - 7200)))) == off2,
+                           Int64(tz.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate + 7200)))) == off2 {
+                            return Date(timeIntervalSince1970: Double(candidate))
                         }
-                        return nil
                     }
                 }
             }
@@ -443,7 +434,8 @@ enum SevenZip {
             while pos < count {
                 let lineStart = pos
                 while pos < count && buf[pos] != 0x0A { pos += 1 }
-                let lineEnd = pos
+                var lineEnd = pos
+                if lineEnd > lineStart && buf[lineEnd - 1] == 0x0D { lineEnd -= 1 }
                 if pos < count { pos += 1 }
 
                 if lineEnd == lineStart {

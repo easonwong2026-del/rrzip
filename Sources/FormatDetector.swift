@@ -143,7 +143,7 @@ enum FormatDetector {
             return utf8[utf8.index(before: zIdx)] == 0x2E
         }
 
-        private static func matchesNumericSplit(_ lowerName: String, middle: String) -> Bool {
+        private static func matchesNumericSplit(_ lowerName: String, middle: StaticString) -> Bool {
             let utf8 = lowerName.utf8
             var idx = utf8.endIndex
             var digits = 0
@@ -158,13 +158,13 @@ enum FormatDetector {
                 }
             }
             guard digits >= 3 else { return false }
-            let midBytes = Array(middle.utf8)
-            var m = midBytes.count
+            var m = middle.utf8CodeUnitCount
+            let ptr = middle.utf8Start
             while m > 0 {
                 guard idx > utf8.startIndex else { return false }
                 idx = utf8.index(before: idx)
                 m -= 1
-                if utf8[idx] != midBytes[m] { return false }
+                if utf8[idx] != ptr[m] { return false }
             }
             return true
         }
