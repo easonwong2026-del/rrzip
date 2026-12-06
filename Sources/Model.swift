@@ -423,7 +423,7 @@ final class ArchiveModel {
                          prefix: entry.path)
         trail.append(next)
         selection = []
-        status = "\(Self.children(of: entry.path, in: frame.entries).count) 个项目 · \(entry.name)"
+        status = "\(ArchiveIndex.childCount(of: entry.path, in: frame.entries)) 个项目 · \(entry.name)"
     }
     var passwords: [String: String] = [:]
 
