@@ -66,6 +66,11 @@ final class ScratchUsage: @unchecked Sendable {
     private var holds: [String: Int] = [:]
     /// 正在写入的临时目录。自动回收不看清缓存那条路，必须能单独问出来
     private var active: [String: Int] = [:]
+    /// 祖先前缀引用计数索引：记录每个路径及其所有祖先下有多少个活跃的 hold / active 键。
+    /// 将 `isHeld` / `isActive` 从 O(H) 降至 O(1)，将 `retire` / `release` / `endWork`
+    /// 的可清理回收判定从 O(R·(H+A)) 降至 O(D)（D 为路径深度），消除批处理下的 O(N³) 退化。
+    private var holdAncestors: [String: Int] = [:]
+    private var activeAncestors: [String: Int] = [:]
     private var retired: Set<String> = []
 
     /// 开始一段会读写临时文件的工作。必须在派发任务之前调用，
@@ -81,18 +86,41 @@ final class ScratchUsage: @unchecked Sendable {
     /// 带目录的版本：除了计数，还登记「正在往这个目录里写」。
     /// 只计数的话，自动回收分不清哪一次解压还没写完，会删掉别人正在写的目录。
     func beginWork(on path: String) {
-        let key = Self.canonical(path)
-        lock.lock(); workers += 1; active[key, default: 0] += 1; lock.unlock()
+        let key = Self.normalizePrefixKey(Self.canonical(path))
+        lock.lock()
+        workers += 1
+        let prev = active[key] ?? 0
+        active[key] = prev + 1
+        if prev == 0 {
+            Self.forEachAncestor(of: key) { activeAncestors[$0, default: 0] += 1 }
+        }
+        lock.unlock()
     }
 
     func endWork(on path: String) {
-        let key = Self.canonical(path)
+        let key = Self.normalizePrefixKey(Self.canonical(path))
+        var ready: [String] = []
         lock.lock()
         workers = max(0, workers - 1)
         if let count = active[key] {
-            if count <= 1 { active.removeValue(forKey: key) } else { active[key] = count - 1 }
+            if count <= 1 {
+                active.removeValue(forKey: key)
+                Self.forEachAncestor(of: key) { ancestor in
+                    if let c = activeAncestors[ancestor] {
+                        if c <= 1 {
+                            activeAncestors.removeValue(forKey: ancestor)
+                            if holdAncestors[ancestor] == nil, retired.remove(ancestor) != nil {
+                                ready.append(ancestor)
+                            }
+                        } else {
+                            activeAncestors[ancestor] = c - 1
+                        }
+                    }
+                }
+            } else {
+                active[key] = count - 1
+            }
         }
-        let ready = takeUnusedRetired()
         lock.unlock()
         remove(ready)
     }
@@ -105,66 +133,109 @@ final class ScratchUsage: @unchecked Sendable {
     func hold(_ url: URL) { hold(url.path) }
 
     func hold(_ path: String) {
-        let key = Self.canonical(path)
-        lock.lock(); holds[key, default: 0] += 1; lock.unlock()
+        let key = Self.normalizePrefixKey(Self.canonical(path))
+        lock.lock()
+        let prev = holds[key] ?? 0
+        holds[key] = prev + 1
+        if prev == 0 {
+            Self.forEachAncestor(of: key) { holdAncestors[$0, default: 0] += 1 }
+        }
+        lock.unlock()
     }
 
     func release(_ url: URL) { release(url.path) }
 
     func release(_ path: String) {
-        let key = Self.canonical(path)
+        let key = Self.normalizePrefixKey(Self.canonical(path))
+        var ready: [String] = []
         lock.lock()
         if let count = holds[key] {
-            if count <= 1 { holds.removeValue(forKey: key) } else { holds[key] = count - 1 }
+            if count <= 1 {
+                holds.removeValue(forKey: key)
+                Self.forEachAncestor(of: key) { ancestor in
+                    if let c = holdAncestors[ancestor] {
+                        if c <= 1 {
+                            holdAncestors.removeValue(forKey: ancestor)
+                            if activeAncestors[ancestor] == nil, retired.remove(ancestor) != nil {
+                                ready.append(ancestor)
+                            }
+                        } else {
+                            holdAncestors[ancestor] = c - 1
+                        }
+                    }
+                }
+            } else {
+                holds[key] = count - 1
+            }
         }
-        let ready = takeUnusedRetired()
         lock.unlock()
         remove(ready)
     }
 
     /// 关闭窗口后，快照、Quick Look 或后台解压仍可能使用该目录。
     func retire(_ url: URL) {
-        let key = Self.canonical(url.path)
+        let key = Self.normalizePrefixKey(Self.canonical(url.path))
+        var shouldRemove = false
         lock.lock()
-        retired.insert(key)
-        let ready = takeUnusedRetired()
+        if holdAncestors[key] == nil && activeAncestors[key] == nil {
+            retired.remove(key)
+            shouldRemove = true
+        } else {
+            retired.insert(key)
+        }
         lock.unlock()
-        remove(ready)
+        if shouldRemove { try? FileManager.default.removeItem(atPath: key) }
     }
 
-    private func takeUnusedRetired() -> Set<String> {
-        let ready = retired.filter { !Self.matches(holds, $0) && !Self.matches(active, $0) }
-        retired.subtract(ready)
-        return ready
-    }
-
-    private func remove(_ paths: Set<String>) {
+    private func remove<S: Sequence>(_ paths: S) where S.Element == String {
         for path in paths { try? FileManager.default.removeItem(atPath: path) }
     }
 
     /// 这个路径，或它下面的任何文件是否被占着。
     /// 删的是目录时要比前缀：没人会 hold 一个目录，但会 hold 目录里的文件。
     func isHeld(_ path: String) -> Bool {
-        let key = Self.canonical(path)
+        let key = Self.normalizePrefixKey(Self.canonical(path))
         lock.lock(); defer { lock.unlock() }
-        return Self.matches(holds, key)
+        return holdAncestors[key] != nil
     }
 
     /// 这个路径（或它下面的东西）是否有任务正在写
     func isActive(_ path: String) -> Bool {
-        let key = Self.canonical(path)
+        let key = Self.normalizePrefixKey(Self.canonical(path))
         lock.lock(); defer { lock.unlock() }
-        return Self.matches(active, key)
+        return activeAncestors[key] != nil
     }
 
-    /// 归一放在锁外：`canonical` 要碰文件系统，占着锁算路径会拖慢所有登记。
-    /// 字典本身必须在锁内读——后台解压线程随时可能在改，锁外读就是数据竞争。
-    ///
-    /// 下面这个 helper 要求调用方已经持锁（参数求值发生在锁内）。
-    private static func matches(_ table: [String: Int], _ key: String) -> Bool {
-        if table[key] != nil { return true }
-        let prefix = key.hasSuffix("/") ? key : key + "/"
-        return table.keys.contains { $0.hasPrefix(prefix) }
+    private static func normalizePrefixKey(_ key: String) -> String {
+        guard key.utf8.count > 1, key.utf8.last == 0x2F else { return key }
+        let utf8 = key.utf8
+        var end = utf8.endIndex
+        while end > utf8.index(after: utf8.startIndex) {
+            let prev = utf8.index(before: end)
+            if utf8[prev] != 0x2F { break }
+            end = prev
+        }
+        return String(key[..<end])
+    }
+
+    /// 遍历规范路径本身及其所有父目录前缀（含根 `"/"`），用于维护祖先前缀引用计数。
+    private static func forEachAncestor(of key: String, _ body: (String) -> Void) {
+        body(key)
+        let utf8 = key.utf8
+        guard utf8.count > 1 else { return }
+        var cursor = utf8.endIndex
+        while cursor > utf8.startIndex {
+            let prev = utf8.index(before: cursor)
+            if utf8[prev] == 0x2F {
+                if prev == utf8.startIndex {
+                    body("/")
+                    break
+                } else {
+                    body(String(key[..<prev]))
+                }
+            }
+            cursor = prev
+        }
     }
 
     /// 路径比较前先归一：
@@ -187,7 +258,10 @@ final class ScratchUsage: @unchecked Sendable {
         workers = 0
         holds.removeAll()
         active.removeAll()
-        let ready = takeUnusedRetired()
+        holdAncestors.removeAll()
+        activeAncestors.removeAll()
+        let ready = retired
+        retired.removeAll()
         lock.unlock()
         remove(ready)
     }

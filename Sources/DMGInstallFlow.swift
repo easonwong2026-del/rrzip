@@ -25,24 +25,115 @@ extension DMGSession {
         }
     }
 
+    private struct SelectionTrieNode {
+        var children: [String: Int] = [:]
+        var isSelected = false
+    }
+
+    /// 用分段前缀树自顶向下筛选匹配所选路径（及其子树）的条目，
+    /// 消除逐层 `String(path[..<slash])` 拷贝与前缀全量哈希的 O(N·D²) 开销。
+    static func selectEntries(_ entries: [ArchiveEntry], matching paths: [String]) -> [ArchiveEntry] {
+        if paths.isEmpty {
+            return entries.filter { entry in
+                // The conventional drag-to-install shortcut points outside the volume.
+                entry.path != "Applications" || entry.symlinkTarget != "/Applications"
+            }
+        }
+        var nodes: [SelectionTrieNode] = [SelectionTrieNode()]
+        nodes.reserveCapacity(paths.count * 2 + 1)
+        var anyNonEmpty = false
+        for raw in paths {
+            let utf8 = raw.utf8
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end, utf8[start] == 0x2F { start = utf8.index(after: start) }
+            while end > start {
+                let prev = utf8.index(before: end)
+                if utf8[prev] != 0x2F { break }
+                end = prev
+            }
+            guard start < end else { continue }
+            anyNonEmpty = true
+            var cur = 0
+            var segStart = start
+            var idx = start
+            while true {
+                if idx == end || utf8[idx] == 0x2F {
+                    let seg = String(raw[segStart..<idx])
+                    if let next = nodes[cur].children[seg] {
+                        cur = next
+                    } else {
+                        let next = nodes.count
+                        nodes.append(SelectionTrieNode())
+                        nodes[cur].children[seg] = next
+                        cur = next
+                    }
+                    if idx == end { break }
+                    idx = utf8.index(after: idx)
+                    segStart = idx
+                } else {
+                    idx = utf8.index(after: idx)
+                }
+            }
+            nodes[cur].isSelected = true
+        }
+        guard anyNonEmpty else { return [] }
+
+        return entries.filter { entry in
+            let path = entry.path
+            return path.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+                var end = buf.count
+                if end > 0 && buf[end - 1] == 0x2F { end -= 1 }
+                guard end > 0 else { return false }
+                var cur = 0
+                var segStart = 0
+                var i = 0
+                while true {
+                    if i == end || buf[i] == 0x2F {
+                        let seg = String(decoding: buf[segStart..<i], as: UTF8.self)
+                        guard let next = nodes[cur].children[seg] else { return false }
+                        if nodes[next].isSelected { return true }
+                        cur = next
+                        if i == end { return false }
+                        i += 1
+                        segStart = i
+                    } else {
+                        i += 1
+                    }
+                }
+            } ?? {
+                let utf8 = path.utf8
+                var end = utf8.endIndex
+                if end > utf8.startIndex {
+                    let prev = utf8.index(before: end)
+                    if utf8[prev] == 0x2F { end = prev }
+                }
+                guard utf8.startIndex < end else { return false }
+                var cur = 0
+                var segStart = utf8.startIndex
+                var idx = segStart
+                while true {
+                    if idx == end || utf8[idx] == 0x2F {
+                        guard let next = nodes[cur].children[String(path[segStart..<idx])] else {
+                            return false
+                        }
+                        if nodes[next].isSelected { return true }
+                        cur = next
+                        if idx == end { return false }
+                        idx = utf8.index(after: idx)
+                        segStart = idx
+                    } else {
+                        idx = utf8.index(after: idx)
+                    }
+                }
+            }()
+        }
+    }
+
     static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,
                             to destination: URL, jobID: UUID, progress: (Double) -> Void) throws {
         try paths.forEach { try ArchivePathGuard.validateRelative($0) }
-        let selected = Set(paths.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
-        let items = entries.filter { entry in
-            if selected.isEmpty {
-                // The conventional drag-to-install shortcut points outside the volume.
-                return entry.path != "Applications" || entry.symlinkTarget != "/Applications"
-            }
-            var path = entry.path
-            if path.hasSuffix("/") { path.removeLast() }
-            while !path.isEmpty {
-                if selected.contains(path) { return true }
-                guard let slash = path.lastIndex(of: "/") else { break }
-                path = String(path[..<slash])
-            }
-            return false
-        }
+        let items = selectEntries(entries, matching: paths)
         if !paths.isEmpty, items.isEmpty { throw ArchiveError.tool("镜像中未找到选中的项目") }
         try ArchivePathGuard.validateSymlinks(items.compactMap { entry in
             entry.symlinkTarget.map { (entry.path, $0) }

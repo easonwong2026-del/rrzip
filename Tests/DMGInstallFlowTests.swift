@@ -1010,8 +1010,38 @@ private func testNestedZipKeepsSource() {
     }
 }
 
+private func testDMGSelectEntriesTrieEdgeCases() {
+    print("DMG · 分段前缀树条目筛选边界（前缀隔离、空选与纯斜杠）")
+    let dmgEntries = [
+        ArchiveEntry(path: "Applications", size: 0, modified: "", mode: "l", symlinkTarget: "/Applications"),
+        ArchiveEntry(path: "App/", size: 0, modified: "", mode: "d"),
+        ArchiveEntry(path: "App/a.txt", size: 1, modified: "", mode: "-"),
+        ArchiveEntry(path: "App/sub/c.txt", size: 1, modified: "", mode: "-"),
+        ArchiveEntry(path: "Apple/b.txt", size: 1, modified: "", mode: "-")
+    ]
+    expect(
+        DMGSession.selectEntries(dmgEntries, matching: []).map(\.path)
+            == ["App/", "App/a.txt", "App/sub/c.txt", "Apple/b.txt"],
+        "空选跳过 /Applications 快捷软链"
+    )
+    expect(
+        DMGSession.selectEntries(dmgEntries, matching: ["App/"]).map(\.path)
+            == ["App/", "App/a.txt", "App/sub/c.txt"],
+        "选中 App/ 命中其自身与子树且不误匹配同前缀兄弟目录 Apple/"
+    )
+    expect(
+        DMGSession.selectEntries(dmgEntries, matching: ["App/sub"]).map(\.path) == ["App/sub/c.txt"],
+        "选中深层子目录 App/sub 仅命中其子树"
+    )
+    expect(
+        DMGSession.selectEntries(dmgEntries, matching: ["///"]).isEmpty,
+        "纯斜杠选择路径返回空集而不退化为空选"
+    )
+}
+
 func runDMGInstallFlowTests() {
     print("DMG 安装卡、ZIP 横幅与窗口生命周期")
+    testDMGSelectEntriesTrieEdgeCases()
     MainActor.assumeIsolated {
         testNativeDiskImageBrowsing()
         testImagePresentationPlans()
