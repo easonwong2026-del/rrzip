@@ -24,11 +24,86 @@ struct ArchiveEntry: Identifiable, Hashable {
         self.symlinkTarget = symlinkTarget
     }
 
-    var name: String { (path as NSString).lastPathComponent.isEmpty ? path : (path as NSString).lastPathComponent }
-    var ext: String { (path as NSString).pathExtension.lowercased() }
-    var isDirectory: Bool { mode.hasPrefix("d") || path.hasSuffix("/") }
-    var isSymlink: Bool { mode.hasPrefix("l") || symlinkTarget != nil }
+    var name: String {
+        let utf8 = path.utf8
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] != 0x2F { break }
+            end = prev
+        }
+        if end == utf8.startIndex {
+            return utf8.isEmpty ? path : "/"
+        }
+        var start = end
+        while start > utf8.startIndex {
+            let prev = utf8.index(before: start)
+            if utf8[prev] == 0x2F { break }
+            start = prev
+        }
+        return String(path[start..<end])
+    }
+
+    var ext: String {
+        let utf8 = path.utf8
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] != 0x2F { break }
+            end = prev
+        }
+        guard end > utf8.startIndex else { return "" }
+        var start = end
+        while start > utf8.startIndex {
+            let prev = utf8.index(before: start)
+            if utf8[prev] == 0x2F { break }
+            start = prev
+        }
+        var firstNonDot = start
+        while firstNonDot < end, utf8[firstNonDot] == 0x2E {
+            firstNonDot = utf8.index(after: firstNonDot)
+        }
+        guard firstNonDot < end else { return "" }
+        var cursor = end
+        while cursor > firstNonDot {
+            let prev = utf8.index(before: cursor)
+            if utf8[prev] == 0x2E {
+                let extStart = cursor
+                guard extStart < end else { return "" }
+                return Self.lowercasedASCIIFast(path, from: extStart, to: end)
+            }
+            cursor = prev
+        }
+        return ""
+    }
+
+    var isDirectory: Bool { mode.utf8.first == 0x64 || path.utf8.last == 0x2F }
+    var isSymlink: Bool { mode.utf8.first == 0x6C || symlinkTarget != nil }
     var isArchive: Bool { ArchiveKind.isArchive(ext: ext) }
+
+    private static func lowercasedASCIIFast(
+        _ source: String, from start: String.UTF8View.Index, to end: String.UTF8View.Index
+    ) -> String {
+        let utf8 = source.utf8
+        var hasUpper = false
+        var idx = start
+        while idx < end {
+            let b = utf8[idx]
+            if b >= 0x80 { return String(source[start..<end]).lowercased() }
+            if b >= 65 && b <= 90 { hasUpper = true }
+            idx = utf8.index(after: idx)
+        }
+        if !hasUpper { return String(source[start..<end]) }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(utf8.distance(from: start, to: end))
+        idx = start
+        while idx < end {
+            let b = utf8[idx]
+            bytes.append((b >= 65 && b <= 90) ? (b | 32) : b)
+            idx = utf8.index(after: idx)
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
 
     var displaySize: String { ByteFormatter.string(size) }
 }

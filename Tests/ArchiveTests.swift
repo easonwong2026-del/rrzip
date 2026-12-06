@@ -268,6 +268,7 @@ func runArchiveTests() {
     testFormatDetection()
     testInPlaceEditing()
     testChildIndex()
+    testArchiveEntryAndIndexAlgorithms()
     testBatchStashAndPathDedup()
     testParsersAndFormatDetection()
     testAtomicWrite()
@@ -605,4 +606,79 @@ private func testParsersAndFormatDetection() {
            "SevenZip.parseList CRLF 首条路径/大小/权限无尾 \\r 污染")
     expect(crlfEntries.last?.path == "b.txt" && crlfEntries.last?.size == 7,
            "SevenZip.parseList CRLF 次条路径与大小准确")
+}
+
+private func testArchiveEntryAndIndexAlgorithms() {
+    print("归档条目与索引 · UTF-8 切片命名、自然序排序、搜索过滤与前缀计数")
+
+    // 1. ArchiveEntry.name / ext 与 NSString 边界严格一致
+    let edgePaths = [
+        "", "/", "///", "a/b", "a/b/", "a//b///", ".gitignore", "..", "...",
+        "..a", ".a.txt", "foo.", "a.b/foo", "foo.TXT/", "照片/城市/001.JPG"
+    ]
+    for path in edgePaths {
+        let entry = ArchiveEntry(path: path, size: 1, modified: "", mode: "-rw-r--r--")
+        let ns = path as NSString
+        let expectedName = ns.lastPathComponent.isEmpty ? path : ns.lastPathComponent
+        let expectedExt = ns.pathExtension.lowercased()
+        expect(entry.name == expectedName, "name 等价：\(path.debugDescription)",
+               "实际=\(entry.name) 期望=\(expectedName)")
+        expect(entry.ext == expectedExt, "ext 等价：\(path.debugDescription)",
+               "实际=\(entry.ext) 期望=\(expectedExt)")
+    }
+
+    // 2. ArchiveIndex.sortEntries(.name) 与 localizedStandardCompare 严格等价
+    let sortNames = [
+        "file_10.txt", "file_2.txt", "file_1.txt", "file_01.txt", "file_001.txt",
+        "a-b", "a_b", "a.b", "ab", "a", "A", "b", "B", "说明.txt", "照片.jpg",
+        "café.txt", "cafe.txt", "-10", "-2", "1.10", "1.2", "99999999999999999999", "100000000000000000000"
+    ]
+    let unsortedEntries = sortNames.map {
+        ArchiveEntry(path: "d/\($0)", size: 1, modified: "", mode: "-rw-r--r--")
+    }
+    let expectedAsc = unsortedEntries.sorted {
+        $0.name.localizedStandardCompare($1.name) == .orderedAscending
+    }.map(\.path)
+    let actualAsc = ArchiveIndex.sortEntries(unsortedEntries, by: .name, ascending: true).map(\.path)
+    expect(actualAsc == expectedAsc, "sortEntries(.name, asc) 与 localizedStandardCompare 逐项等价")
+
+    let expectedDesc = unsortedEntries.sorted {
+        $1.name.localizedStandardCompare($0.name) == .orderedAscending
+    }.map(\.path)
+    let actualDesc = ArchiveIndex.sortEntries(unsortedEntries, by: .name, ascending: false).map(\.path)
+    expect(actualDesc == expectedDesc, "sortEntries(.name, desc) 与 localizedStandardCompare 逐项等价")
+
+    // 3. ArchiveIndex.filterEntries 与 localizedCaseInsensitiveContains 等价（含非 ASCII 与连字）
+    let searchPool = [
+        "alpha/BETA_123.txt", "docs/README.md", "照片/城市/001.jpg",
+        "strasse/Straße.txt", "cafe/Café.txt", "fullwidth/ＡＢＣ.txt"
+    ].map { ArchiveEntry(path: $0, size: 1, modified: "", mode: "-rw-r--r--") }
+    for kw in ["beta", "README", "照片", "ss", "abc", "café", "不存在"] {
+        let expected = searchPool.filter { $0.path.localizedCaseInsensitiveContains(kw) }.map(\.path)
+        let actual = ArchiveIndex.filterEntries(searchPool, matching: kw).map(\.path)
+        expect(actual == expected, "filterEntries(\(kw)) 与 Foundation 等价")
+    }
+
+    // 4. ArchiveIndex.childCount 与 children.count 一致，buildTree 支持乱序输入
+    let mixedEntries = [
+        ArchiveEntry(path: "b/2.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+        ArchiveEntry(path: "b/1.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+        ArchiveEntry(path: "a/sub/x.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+        ArchiveEntry(path: "a/sub/y.txt", size: 1, modified: "", mode: "-rw-r--r--"),
+        ArchiveEntry(path: "root.txt", size: 1, modified: "", mode: "-rw-r--r--")
+    ]
+    for prefix in ["", "a/", "a/sub/", "b/", "missing/"] {
+        expect(ArchiveIndex.childCount(of: prefix, in: mixedEntries)
+               == ArchiveIndex.children(of: prefix, in: mixedEntries).count,
+               "childCount 与 children.count 一致：\(prefix)")
+    }
+    let unsortedIndex: [String: [ArchiveEntry]] = [
+        "": [
+            ArchiveEntry(path: "z/", size: 0, modified: "", mode: "drwxr-xr-x"),
+            ArchiveEntry(path: "a/", size: 0, modified: "", mode: "drwxr-xr-x"),
+            ArchiveEntry(path: "a/", size: 0, modified: "", mode: "drwxr-xr-x")
+        ]
+    ]
+    let tree = ArchiveIndex.buildTree(from: unsortedIndex)
+    expect(tree.map(\.name) == ["a", "z"], "buildTree 对乱序/重复目录输入仍去重并排序")
 }
