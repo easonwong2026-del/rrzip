@@ -8,31 +8,31 @@ SwiftUI + 系统 libarchive + 内置 7-Zip 26.05。全部本地运行，不联�
 
 **临时区、路径校验与 DMG 筛选（#71）**
 
-- `ScratchUsage` 增加祖先路径前缀引用计数：每个路径及其各级祖先分别维护活跃的 hold / active 计数，`isHeld` / `isActive` 由逐键前缀比对降为 O(1)；`retire` / `release` / `endWork` 只在被释放路径的各级祖先上判断能否回收（O(路径深度)），不再整表扫描退休目录，消除批处理下的 O(N³) 退化。退休目录仍要等最后一个引用释放后才删除，判定条件与原来一致
-- `ArchivePathGuard.validateRelative` 改为用连续 UTF-8 缓冲区做一次字节扫描，`hasListSeparator` / 反斜杠检查改走 `memchr`；`validateSymlinks` 改用平铺整数索引的分段前缀树，节点保存父指针，以「当前节点 + 已走层级」状态机展开目标，软链跳数上限仍是 40 跳
+- `ScratchUsage` 增加祖先路径前缀引用计数：每个路径及其各级祖先分别维护活跃的 hold / active 计数，`isHeld` / `isActive` 与 `retire` 的回收判定由逐键前缀比对降为 O(1) 查表；`release` / `endWork` 只沿被释放路径的各级祖先做回收判定（O(路径深度)），不再整表扫描退休目录，消除批处理下的 O(N³) 退化。退休目录仍要等最后一个引用释放后才删除，判定条件与原来一致
+- `ArchivePathGuard.validateRelative` 改为用连续 UTF-8 缓冲区做一次字节扫描，`hasListSeparator` / 反斜杠检查改走 `memchr`；`validateSymlinks` 改用平铺整数索引的分段前缀树，节点保存父指针，以「当前节点 + 树外深度（`offTrieDepth`）」状态机展开目标，软链跳数上限仍是 40 跳
 - `DMGSession.selectEntries` / `copyEntries` 用局部 UTF-8 分段前缀树自顶向下筛选并提前退出，不再对每个条目逐层比较字符串；选择集合与拷贝结果不变
 
 **批处理暂存、同名冲突与重名去重（#72）**
 
-- `ArchiveStash.addSelectionToStash` 先用局部 `Set<String>` 去重再单次更新暂存，不再逐项线性扫描已有暂存、重复重建租约；`runStashPackJob` 按目标名维护单调碰撞游标
+- `ArchiveModel.addSelectionToStash` 先用局部 `Set<String>` 去重再单次更新暂存，不再逐项线性扫描已有暂存、重复重建租约；`runStashPackJob` 按目标名维护单调碰撞游标
 - `InPlaceAddConflict.classify` 用预分配字典索引已有条目、局部 Set 去重保序，O(K²) 降到 O(K)，冲突分类结果与顺序不变
 - `UniquePath` 把复合扩展名表改为静态预排序，新增文件与目录的 `nextIndex` 单调游标重载：调用方在同一批里只增不删，已知序号被占用时从游标继续探测，批内同基名碰撞从 O(K²) 降到 O(K)，重名避让结果与 `maxAttempts` 后的 UUID 兜底不变
 - `FinderJobPlanner.planExtraction` 按目标路径维护 `nextIndexByTarget` 单调游标，批内不再对同一候选目录重复 `lstat`，规划出的目标目录与冲突策略一致
 
 **单遍字节扫描（#73）**
 
-- `SevenZip.parseList` 改为单遍 UTF-8 字节扫描，日期用纯整数历法换算（`daysFromCivil`），去掉全量拆分、逐条目字典构造与 ICU `DateFormatter`
-- `Tar.parse` 改为单遍 UTF-8 词法扫描与纯整数历法换算，替代逐行 `NSRegularExpression` 与重复 `Calendar` 构造；数字累加做溢出保护、小时与分钟字段限位，年份早于 1583 或落在 ±7200 秒夏令时过渡邻域时回退原日期解析，扫描兼容 CRLF 行尾
+- `SevenZip.parseList` 改为单遍 UTF-8 字节扫描并兼容 CRLF 行尾，去掉全量拆分与逐条目字典构造；日期在常规年份区间且避开 ±7200 秒夏令时过渡邻域时走纯整数历法换算（`daysFromCivil`），其余情况懒加载回退 ICU `DateFormatter`
+- `Tar.parse` 改为单遍 UTF-8 词法扫描与纯整数历法换算，替代逐行 `NSRegularExpression` 与重复 `Calendar` 构造；数字累加做溢出保护，年份 / 小时与分钟字段限位，年份早于 1583 或落在 ±7200 秒夏令时过渡邻域时回退原 `Calendar` 日期解析
 - `InProcessArchive.listSummary` 用 `localtime_r` 栈缓冲格式化日期、按 C 指针直接裁剪权限串，快路径只处理 1583...9999 年，其余回退原格式化
-- `FormatDetector.detectByExtension` 用静态后缀哈希表与零正则的分卷状态机，`matches` 改用 `elementsEqual` 做零拷贝比较，分卷识别结果与格式判定不变
+- `FormatDetector.detectByExtension` 用静态后缀哈希表，对已知分卷模式使用零正则状态机（未知模式保留正则回退）；`matches` 改用 `elementsEqual` 做零拷贝比较，格式判定不变
 
 **条目类型、索引与搜索（#74）**
 
-- `ArchiveTypes` 的 `name` / `ext` / `isDirectory` / `isSymlink` 改为纯 UTF-8 反向字节扫描切片，去掉逐次访问的 `NSString` 桥接；`ext` 对齐 `NSString.pathExtension` 的空格与前导点规则
-- `ArchiveIndex` 的目录子项索引用平铺整数桶加零拷贝 `Substring` 查父前缀，去掉逐文件的父路径字符串分配与二次哈希；`buildTree` 对已排序去重输入直接按深度构建
-- `sortEntries` 改为 Schwartzian 键预取加可打印 ASCII 自然序快路径，`buildChildIndex` 复用同一比较；遇到标点差异、大小写平局、前导零平局、长度差异、65 位以上数字，或 locale 探针不通过时回退 Foundation 比较
-- 搜索过滤改为单次调用现建 128 项 Boyer-Moore-Horspool 跳跃表，仅在纯 ASCII 关键词与纯 ASCII 路径上启用，其余回退 `localizedCaseInsensitiveContains`；locale 黑名单换成 `I` / `i` 大小写折叠对称性探针
-- 新增不构造子项数组、不排序的 `ArchiveIndex.childCount`，`Model.pushFolder` 的状态栏计数改用它；`children` 仍把无尾斜杠的显式目录归入目录区并排在普通文件之前，仅当前缀为纯 ASCII 且以 `/` 结尾时走字节前缀快路径，否则回退 `String.hasPrefix` 与字形簇安全切片，保证 NFC / NFD 前缀等价
+- `ArchiveEntry` 的 `name` / `ext` / `isDirectory` / `isSymlink`：`name` / `ext` 改为纯 UTF-8 反向字节扫描切片，消除逐次访问的 `NSString` 桥接，`isDirectory` / `isSymlink` 用首 / 末 UTF-8 字节直接判断；`ext` 对齐 `NSString.pathExtension` 的空格与前导点规则
+- `ArchiveIndex` 的目录子项索引用平铺整数桶加零拷贝 `Substring` 查父前缀，去掉逐文件的父路径字符串分配与二次哈希；`buildTree` 对已严格有序去重的输入跳过 `Set` 去重与重排，按目录数线性直接构树
+- `sortEntries` 改为 Schwartzian 键预取加可打印 ASCII 自然序快路径，`buildChildIndex` 复用同一比较；遇到标点差异、大小写平局、前导零平局、长度差异、超过 64 位有效数字，或 locale 探针不通过时回退 Foundation 比较
+- 搜索过滤改为单次调用现建 128 项 Boyer-Moore-Horspool 跳跃表：先用 `I` / `i` 大小写折叠对称性探针校验当前 locale，仅在探针通过且关键词与路径都为纯 ASCII 时启用，否则回退 `localizedCaseInsensitiveContains`
+- 新增不构造子项数组、不排序的 `ArchiveIndex.childCount`，`ArchiveModel.pushFolder` 的状态栏计数改用它；`children` 仍把无尾斜杠的显式目录归入目录区并排在普通文件之前，`childCount` 与 `children` 仅在空前缀或纯 ASCII 且以 `/` 结尾时走字节前缀快路径，否则回退 `String.hasPrefix` 与字形簇安全切片，保证 NFC / NFD 前缀等价
 
 **单线程 Release 基准套件（#75）**
 
