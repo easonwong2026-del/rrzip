@@ -269,6 +269,7 @@ func runArchiveTests() {
     testInPlaceEditing()
     testChildIndex()
     testBatchStashAndPathDedup()
+    testParsersAndFormatDetection()
     testAtomicWrite()
     testVerify()
 }
@@ -459,4 +460,149 @@ private func testBatchStashAndPathDedup() {
         expect(model.stash.count == 3, "不同归档同名路径允许共存")
         model.clearStash()
     }
+}
+
+private func testParsersAndFormatDetection() {
+    print("解析与探测 · 静态格式表、零正则分卷与单遍字节扫描历法")
+
+    // 1. FormatDetector.detectByExtension 复合后缀、分卷与前导点边界
+    let fmBase = URL(fileURLWithPath: "/tmp")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent("a.TAR.GZ"))?.compound?.id == "tar.gz",
+           "大写复合后缀 tar.gz 识别")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent("a.zip.001"))?.split?.id == "zip-numeric",
+           "zip.001 分卷识别")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent("a.7Z.012"))?.split?.id == "7z-numeric",
+           "大写 7Z.012 分卷识别")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent("a.Z01"))?.split?.id == "zip-spanned",
+           "大写 Z01 分卷识别")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent("a.z1")) == nil,
+           "一位数字 .z1 不误判为分卷")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent("a.zip.01")) == nil,
+           "两位数字 .zip.01 不误判为分卷")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent(".zip")) == nil,
+           "前导点 .zip 不误判为普通后缀")
+    expect(FormatDetector.detectByExtension(fmBase.appendingPathComponent(".hidden.zip"))?.format.id == "zip",
+           "前导点隐藏文件 .hidden.zip 正常识别为 zip")
+
+    // 2. SevenZip.parseList 闰年、非法日期与属性权限段提取
+    let parsed7z = SevenZip.parseList("""
+        Path = leap.txt
+        Size = 42
+        Modified = 2024-02-29 12:30:45
+
+        Path = bad-leap.txt
+        Size = 7
+        Modified = 2026-02-29 12:30:45
+
+        Path = dir/sub
+        Folder = +
+        Size = 999
+        Attributes = D drwxr-x---
+        """)
+    expect(parsed7z.count == 3, "解析三条 7z 边界测试记录")
+    let expectedLeap = Calendar(identifier: .gregorian).date(
+        from: DateComponents(year: 2024, month: 2, day: 29, hour: 12, minute: 30, second: 45))
+    expect(parsed7z.first?.modifiedDate == expectedLeap, "闰年 2024-02-29 正常解析且与 Gregorian 一致")
+    expect(parsed7z[1].modifiedDate == nil, "非闰年 2026-02-29 拒绝为 nil")
+    expect(parsed7z[2].path == "dir/sub/" && parsed7z[2].size == 0 && parsed7z[2].mode == "drwxr-x---",
+           "7z 目录条目补尾斜杠、归零大小并从 Attributes 提取 POSIX 权限")
+
+    // 3. Tar.parse 设备号、硬链、扩展权限标记与闰年日期
+    let calendar = Calendar(identifier: .gregorian)
+    let refNow = calendar.date(from: DateComponents(year: 2026, month: 3, day: 1))!
+    let devEntry = Tar.parse("crw-rw-rw-  0 root wheel 3, 2 Feb 29  2024 dev/null", now: refNow)
+    expect(devEntry?.path == "dev/null" && devEntry?.size == 0
+           && devEntry?.modifiedDate == calendar.date(from: DateComponents(year: 2024, month: 2, day: 29)),
+           "Tar.parse 正确解析主次设备号与闰年日期")
+    let hardEntry = Tar.parse("hrw-r--r--@ 0 root wheel 128 Feb 28 08:15 a/hard link to a/orig", now: refNow)
+    expect(hardEntry?.path == "a/hard" && hardEntry?.symlinkTarget == nil && hardEntry?.mode == "hrw-r--r--@"
+           && hardEntry?.size == 128,
+           "Tar.parse 正确剥离硬链目标并保留扩展属性后缀")
+
+    // 4. InProcessArchive.listSummary localtime_r 日期格式化与 C 指针权限裁剪与 DateFormatter 等价
+    do {
+        let summary = try InProcessArchive.listSummary(fixtures.appendingPathComponent("basic.zip"))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let allDatesMatch = summary.entries.allSatisfy { entry in
+            guard let date = entry.modifiedDate else { return entry.modified == "—" }
+            return entry.modified == formatter.string(from: date)
+        }
+        let allModesTrimmed = summary.entries.allSatisfy { entry in
+            !entry.mode.isEmpty && entry.mode.first != " " && entry.mode.last != " "
+        }
+        expect(!summary.entries.isEmpty && allDatesMatch,
+               "InProcessArchive.listSummary 栈缓冲日期格式化与 DateFormatter 严格一致")
+        expect(allModesTrimmed, "InProcessArchive.listSummary C 指针权限字符串已去除首尾空白")
+    } catch {
+        expect(false, "InProcessArchive.listSummary 回归验证", "\(error)")
+    }
+
+    // 5. Tar.parse 超长数字防溢出回归（不得 SIGTRAP 崩溃且语义与旧实现等价）
+    let overflowDay = Tar.parse("-rw-r--r-- 0 root wheel 10 Jan 99999999999999999999 2024 a.txt", now: refNow)
+    expect(overflowDay?.path == "a.txt" && overflowDay?.size == 10 && overflowDay?.modifiedDate == nil,
+           "Tar.parse 超长日期天字段不崩溃且 modifiedDate 为 nil")
+    expect(Tar.parse("-rw-r--r-- 0 root wheel 10 Jan 1 99999999999999999999 a.txt", now: refNow) == nil,
+           "Tar.parse 超长年份字段不崩溃并拒绝")
+    expect(Tar.parse("-rw-r--r-- 0 root wheel 10 Jan 1 12:99999999999999999999 a.txt", now: refNow) == nil,
+           "Tar.parse 超长分钟字段不崩溃并拒绝")
+
+    // 6. Tar.parse 与 SevenZip.parseList 在 UTC≥0 夏令时回拨重叠时段与旧实现精确对齐
+    let savedTZ = NSTimeZone.default
+    defer { NSTimeZone.default = savedTZ }
+    for (tzID, tarLine, tarNowComps, tarExpectedComps, szTime) in [
+        (
+            "Europe/London",
+            "-rw-r--r-- 0 root wheel 10 Oct 27 01:30 a.txt",
+            DateComponents(year: 2024, month: 11, day: 1),
+            DateComponents(year: 2024, month: 10, day: 27, hour: 1, minute: 30),
+            "2024-10-27 01:30:00"
+        ),
+        (
+            "Australia/Sydney",
+            "-rw-r--r-- 0 root wheel 10 Apr  7 02:30 a.txt",
+            DateComponents(year: 2024, month: 4, day: 10),
+            DateComponents(year: 2024, month: 4, day: 7, hour: 2, minute: 30),
+            "2024-04-07 02:30:00"
+        )
+    ] {
+        if let tz = TimeZone(identifier: tzID) {
+            NSTimeZone.default = tz
+            let cal = Calendar(identifier: .gregorian)
+            let dstNow = cal.date(from: tarNowComps)!
+            let expectedTar = cal.date(from: tarExpectedComps)
+            let actualTar = Tar.parse(tarLine, now: dstNow)?.modifiedDate
+            expect(actualTar == expectedTar,
+                   "Tar.parse 在 \(tzID) 夏令时回拨重叠时段与 Calendar 精确一致",
+                   "实际=\(String(describing: actualTar)) 期望=\(String(describing: expectedTar))")
+
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            let expectedSz = fmt.date(from: szTime)
+            let actualSz = SevenZip.parseList("Path = dst.txt\nModified = \(szTime)\n").first?.modifiedDate
+            expect(actualSz == expectedSz,
+                   "SevenZip.parseList 在 \(tzID) 夏令时回拨重叠时段与 DateFormatter 精确一致",
+                   "实际=\(String(describing: actualSz)) 期望=\(String(describing: expectedSz))")
+        } else {
+            expect(false, "加载测试时区 \(tzID)")
+        }
+    }
+    if let london = TimeZone(identifier: "Europe/London") {
+        NSTimeZone.default = london
+        let gapEntry = SevenZip.parseList("Path = gap.txt\nModified = 2024-03-31 01:30:00\n").first
+        expect(gapEntry?.modifiedDate == nil, "SevenZip.parseList 在 Europe/London 春季跳变不存在时刻返回 nil")
+    }
+
+    // 7. SevenZip.parseList CRLF (\r\n) 多条目解析回归
+    let crlfEntries = SevenZip.parseList(
+        "Path = a.txt\r\nSize = 42\r\nAttributes = A -rw-r--r--\r\n\r\nPath = b.txt\r\nSize = 7\r\n"
+    )
+    expect(crlfEntries.count == 2, "SevenZip.parseList 正确按 CRLF 空行拆出两条记录", "实际=\(crlfEntries.count)")
+    expect(crlfEntries.first?.path == "a.txt" && crlfEntries.first?.size == 42
+           && crlfEntries.first?.mode == "-rw-r--r--",
+           "SevenZip.parseList CRLF 首条路径/大小/权限无尾 \\r 污染")
+    expect(crlfEntries.last?.path == "b.txt" && crlfEntries.last?.size == 7,
+           "SevenZip.parseList CRLF 次条路径与大小准确")
 }
