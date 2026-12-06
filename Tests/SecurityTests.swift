@@ -10,6 +10,7 @@ func runSecurityTests() {
     testPathGuardRejectsTraversalAndAbsolute()
     testListFileSeparators()
     testSymlinkPreflight()
+    testSymlinkTrieEdgeCases()
     testExpansionPreflight()
     testTarOperandGuardNeutralizesLeadingSwitchAndListfile()
     testUniquePathCompoundExtension()
@@ -246,4 +247,60 @@ private func testExpansionPreflight() {
     } catch ArchiveError.excessiveExpansion {
         expect(true, "累加超大声明大小时不会溢出且给出明确错误")
     } catch { expect(false, "异常膨胀错误类型", "\(error)") }
+}
+
+private func testSymlinkTrieEdgeCases() {
+    print("安全 · 软链前缀树边界（跳数上限、离树回退、尾点、反斜杠）")
+    do {
+        // 尾随 "." 不应被误判为穿越软链目录
+        try ArchivePathGuard.validateSymlinks([("linkdir", "target")], entryPaths: ["linkdir/."])
+        expect(true, "软链自身带尾随 /. 放行")
+
+        // 40 跳边界放行
+        var chain40: [(path: String, target: String)] = []
+        for i in 0..<41 {
+            chain40.append(("d/l\(i)", i < 40 ? "l\(i + 1)" : "leaf.txt"))
+        }
+        try ArchivePathGuard.validateSymlinks(chain40)
+        expect(true, "恰好 40 跳安全软链放行")
+    } catch {
+        expect(false, "合法软链边界误拦", "\(error)")
+    }
+
+    // 41 跳应被拦截
+    var chain41: [(path: String, target: String)] = []
+    for i in 0..<42 {
+        chain41.append(("d/l\(i)", i < 41 ? "l\(i + 1)" : "leaf.txt"))
+    }
+    do {
+        try ArchivePathGuard.validateSymlinks(chain41)
+        expect(false, "超过 40 跳应拦截")
+    } catch ArchiveError.unsafePath {
+        expect(true, "41 跳软链被拦截")
+    } catch {
+        expect(false, "41 跳错误类型异常", "\(error)")
+    }
+
+    // 离树再通过 ".." 回到树上命中另一条越界软链
+    do {
+        try ArchivePathGuard.validateSymlinks([
+            ("a/b/first", "off_trie/../second"),
+            ("a/b/second", "../../../../escape")
+        ])
+        expect(false, "离树回退后命中越界软链应拦截")
+    } catch ArchiveError.unsafePath {
+        expect(true, "离树回退后命中越界软链被拦截")
+    } catch {
+        expect(false, "离树回退错误类型异常", "\(error)")
+    }
+
+    // 反斜杠路径穿越软链目录
+    do {
+        try ArchivePathGuard.validateSymlinks([("a/b", "target")], entryPaths: ["a\\B\\evil.txt"])
+        expect(false, "反斜杠大小写路径穿越软链目录应拦截")
+    } catch ArchiveError.unsafePath {
+        expect(true, "反斜杠大小写路径穿越软链目录被拦截")
+    } catch {
+        expect(false, "反斜杠错误类型异常", "\(error)")
+    }
 }

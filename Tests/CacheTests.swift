@@ -365,4 +365,48 @@ func runCacheTests() {
     testClearCachesBlockedWhileBusy()
     testRealFileFlowAcrossRelaunch()
     testSubdirectoryFramesKeepArchiveIdentity()
+    testScratchUsagePrefixRefCountEdgeCases()
+}
+
+private func testScratchUsagePrefixRefCountEdgeCases() {
+    print("临时占用 · 祖先前缀引用计数边界")
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("rrzip-usage-\(UUID().uuidString)", isDirectory: true)
+    let foo = root.appendingPathComponent("foo", isDirectory: true)
+    let foobar = root.appendingPathComponent("foobar", isDirectory: true)
+    defer {
+        ScratchUsage.shared.reset()
+        try? fm.removeItem(at: root)
+    }
+    do {
+        try fm.createDirectory(at: foo.appendingPathComponent("sub", isDirectory: true),
+                               withIntermediateDirectories: true)
+        try fm.createDirectory(at: foobar, withIntermediateDirectories: true)
+        let f1 = foo.appendingPathComponent("sub/a.bin").path
+        let f2 = foo.appendingPathComponent("sub/b.bin").path
+        let sibling = foobar.appendingPathComponent("c.bin").path
+
+        let usage = ScratchUsage.shared
+        usage.reset()
+        // 兄弟前缀隔离：hold foobar/c.bin 不能把 foo 判为已占用
+        usage.hold(sibling)
+        expect(!usage.isHeld(foo.path), "兄弟前缀 foobar 不影响 foo 的占用判定")
+        expect(usage.isHeld(foobar.path), "foobar 自身被占用")
+        usage.release(sibling)
+
+        // 重入 hold + 并存 active：全部归零后退休目录才删除
+        usage.hold(f1)
+        usage.hold(f1)
+        usage.beginWork(on: f2)
+        usage.retire(foo)
+        expect(fm.fileExists(atPath: foo.path), "仍被 hold+active 占用时退休目录保留")
+        usage.release(f1)
+        expect(fm.fileExists(atPath: foo.path), "重入 hold 只释放一次时目录保留")
+        usage.release(f1)
+        expect(fm.fileExists(atPath: foo.path), "hold 清零但 active 仍在时目录保留")
+        usage.endWork(on: f2)
+        expect(!fm.fileExists(atPath: foo.path), "hold 与 active 全部清零后退休目录自动删除")
+    } catch {
+        expect(false, "ScratchUsage 边界测试", "\(error)")
+    }
 }
