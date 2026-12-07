@@ -308,7 +308,7 @@ if shouldRun("plan") {
 if shouldRun("dmgselect") {
     let dummyMount = MountedDMG(source: tempRoot.appendingPathComponent("a.dmg"),
                                 deviceNode: "/dev/disk99",
-                                mountPoint: tempRoot)
+                                mountPoints: [tempRoot])
     for (n, depth) in [(10_000, 20), (50_000, 20)] {
         let basePrefix = (0..<depth).map { "Folder_\($0)" }.joined(separator: "/")
         let entries = (0..<n).map { i in

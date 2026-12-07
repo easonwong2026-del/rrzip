@@ -293,9 +293,9 @@ private func testImagePresentationPlans() {
         expect(model.current?.entriesLoaded == true && listings.withLock { $0 } == 1,
                "纯数据 DMG 提交帧之前完成扫描")
         expect(model.visibleEntries.contains { $0.path == "File.txt" }, "纯数据镜像内容可见")
-        expect(!model.visibleEntries.contains { entry in
-            entry.path.split(separator: "/").contains { $0.hasPrefix(".") }
-        }, "纯数据镜像默认隐藏 .background 与隐藏文件", "\(model.visibleEntries.map(\.path))")
+        expect(model.visibleEntries.contains { $0.path == ".hidden.txt" }
+               && model.visibleEntries.contains { $0.path == ".background/" },
+               "数据镜像浏览保留用户点文件", "\(model.visibleEntries.map(\.path))")
         if let frame = model.current {
             let destination = try fixture.directory("extract-all")
             let defaults = UserDefaults.standard
@@ -305,8 +305,9 @@ private func testImagePresentationPlans() {
             defer { defaults.set(previous, forKey: revealKey) }
             model.extract(entries: [], from: frame, to: destination)
             expect(waitUntil { model.pendingJobCount == 0 }, "全部提取任务结束")
-            expect((try? fixture.fm.contentsOfDirectory(atPath: destination.path)) == ["File.txt"],
-                   "全部提取复制实际文件，跳过指向系统的安装快捷方式")
+            expect(Set((try? fixture.fm.contentsOfDirectory(atPath: destination.path)) ?? [])
+                   == ["File.txt", ".hidden.txt", ".background"],
+                   "全部提取保留点文件，跳过指向系统的安装快捷方式")
         }
         let zip = fixtures.appendingPathComponent("basic.zip")
         guard openInstallArchive(zip, in: model) else { return }
@@ -1060,7 +1061,7 @@ private func testDMGSelectEntriesTrieEdgeCases() {
     let dmgEntries = [
         ArchiveEntry(path: "Applications", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
         ArchiveEntry(path: "应用程序", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
-        ArchiveEntry(path: " ", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
+        ArchiveEntry(path: " ", size: 14, modified: "", mode: "l", symlinkTarget: "/Applications/"),
         ArchiveEntry(path: "Other Link", size: 13, modified: "", mode: "l", symlinkTarget: "/Users/Shared"),
         ArchiveEntry(path: "Sub/Link", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
         ArchiveEntry(path: "App/", size: 0, modified: "", mode: "d"),
@@ -1138,6 +1139,7 @@ func runDMGInstallFlowTests() {
         testLazyBrowseFailure()
         testCancelLazyImageReads()
         testEncryptedImagePrompt()
+        testBatchAndStashDMG()
         testInstallVersionLabels()
         testDMGInstallTransitions()
         testReopenFinishedDMG()
@@ -1149,5 +1151,51 @@ func runDMGInstallFlowTests() {
         testQuitDuringMultiAppInstall()
         testQuitDuringMultiAppInstall(afterFirstPublish: true)
         testNestedZipKeepsSource()
+    }
+}
+
+@MainActor
+private func testBatchAndStashDMG() {
+    installFlowScenario("DMG 批量与暂存锁定") { fixture, model in
+        let source = try fixture.directory("data")
+        let payload = Data("payload".utf8)
+        try payload.write(to: source.appendingPathComponent("file.txt"))
+        let image = try fixture.image("batch-disk", from: source)
+        let destination = try fixture.directory("batch-output")
+        let batch = BatchRunner(urls: [image], mode: .extract)
+        batch.destination = destination
+        batch.start()
+        expect(waitUntil(15) { !batch.running && batch.jobs.first?.state == .done }, "批量解压原生 DMG")
+        expect(try Data(contentsOf: destination.appendingPathComponent("batch-disk/file.txt")) == payload,
+               "批量解压发布 DMG 内容")
+        let checked = BatchRunner(urls: [image], mode: .verify)
+        checked.start()
+        expect(waitUntil(15) { !checked.running && checked.jobs.first?.state == .done }, "批量校验原生 DMG")
+
+        let item = StashItem(archive: image, path: "file.txt", size: Int64(payload.count))
+        let exported = try ArchiveStash.exportStashItem(item, to: destination, layout: .flat, password: nil)
+        expect(!exported.skipped && (try? Data(contentsOf: exported.url)) == payload, "暂存区导出单卷 DMG")
+
+        let privateImage = try fixture.image("stash-locked", from: source, password: "stash password")
+        model.passwords[privateImage.path] = "stash password"
+        guard openInstallArchive(privateImage, in: model) else { return }
+        model.addToStash(archive: privateImage, path: "file.txt", size: Int64(payload.count))
+        let gate = PausedDMGWork()
+        defer { gate.release() }
+        model.submitJob(title: "占位任务", detail: "") { _ in
+            await gate.pause("queue")
+            return .succeeded
+        }
+        let lockedDestination = try fixture.directory("locked-output")
+        let packed = lockedDestination.appendingPathComponent("output.zip")
+        model.exportStash(to: lockedDestination)
+        model.packStash(to: packed)
+        expect(model.queuedCount == 2, "导出和打包都等待占位任务")
+        model.lockCurrent()
+        gate.release()
+        expect(waitUntil(15) { model.job == nil && model.queuedCount == 0 }, "锁定后两个暂存任务都收尾")
+        expect(try fixture.fm.contentsOfDirectory(atPath: lockedDestination.path).isEmpty
+               && model.stash.count == 1 && model.errorMessage?.contains("已锁定") == true,
+               "锁定后排队的导出和打包不复用旧密码")
     }
 }

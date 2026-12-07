@@ -87,8 +87,13 @@ final class StashStore {
         if let password, items.contains(where: { $0.archive == archive }) { passwords[archive.path] = password }
     }
 
+    @ObservationIgnored private var lockGenerations: [String: UInt64] = [:]
+
+    func generation(for archive: URL) -> UInt64 { lockGenerations[archive.path, default: 0] }
+
     func forgetPassword(for archive: URL) {
         passwords[archive.path] = nil
+        lockGenerations[archive.path, default: 0] &+= 1
     }
 }
 
@@ -121,6 +126,7 @@ enum ArchiveStash {
     nonisolated static func exportStashItem(_ item: StashItem, to destination: URL,
                                            layout: StashLayout, password: String?,
                                            jobID: UUID? = nil) throws -> StashExport {
+        try ArchivePathGuard.validateRelative(item.path)
         let fm = FileManager.default
 
         let target: URL
@@ -147,8 +153,8 @@ enum ArchiveStash {
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
 
-        try ArchiveService.extract(item.archive, entries: [item.path], to: staging,
-                                   password: password, jobID: jobID)
+        try ContainerOperations.extract(item.archive, entries: [item.path], to: staging,
+                                        password: password, jobID: jobID, stashItem: true)
         let produced = staging.appendingPathComponent(item.path)
         // 引擎返回 0 但文件不在（条目名对不上时会这样），不能算导出成功
         guard fm.fileExists(atPath: produced.path) else {
@@ -229,20 +235,20 @@ extension ArchiveModel {
     func exportStash(to destination: URL) {
         guard !stash.isEmpty else { return }
         let items = stash
-        let passwordMap = stashStore.passwords.merging(passwords) { _, local in local }
+        let generations = stashGenerations(items)
         let layout = stashLayout
         let lease = StashArchiveLease(items)
         submitJob(title: "正在导出暂存", detail: "\(items.count) 项") { [weak self] jobID in
             defer { withExtendedLifetime(lease) {} }
             guard let self else { return .cancelled }
             return await self.runStashExportJob(to: destination, items: items,
-                                                passwords: passwordMap,
+                                                generations: generations,
                                                 layout: layout, jobID: jobID)
         }
     }
 
     private func runStashExportJob(to destination: URL, items: [StashItem],
-                                   passwords passwordMap: [String: String],
+                                   generations: [URL: UInt64],
                                    layout: StashLayout, jobID: UUID) async -> JobResult {
         var exported = 0
         /// 目标已存在、按「不覆盖」跳过的
@@ -255,9 +261,10 @@ extension ArchiveModel {
                 if TaskRegistry.wasCancelled(jobID) { throw ArchiveError.cancelled }
                 status = "正在导出 \(index + 1)/\(items.count)…"
                 do {
+                    let password = try stashPassword(for: item, generations: generations)
                     let outcome = try await Task.detached(priority: .userInitiated) {
                         try Self.exportStashItem(item, to: destination, layout: layout,
-                                                 password: passwordMap[item.archive.path],
+                                                 password: password,
                                                  jobID: jobID)
                     }.value
                     if outcome.skipped { skipped.append(item.name) } else { exported += 1 }
@@ -312,6 +319,19 @@ extension ArchiveModel {
                                          password: password, jobID: jobID)
     }
 
+    private func stashGenerations(_ items: [StashItem]) -> [URL: UInt64] {
+        Dictionary(uniqueKeysWithValues: Set(items.map(\.archive)).map { ($0, stashStore.generation(for: $0)) })
+    }
+
+    private func stashPassword(for item: StashItem, generations: [URL: UInt64]) throws -> String? {
+        let archive = item.archive
+        let generation = stashStore.generation(for: archive)
+        guard generations[archive] == generation else {
+            throw ArchiveError.tool("「\(archive.lastPathComponent)」已锁定，请重新解锁后重试")
+        }
+        return stashStore.passwords[archive.path] ?? (generation == 0 ? passwords[archive.path] : nil)
+    }
+
     /// 把暂存项打包成一个新的 zip
     func compressStash() {
         guard !stash.isEmpty else { return }
@@ -330,13 +350,13 @@ extension ArchiveModel {
     func packStash(to output: URL) {
         guard !stash.isEmpty else { return }
         let items = stash
-        let passwordMap = stashStore.passwords.merging(passwords) { _, local in local }
+        let generations = stashGenerations(items)
         let lease = StashArchiveLease(items)
         submitJob(title: "正在打包暂存", detail: output.lastPathComponent) { [weak self] jobID in
             defer { withExtendedLifetime(lease) {} }
             guard let self else { return .cancelled }
             return await self.runStashPackJob(output: output, items: items,
-                                              passwords: passwordMap, jobID: jobID)
+                                              generations: generations, jobID: jobID)
         }
     }
 
@@ -344,7 +364,7 @@ extension ArchiveModel {
     /// 以前解压用 `try?` 吞掉错误，照样把「预期路径」塞进打包清单，
     /// 最后得到一个缺文件的包，用户还以为是成功的。
     private func runStashPackJob(output: URL, items: [StashItem],
-                                 passwords passwordMap: [String: String],
+                                 generations: [URL: UInt64],
                                  jobID: UUID) async -> JobResult {
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("rrzip-stash-\(UUID().uuidString)", isDirectory: true)
@@ -370,11 +390,12 @@ extension ArchiveModel {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
                 do {
+                    let password = try stashPassword(for: item, generations: generations)
                     try await Task.detached(priority: .userInitiated) {
-                        try ArchiveService.extract(item.archive, entries: [item.path],
+                        try ContainerOperations.extract(item.archive, entries: [item.path],
                                                    to: folder,
-                                                   password: passwordMap[item.archive.path],
-                                                   jobID: jobID)
+                                                   password: password,
+                                                   jobID: jobID, stashItem: true)
                     }.value
                 } catch ArchiveError.cancelled {
                     throw ArchiveError.cancelled
@@ -406,6 +427,7 @@ extension ArchiveModel {
             // 解压阶段耗掉的时间里用户可能已经点了取消，别再往下压了
             try checkCancelled()
             status = "正在打包 \(files.count) 项…"
+            for item in items { _ = try stashPassword(for: item, generations: generations) }
             let filesToArchive = files
             let onProgress: @Sendable (Double) -> Void = { [weak self] value in
                 self?.reportProgress(value, for: jobID)

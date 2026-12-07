@@ -371,6 +371,7 @@ func testPasswordContinuationResumesOnCancel() {
 func runLifecycleTests() {
     testMainWindowRecovery()
     testTerminationWithoutWork()
+    testTerminationDrainsMountsOnce()
     testTerminationWaitsForQueue()
     testTerminationCancelAndQuit()
     testTerminationKeepUsing()
@@ -381,6 +382,20 @@ func runLifecycleTests() {
     testTerminationClearsPasswordWait()
     testTerminationCompletesAfterFailure()
     testPasswordContinuationResumesOnCancel()
+}
+
+private func testTerminationDrainsMountsOnce() {
+    MainActor.assumeIsolated {
+        FormalWriteLedger.shared.reset()
+        defer { FormalWriteLedger.shared.reset() }
+        let coordinator = TerminationCoordinator()
+        var drains = 0
+        coordinator.needsMountDrain = { true }
+        coordinator.onTerminate = { drains += 1 }
+        expect(coordinator.requestTermination() == .terminateLater, "有挂载时挂起系统退出")
+        expect(coordinator.requestTermination() == .terminateLater && drains == 1,
+               "连续按两次退出只开始一次异步挂载排空")
+    }
 }
 
 private func testMainWindowRecovery() {

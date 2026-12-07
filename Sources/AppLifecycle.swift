@@ -118,6 +118,7 @@ final class TerminationCoordinator {
     var defersPrompt = true
     /// 真正退出：NSApp.reply(toApplicationShouldTerminate: true)
     var onTerminate: () -> Void = {}
+    var needsMountDrain: () -> Bool = { false }
     /// 取消这次退出：NSApp.reply(toApplicationShouldTerminate: false)
     var onAbort: () -> Void = {}
 
@@ -221,7 +222,11 @@ final class TerminationCoordinator {
             break
         }
 
-        guard hasUnfinishedWork else { return .terminateNow }
+        guard hasUnfinishedWork else {
+            guard needsMountDrain() else { return .terminateNow }
+            finishTermination()
+            return .terminateLater
+        }
 
         state = .prompting
         promptCount += 1
@@ -332,7 +337,6 @@ final class TerminationCoordinator {
     }
 
     private func finishTermination() {
-        guard state == .waiting || state == .cancelling else { return }
         state = .terminating
         scratchWaitStartedAt = nil
         cancelPoll()

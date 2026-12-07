@@ -111,7 +111,7 @@ final class BatchRunner {
                             guard let destination else { throw ArchiveError.tool("缺少批量解压目标目录") }
                             return try Self.extract(archive, into: destination, jobID: id)
                         case .verify:
-                            try ArchiveService.verify(archive, jobID: id)
+                            try ContainerOperations.verify(archive, jobID: id)
                             return "完整"
                         }
                     }.value
@@ -125,6 +125,9 @@ final class BatchRunner {
                 } catch ArchiveError.needsPassword {
                     jobs[index].state = .skipped
                     jobs[index].detail = "已加密，需要密码"
+                } catch DMGError.hasLicenseAgreement {
+                    jobs[index].state = .failed
+                    jobs[index].detail = "包含软件许可协议，请用系统磁盘映像挂载器打开"
                 } catch {
                     let message = error.localizedDescription
                     jobs[index].state = .failed
@@ -146,7 +149,7 @@ final class BatchRunner {
         // 只有这次亲手建成的目录才能清理，重名竞争时保留对方的文件。
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
         do {
-            try ArchiveService.extract(archive, entries: [], to: folder, password: nil, jobID: jobID)
+            try ContainerOperations.extract(archive, entries: [], to: folder, password: nil, jobID: jobID)
             try TaskRegistry.checkCancellation(jobID)
         } catch {
             try? fm.removeItem(at: folder)

@@ -97,6 +97,28 @@ func runCLITests() {
         expect(callCLI(["--thumb", imageArchive.path, "../photo.png", thumbnail.path]).code == 1,
                "缩略图拒绝不安全的路径")
 
+        let diskFixture = InstallerFixture(root: root)
+        let diskFolder = try diskFixture.directory("disk/Images")
+        try png.write(to: diskFolder.appendingPathComponent("photo.png"))
+        try fm.createSymbolicLink(atPath: diskFolder.appendingPathComponent("alias.png").path,
+                                  withDestinationPath: "photo.png")
+        try Data().write(to: diskFolder.appendingPathComponent(".gitignore"))
+        let disk = try diskFixture.image("cli-disk", from: diskFolder.deletingLastPathComponent())
+        let diskList = callCLI(["--list", disk.path])
+        expect(diskList.code == 0 && diskList.out.contains("Images/.gitignore"), "CLI 列出 DMG 点文件", diskList.error)
+        let diskVerify = callCLI(["--verify", disk.path])
+        expect(diskVerify.code == 0 && diskVerify.out.hasPrefix("ok "), "CLI 校验 DMG", diskVerify.error)
+        for directory in ["Images", "Images/"] {
+            let diskOutput = root.appendingPathComponent(directory.hasSuffix("/") ? "disk-slash" : "disk-selection")
+            let extraction = callCLI(["--extract", disk.path, "-o", diskOutput.path, directory])
+            expect(extraction.code == 0 && fm.fileExists(atPath: diskOutput.appendingPathComponent("Images/photo.png").path),
+                   "CLI 解压 DMG 目录选择 \(directory)", extraction.error)
+        }
+        let diskThumb = callCLI(["--thumb", disk.path, "Images/photo.png", thumbnail.path, "--size", "10"])
+        expect(diskThumb.code == 0 && diskThumb.out.contains("10x5"), "CLI 渲染 DMG 普通文件", diskThumb.error)
+        let linkThumb = callCLI(["--thumb", disk.path, "Images/alias.png", thumbnail.path])
+        expect(linkThumb.code == 1 && linkThumb.error.contains("不安全"), "CLI 缩略图拒绝卷内符号链接", linkThumb.error)
+
         if SevenZip.isAvailable {
             let checked = callCLI(["--verify", archive.path])
             expect(checked.code == 0 && checked.out.hasPrefix("ok "), "归档校验通过", checked.error)
