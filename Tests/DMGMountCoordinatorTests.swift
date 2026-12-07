@@ -18,12 +18,13 @@ private func coordinatorScenario(_ name: String, _ body: (InstallerFixture) thro
 }
 
 private func acquire(_ coordinator: DMGMountCoordinator, _ image: URL, password: String? = nil,
-                     run: @escaping DMGSession.ToolRunner = DMGSession.runTool,
+                     tool: @escaping DMGSession.ToolRunner = DMGSession.runTool,
+                     legacy: @escaping DMGSession.CommandRunner = {
+                         try InstallerProcess.run("/usr/bin/hdiutil", $0, stdin: $1)
+                     },
                      jobID: UUID? = nil) throws -> DMGMountLease {
     try coordinator.acquire(image, password: password, jobID: jobID,
-                            preferDiskutil: DMGSession.supportsDiskutilImage, run: run) {
-        try InstallerProcess.run("/usr/bin/hdiutil", $0, stdin: $1)
-    }
+                            preferDiskutil: DMGSession.supportsDiskutilImage, run: tool, legacy: legacy)
 }
 
 private func testLeaseSharingAndCounting() {
@@ -32,13 +33,18 @@ private func testLeaseSharingAndCounting() {
         try Data("payload".utf8).write(to: source.appendingPathComponent("payload.txt"))
         let image = try fixture.image("shared", from: source)
         var attaches = 0
-        let counting: DMGSession.ToolRunner = { tool, arguments, input in
+        // 两种后端都要计数：macOS 26 走 diskutil image attach，14/15 走 hdiutil attach。
+        let countingTool: DMGSession.ToolRunner = { tool, arguments, input in
             if arguments.first == "attach" || Array(arguments.prefix(2)) == ["image", "attach"] { attaches += 1 }
             return try InstallerProcess.run(tool, arguments, stdin: input)
         }
+        let countingLegacy: DMGSession.CommandRunner = { arguments, input in
+            if arguments.first == "attach" { attaches += 1 }
+            return try InstallerProcess.run("/usr/bin/hdiutil", arguments, stdin: input)
+        }
         do {
-            let first = try acquire(DMGMountCoordinator.shared, image, run: counting)
-            let second = try acquire(DMGMountCoordinator.shared, image, run: counting)
+            let first = try acquire(DMGMountCoordinator.shared, image, tool: countingTool, legacy: countingLegacy)
+            let second = try acquire(DMGMountCoordinator.shared, image, tool: countingTool, legacy: countingLegacy)
             expect(attaches == 1, "同一映像的两次 acquire 只 attach 一次")
             expect(first.generation == second.generation, "共享同一挂载代次")
             expect(first.mounted.deviceNode == second.mounted.deviceNode, "共享同一设备")
@@ -48,6 +54,20 @@ private func testLeaseSharingAndCounting() {
             first.release()
             expect(!DMGMountRegistry.shared.contains(source: image), "最后一个租约释放后卸载")
             expect(!FileManager.default.fileExists(atPath: first.mounted.mountPoint.path), "卸载后私有挂载点消失")
+
+            // 本机若支持 diskutil 后端，再强制走 hdiutil 分支验证同一份单飞逻辑。
+            if DMGSession.supportsDiskutilImage {
+                attaches = 0
+                let hdiA = try DMGMountCoordinator.shared.acquire(image, password: nil, jobID: nil,
+                                                                  preferDiskutil: false,
+                                                                  run: countingTool, legacy: countingLegacy)
+                let hdiB = try DMGMountCoordinator.shared.acquire(image, password: nil, jobID: nil,
+                                                                  preferDiskutil: false,
+                                                                  run: countingTool, legacy: countingLegacy)
+                expect(attaches == 1, "强制 hdiutil 后端时两次 acquire 也只 attach 一次")
+                hdiB.release()
+                hdiA.release()
+            }
         } catch {
             expect(false, "租约共享", error.localizedDescription)
         }
@@ -122,9 +142,10 @@ private func testOrphanTicketCleanup() {
                 return expect(false, "自有私有挂载")
             }
             // 存活进程的票据：flock 仍被持有，清理者必须跳过。
-            let liveTickets = (try? fixture.fm.contentsOfDirectory(atPath: leaseDirectory.path)) ?? []
-            let liveCount = liveTickets.filter { $0.hasSuffix(".json") && !$0.hasSuffix(".meta.json") }.count
-            expect(liveCount == 1, "挂载时写入一张写前票据")
+            let liveTickets = ((try? fixture.fm.contentsOfDirectory(atPath: leaseDirectory.path)) ?? [])
+                .filter { $0.hasSuffix(".json") && !$0.hasSuffix(".meta.json") }
+            let liveTicketName = liveTickets.first ?? ""
+            expect(liveTickets.count == 1 && !liveTicketName.isEmpty, "挂载时写入一张写前票据")
 
             // 伪造一张「崩溃遗留」票据：没有 flock，描述同一个真实挂载。
             let id = UUID().uuidString
@@ -144,8 +165,7 @@ private func testOrphanTicketCleanup() {
             healer.cleanupOrphanedMounts()
             expect(!fixture.fm.fileExists(atPath: root.path), "崩溃遗留的自有挂载被复查后卸载")
             expect(!fixture.fm.fileExists(atPath: ticketURL.path), "已处理的票据被移除")
-            expect(fixture.fm.fileExists(atPath: leaseDirectory
-                    .appendingPathComponent(liveTickets.first ?? "missing").path),
+            expect(fixture.fm.fileExists(atPath: leaseDirectory.appendingPathComponent(liveTicketName).path),
                    "仍被存活进程持有的票据绝对跳过")
 
             // attach 未取得 deviceNode 的票据保留待复查，绝不当成已完成。
