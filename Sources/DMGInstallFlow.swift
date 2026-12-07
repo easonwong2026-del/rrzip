@@ -58,7 +58,7 @@ extension DMGSession {
             return entries.filter { entry in
                 // 卷根顶层指向 /Applications 的拖放快捷方式（名字可能是 Applications、
                 // 应用程序或空格）在全部解压时一律跳过。显式单选仍交给路径守卫拦截。
-                !(entry.isSymlink && entry.symlinkTarget == "/Applications" && isVolumeRootItem(entry.path))
+                !(entry.isSymlink && isApplicationsTarget(entry.symlinkTarget) && isVolumeRootItem(entry.path))
             }
         }
         var nodes: [SelectionTrieNode] = [SelectionTrieNode()]
@@ -157,8 +157,14 @@ extension DMGSession {
         return !trimmed.isEmpty && !trimmed.contains("/")
     }
 
+    private static func isApplicationsTarget(_ target: String?) -> Bool {
+        target == "/Applications" || target == "/Applications/"
+    }
+
+    @discardableResult
     static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,
-                            to destination: URL, jobID: UUID, progress: (Double) -> Void) throws {
+                            to destination: URL, onConflict: ArchiveConflictPolicy = .overwrite,
+                            jobID: UUID?, progress: (Double) -> Void) throws -> Int {
         try paths.forEach { try ArchivePathGuard.validateRelative($0) }
         let items = selectEntries(entries, matching: paths)
         if !paths.isEmpty, items.isEmpty { throw ArchiveError.tool("镜像中未找到选中的项目") }
@@ -169,6 +175,7 @@ extension DMGSession {
         let manager = FileManager.default
         try manager.createDirectory(at: destination, withIntermediateDirectories: true)
         let root = destination.resolvingSymlinksInPath().standardizedFileURL
+        var skipped = 0
         for (index, entry) in items.enumerated() {
             try TaskRegistry.checkCancellation(jobID)
             let source = try entryURL(entry.path, in: mounted)
@@ -189,13 +196,22 @@ extension DMGSession {
                     // Keep safe relative links as links and leave existing destinations intact.
                     if (try? manager.attributesOfItem(atPath: target.path)) == nil {
                         try manager.createSymbolicLink(atPath: target.path, withDestinationPath: link)
+                    } else if onConflict == .overwrite {
+                        _ = try? manager.removeItem(at: target)
+                        try manager.createSymbolicLink(atPath: target.path, withDestinationPath: link)
+                    } else {
+                        skipped += 1
                     }
                 } else {
                     guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
                         throw ArchiveError.unsafePath(entry.path)
                     }
                     if (try? manager.attributesOfItem(atPath: target.path)) != nil {
-                        try SafeSave.commit(source, to: target)
+                        if onConflict == .overwrite {
+                            try SafeSave.commit(source, to: target)
+                        } else {
+                            skipped += 1
+                        }
                     } else {
                         try manager.copyItem(at: source, to: target)
                     }
@@ -203,6 +219,7 @@ extension DMGSession {
             }
             progress(Double(index + 1) / Double(items.count))
         }
+        return skipped
     }
 }
 

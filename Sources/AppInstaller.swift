@@ -132,7 +132,7 @@ enum AppInstaller {
         }
         let apps = visible.compactMap { item -> AppBundleCandidate? in
             guard isPlainDirectory(item) else { return nil }
-            return appBundle(at: item, size: sizes[Substring(item.lastPathComponent)])
+            return appBundle(at: item, size: sizes[Substring(item.lastPathComponent)], within: directory)
         }
         let mainApps = apps.filter { app in
             !["uninstall", "helper", "updater"].contains { app.name.localizedCaseInsensitiveContains($0) }
@@ -193,7 +193,7 @@ enum AppInstaller {
         guard isPathComponent(appName) else { return nil }
         let url = destinationDirectory.appendingPathComponent(appName, isDirectory: true)
         guard let attributes = try? fm.attributesOfItem(atPath: url.path) else { return nil }
-        let info = attributes[.type] as? FileAttributeType == .typeDirectory ? bundleInfo(at: url) : nil
+        let info = attributes[.type] as? FileAttributeType == .typeDirectory ? AppBundleRecognizer.info(at: url) : nil
         return ExistingAppInfo(url: url, bundleIdentifier: value("CFBundleIdentifier", in: info),
                                shortVersion: value("CFBundleShortVersionString", in: info),
                                bundleVersion: value("CFBundleVersion", in: info))
@@ -244,7 +244,12 @@ enum AppInstaller {
         defer { if admission == nil { admitted.finish() } }
 
         let destination = try withInstallLock(jobID: jobID, onWait: { onLockWait?(sourceApp) }) {
-            guard let app = appBundle(at: sourceApp) else { throw InstallError.invalidAppBundle(sourceApp.path) }
+            // 安装锁内、复制与提权之前强制全包深审：与复制绑定同一份只读源内容。
+            // 若源在自有挂载卷内，把卷根作为受信根，祖先软链一并核查。
+            let trustedRoot = DMGMountCoordinator.shared.mountRoot(containing: sourceApp)
+            let recognized = try AppBundleSecurityAuditor.auditDeep(at: sourceApp, jobID: jobID,
+                                                                    within: trustedRoot)
+            let app = recognized.candidate
             let directory = options.destinationDirectory.resolvingSymlinksInPath().standardizedFileURL
             let target = directory.appendingPathComponent(app.name, isDirectory: true)
             let existing = inspectExistingApp(named: app.name, in: directory)
@@ -338,190 +343,20 @@ enum AppInstaller {
         }
         let app = extracted.appendingPathComponent(inspected.name, isDirectory: true)
         try ArchivePathGuard.validateContained(app.resolvingSymlinksInPath(), within: extracted.resolvingSymlinksInPath())
-        guard appBundle(at: app) != nil else { throw InstallError.invalidAppBundle(inspected.name) }
-        try validateBundleLinks(in: app)
+        // 深审与实际复制绑定同一份私有快照内容。
+        _ = try AppBundleSecurityAuditor.auditDeep(at: app, jobID: jobID, within: extracted)
         return try installApp(from: app, sourceArchiveForTrash: archive, options: options, jobID: jobID,
                               admission: admission, authorize: authorize, beforePublish: beforePublish,
                               onLockWait: onLockWait)
     }
 
-    private struct BundleLayout {
-        let root: URL
-        /// 标准布局是外层 `.app`；WrappedBundle 是内层 `.app`。
-        let bundleRoot: URL
-        let info: [String: Any]
-        let isWrapped: Bool
-    }
-
-    private static func appBundle(at url: URL, size: Int64? = nil) -> AppBundleCandidate? {
-        let root = url.standardizedFileURL
-        guard root.pathExtension.lowercased() == "app",
-              (try? fm.attributesOfItem(atPath: root.path)[.type]) as? FileAttributeType == .typeDirectory,
-              let layout = bundleLayout(at: root),
-              allowsApplicationPackageType(layout.info["CFBundlePackageType"]),
-              executableURL(for: layout) != nil else { return nil }
-        let name = root.lastPathComponent
-        return AppBundleCandidate(id: root.path, name: name,
-                                  displayName: localizedDisplayName(at: layout.isWrapped ? layout.bundleRoot : root,
-                                                                    info: layout.info),
-                                  bundleIdentifier: value("CFBundleIdentifier", in: layout.info),
-                                  shortVersion: value("CFBundleShortVersionString", in: layout.info),
-                                  bundleVersion: value("CFBundleVersion", in: layout.info), sourceURL: root, size: size)
-    }
-
-    /// 只接受 macOS 明确当作应用的包类型。第三方打包器会写 `????`，
-    /// 而 `BNDL` / `FMWK` / `XPC!` 等是明确不是应用的包，不能放行。
-    private static func allowsApplicationPackageType(_ value: Any?) -> Bool {
-        guard let value else { return true }
-        guard let type = value as? String else { return false }
-        return type.isEmpty || type == "APPL" || type == "????"
-    }
-
-    private static func bundleLayout(at root: URL) -> BundleLayout? {
-        let resolvedRoot = root.resolvingSymlinksInPath()
-        if let info = readPlist(at: root.appendingPathComponent("Contents/Info.plist"), within: resolvedRoot) {
-            return BundleLayout(root: root, bundleRoot: root, info: info, isWrapped: false)
-        }
-        // Apple Silicon 上的 iOS/iPadOS 应用没有 Contents 目录，真正的包在 Wrapper/ 里。
-        guard let inner = wrappedBundle(at: root) else { return nil }
-        let info = readPlist(at: inner.appendingPathComponent("Contents/Info.plist"), within: resolvedRoot)
-            ?? readPlist(at: inner.appendingPathComponent("Info.plist"), within: resolvedRoot)
-        guard let info else { return nil }
-        return BundleLayout(root: root, bundleRoot: inner, info: info, isWrapped: true)
-    }
-
-    private static func wrappedBundle(at root: URL) -> URL? {
-        let outer = root.resolvingSymlinksInPath()
-        let wrappedURL = root.appendingPathComponent("WrappedBundle")
-        // lstat 语义：断链也算「存在」。只要存在就必须是合法的内层 `.app`，
-        // 指向包外或指向自身时整包拒绝，不能静默回退去扫描 Wrapper/。
-        if (try? fm.attributesOfItem(atPath: wrappedURL.path)) != nil {
-            return containedDirectory(wrappedURL, within: outer, appOnly: true)
-        }
-        guard let wrapper = containedDirectory(root.appendingPathComponent("Wrapper"), within: outer) else { return nil }
-        let items = (try? fm.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: [.isDirectoryKey],
-                                                 options: [.skipsHiddenFiles])) ?? []
-        var apps: [URL] = []
-        for item in items {
-            // fail-closed：Wrapper 内任何逃逸出外层包或解析回外层包自身的子项，
-            // 都让整个包装失去安装资格，不能跳过它继续挑别的。
-            let resolved = item.resolvingSymlinksInPath()
-            let resolvedPath = resolved.standardizedFileURL.path
-            guard resolvedPath != outer.standardizedFileURL.path,
-                  (try? ArchivePathGuard.validateContained(resolved, within: outer)) != nil else { return nil }
-            guard item.pathExtension.lowercased() == "app" else { continue }
-            guard let app = containedDirectory(item, within: outer, appOnly: true) else { return nil }
-            apps.append(app)
-        }
-        apps.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        // 与外层同名的内层包优先，避免包装里同时带辅助应用时挑错。
-        let stem = root.deletingPathExtension().lastPathComponent
-        return apps.first { $0.deletingPathExtension().lastPathComponent == stem } ?? apps.first
-    }
-
-    /// 解析软链后必须仍在外层 `.app` 内部、不是外层包自身，并确实是目录。
-    /// `appOnly` 还要求目标是 `.app` 包。
-    private static func containedDirectory(_ url: URL, within root: URL, appOnly: Bool = false) -> URL? {
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-        guard resolved.path != root.standardizedFileURL.path,
-              (try? ArchivePathGuard.validateContained(resolved, within: root)) != nil,
-              (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-              !appOnly || resolved.pathExtension.lowercased() == "app" else { return nil }
-        return resolved
-    }
-
-    private static func executableURL(for layout: BundleLayout) -> URL? {
-        let names: [String]
-        if let raw = layout.info["CFBundleExecutable"] {
-            // 声明了就必须合法。非法值直接拒绝，不能靠名字回退绕过校验。
-            guard let declared = raw as? String else { return nil }
-            if declared.isEmpty {
-                names = fallbackExecutableNames(for: layout)
-            } else {
-                guard isPathComponent(declared) else { return nil }
-                names = [declared]
-            }
-        } else {
-            names = fallbackExecutableNames(for: layout)
-        }
-        guard !names.isEmpty else { return nil }
-
-        let root = layout.root.resolvingSymlinksInPath()
-        // iOS/iPadOS 包的可执行文件直接位于内层 `.app/<name>`。
-        let directories: [URL] = layout.isWrapped
-            ? [layout.bundleRoot, layout.bundleRoot.appendingPathComponent("Contents/MacOS", isDirectory: true)]
-            : [layout.root.appendingPathComponent("Contents/MacOS", isDirectory: true)]
-        for name in names {
-            for directory in directories {
-                let program = directory.appendingPathComponent(name).resolvingSymlinksInPath()
-                guard (try? ArchivePathGuard.validateContained(program, within: root)) != nil,
-                      (try? program.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-                      fm.isExecutableFile(atPath: program.path) else { continue }
-                return program
-            }
-        }
-        return nil
-    }
-
-    /// 缺少 `CFBundleExecutable` 时按 CoreFoundation 约定回退：包名去掉 `.app`，再试 `CFBundleName`。
-    private static func fallbackExecutableNames(for layout: BundleLayout) -> [String] {
-        var names: [String] = []
-        let stem = layout.bundleRoot.deletingPathExtension().lastPathComponent
-        if isPathComponent(stem) { names.append(stem) }
-        if let bundleName = value("CFBundleName", in: layout.info), isPathComponent(bundleName),
-           !names.contains(bundleName) {
-            names.append(bundleName)
-        }
-        return names
+    private static func appBundle(at url: URL, size: Int64? = nil, within root: URL? = nil) -> AppBundleCandidate? {
+        AppBundleRecognizer.candidate(at: url, size: size, within: root)
     }
 
     static func localizedDisplayName(at root: URL, info: [String: Any]? = nil,
                                      preferredLanguages: [String] = Locale.preferredLanguages) -> String {
-        func displayName(_ info: [String: Any]?) -> String? {
-            value("CFBundleDisplayName", in: info) ?? value("CFBundleName", in: info)
-        }
-
-        let bundleRoot = root.resolvingSymlinksInPath()
-        if let resources = containedURL(root.appendingPathComponent("Contents/Resources"), within: bundleRoot) {
-            let loctable = readPlist(at: resources.appendingPathComponent("InfoPlist.loctable"), within: bundleRoot)?
-                .compactMapValues { $0 as? [String: Any] } ?? [:]
-            let items = (try? fm.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil)) ?? []
-            var folders: [String: URL] = [:]
-            for item in items where item.pathExtension == "lproj" {
-                guard let folder = containedURL(item, within: bundleRoot),
-                      (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-                folders[item.deletingPathExtension().lastPathComponent] = folder
-            }
-            // Foundation picks an arbitrary localization on a miss. Use Base to fall back to Info.plist.
-            let available = Set(folders.keys).union(loctable.keys).union(["Base"]).sorted()
-            let preferred = Bundle.preferredLocalizations(from: available, forPreferences: preferredLanguages + ["Base"])
-            for locale in preferred where locale != "Base" {
-                if let name = displayName(loctable[locale]) { return name }
-                if let folder = folders[locale],
-                   let name = displayName(readPlist(at: folder.appendingPathComponent("InfoPlist.strings"),
-                                                    within: bundleRoot)) {
-                    return name
-                }
-            }
-        }
-        return displayName(info ?? bundleInfo(at: root)) ?? root.deletingPathExtension().lastPathComponent
-    }
-
-    private static func bundleInfo(at root: URL) -> [String: Any]? {
-        bundleLayout(at: root)?.info
-    }
-
-    private static func containedURL(_ url: URL, within root: URL) -> URL? {
-        let resolved = url.resolvingSymlinksInPath()
-        guard (try? ArchivePathGuard.validateContained(resolved, within: root)) != nil else { return nil }
-        return resolved
-    }
-
-    private static func readPlist(at url: URL, within root: URL) -> [String: Any]? {
-        guard let plist = containedURL(url, within: root),
-              (try? plist.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-              let data = try? Data(contentsOf: plist) else { return nil }
-        return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+        AppBundleRecognizer.localizedDisplayName(at: root, info: info, preferredLanguages: preferredLanguages)
     }
 
     private static func value(_ key: String, in info: [String: Any]?) -> String? {
@@ -533,26 +368,43 @@ enum AppInstaller {
         !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.utf8.contains(0)
     }
 
-    private static func validateBundleLinks(in app: URL) throws {
-        let root = app.resolvingSymlinksInPath()
-        var readError: Error?
-        guard let files = fm.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey],
-                                       errorHandler: { _, error in readError = error; return false }) else {
-            throw InstallError.invalidAppBundle(root.path)
+    /// 同目标跨进程互斥：目录里建一个 `.rrzip-install.lock` 目录。
+    /// 不用 `flock(1)`——macOS 没有这个命令行工具；mkdir 的原子性足够，
+    /// 提权脚本用同一套机制，两条发布路径因此能互相排除。
+    enum InstallTargetMutex {
+        static func acquire(in directory: URL, jobID: UUID?, timeout: TimeInterval = 30) throws -> URL {
+            let lock = directory.appendingPathComponent(".rrzip-install.lock", isDirectory: true)
+            let deadline = Date().addingTimeInterval(timeout)
+            while mkdir(lock.path, 0o700) != 0 {
+                guard errno == EEXIST else {
+                    throw InstallError.destinationNotWritable(directory.path)
+                }
+                var info = stat()
+                if lstat(lock.path, &info) == 0,
+                   Date().timeIntervalSince1970 - Double(info.st_mtimespec.tv_sec) > 600 {
+                    rmdir(lock.path)
+                    continue
+                }
+                guard Date() < deadline else {
+                    throw InstallError.copyFailed("另一个安装正在进行，请稍后重试")
+                }
+                try TaskRegistry.checkCancellation(jobID)
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            return lock
         }
-        var links: [(path: String, target: String)] = []
-        for case let file as URL in files where try file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
-            try ArchivePathGuard.validateContained(file.resolvingSymlinksInPath(), within: root)
-            let target = try fm.destinationOfSymbolicLink(atPath: file.path)
-            links.append((file.pathComponents.suffix(files.level).joined(separator: "/"), target))
+
+        static func release(_ lock: URL) {
+            rmdir(lock.path)
         }
-        if let readError { throw readError }
-        try ArchivePathGuard.validateSymlinks(links)
     }
 
     private static func installDirectly(from source: URL, to destination: URL, replacing: Bool,
                                         jobID: UUID?, beforeCommit: () throws -> Void) throws {
         do {
+            // 同目标跨进程互斥：进程级 Semaphore 保护不了第二个 rrzip 进程。
+            let mutex = try InstallTargetMutex.acquire(in: destination.deletingLastPathComponent(), jobID: jobID)
+            defer { InstallTargetMutex.release(mutex) }
             let staging = try makePrivateDirectory(in: destination.deletingLastPathComponent(),
                                                    prefix: ".rrzip-install-")
             defer { try? fm.removeItem(at: staging) }
@@ -602,6 +454,16 @@ enum AppInstaller {
         dst=\(destinationPath)
         dir=\(directoryPath)
         name=${dst##*/}
+        lock="$dir/.rrzip-install.lock"
+        tries=0
+        while ! /bin/mkdir -- "$lock" 2>/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 600 ]; then
+                echo "另一个安装正在进行，请稍后重试" >&2
+                exit 1
+            fi
+            /bin/sleep 0.05
+        done
         work=$(/usr/bin/mktemp -d "$dir/.rrzip-install-XXXXXXXX")
         new="$work/$name"
         old="$work/backup/$name"
@@ -610,10 +472,10 @@ enum AppInstaller {
             if [ "$committed" = 0 ] && { [ -e "$old" ] || [ -L "$old" ]; }; then
                 if [ -e "$dst" ] || [ -L "$dst" ] || ! /bin/mv -fh -- "$old" "$dir/"; then
                     echo "无法恢复旧版，备份保留在 $old" >&2
-                    return
                 fi
             fi
             /bin/rm -rf -- "$work"
+            /bin/rmdir -- "$lock" 2>/dev/null || true
         }
         trap cleanup EXIT
         trap 'exit 1' HUP INT TERM
@@ -640,6 +502,9 @@ enum AppInstaller {
             fi
             /bin/mv -fh -- "$dst" "$work/backup/"
         fi
+        # 提交前复核目标仍不是软链。两次 mv 不是原子替换：先备份旧版，
+        # 再换入新版；失败时 EXIT trap 负责回滚。
+        [ ! -L "$dst" ]
         /bin/mv -fh -- "$new" "$dir/"
         committed=1
         """

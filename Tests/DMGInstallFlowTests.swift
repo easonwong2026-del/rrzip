@@ -293,9 +293,10 @@ private func testImagePresentationPlans() {
         expect(model.current?.entriesLoaded == true && listings.withLock { $0 } == 1,
                "纯数据 DMG 提交帧之前完成扫描")
         expect(model.visibleEntries.contains { $0.path == "File.txt" }, "纯数据镜像内容可见")
-        expect(!model.visibleEntries.contains { entry in
-            entry.path.split(separator: "/").contains { $0.hasPrefix(".") }
-        }, "纯数据镜像默认隐藏 .background 与隐藏文件", "\(model.visibleEntries.map(\.path))")
+        expect(model.visibleEntries.contains { $0.path == ".hidden.txt" }
+               && model.visibleEntries.contains { $0.path == ".background/" },
+               "纯数据镜像数据层保留用户隐藏文件（视图层隐藏留待 PR 2）",
+               "\(model.visibleEntries.map(\.path))")
         if let frame = model.current {
             let destination = try fixture.directory("extract-all")
             let defaults = UserDefaults.standard
@@ -305,8 +306,10 @@ private func testImagePresentationPlans() {
             defer { defaults.set(previous, forKey: revealKey) }
             model.extract(entries: [], from: frame, to: destination)
             expect(waitUntil { model.pendingJobCount == 0 }, "全部提取任务结束")
-            expect((try? fixture.fm.contentsOfDirectory(atPath: destination.path)) == ["File.txt"],
-                   "全部提取复制实际文件，跳过指向系统的安装快捷方式")
+            let extracted = ((try? fixture.fm.contentsOfDirectory(atPath: destination.path)) ?? []).sorted()
+            expect(extracted == [".background", ".hidden.txt", "File.txt"],
+                   "全部提取复制真实文件、保留用户隐藏文件并跳过指向系统的安装快捷方式",
+                   "\(extracted)")
         }
         let zip = fixtures.appendingPathComponent("basic.zip")
         guard openInstallArchive(zip, in: model) else { return }

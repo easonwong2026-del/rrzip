@@ -94,7 +94,7 @@ struct MountedDMG: Equatable, Hashable, Sendable {
         return node.range(of: pattern, options: .regularExpression) == nil ? nil : node
     }
 
-    fileprivate static func parseEntities(_ entities: [[String: Any]], source: URL) throws -> MountedDMG {
+    static func parseEntities(_ entities: [[String: Any]], source: URL) throws -> MountedDMG {
         var mountPoints: [URL] = []
         var firstDevice: String?
         for entity in entities {
@@ -118,64 +118,48 @@ struct MountedDMG: Equatable, Hashable, Sendable {
     }
 }
 
+/// 旧 API 门面。状态在 `DMGMountCoordinator`，这里只转发，保证既有调用点与测试不变。
 final class DMGMountRegistry: @unchecked Sendable {
     static let shared = DMGMountRegistry()
 
-    fileprivate struct Registration {
-        let root: URL
-        let backend: DMGSession.Backend
-        let mediaID: UInt64?
-    }
+    var count: Int { DMGMountCoordinator.shared.mountedCount }
+    var isClosed: Bool { DMGMountCoordinator.shared.isClosed }
 
-    private let lock = NSLock()
-    private let closed = OSAllocatedUnfairLock(initialState: false)
-    private let externalInstallerMounts = OSAllocatedUnfairLock(initialState: Set<MountedDMG>())
-    private var mounts: [MountedDMG: Registration] = [:]
-
-    var count: Int { lock.withLock { mounts.count } }
-    var isClosed: Bool { closed.withLock { $0 } }
-
-    fileprivate func close() { closed.withLock { $0 = true } }
+    fileprivate func close() { DMGMountCoordinator.shared.beginShutdown() }
     fileprivate func markExternalInstallerOpened(_ mounted: MountedDMG) {
-        externalInstallerMounts.withLock { _ = $0.insert(mounted) }
+        DMGMountCoordinator.shared.markExternalInstallerOpened(mounted)
     }
 
     fileprivate func allowsForcedDetach(_ mounted: MountedDMG) -> Bool {
-        externalInstallerMounts.withLock { !$0.contains(mounted) }
+        DMGMountCoordinator.shared.allowsForcedDetach(mounted)
     }
 
-    fileprivate func didDetach(_ mounted: MountedDMG) {
-        externalInstallerMounts.withLock { _ = $0.remove(mounted) }
-    }
+    fileprivate func didDetach(_ mounted: MountedDMG) {}
 
     func contains(source: URL) -> Bool {
-        let path = source.resolvingSymlinksInPath().path
-        return lock.withLock { mounts.keys.contains { $0.source.resolvingSymlinksInPath().path == path } }
+        DMGMountCoordinator.shared.contains(source: source)
     }
 
     func withUnmountedSource(_ source: URL, _ body: () throws -> Void) rethrows -> Bool {
-        let path = source.resolvingSymlinksInPath().path
-        return try lock.withLock {
-            guard !mounts.keys.contains(where: { $0.source.resolvingSymlinksInPath().path == path }) else { return false }
-            try body()
-            return true
-        }
-    }
-
-    // 挂载和卸载一起串行，避免退出清理漏掉已挂载但尚未登记的设备。
-    fileprivate func withMounts<T>(_ body: (inout [MountedDMG: Registration]) throws -> T) rethrows -> T {
-        try lock.withLock { try body(&mounts) }
+        try DMGMountCoordinator.shared.withUnmountedSource(source, body)
     }
 }
 
+struct AttachedImage {
+    let mounted: MountedDMG
+    let root: URL
+    let backend: DMGSession.Backend
+    let mediaID: UInt64?
+    let isEncrypted: Bool
+}
+
 enum DMGSession {
-    private static let hdiutil = "/usr/bin/hdiutil"
-    private static let diskutil = "/usr/sbin/diskutil"
+    static let hdiutil = "/usr/bin/hdiutil"
+    static let diskutil = "/usr/sbin/diskutil"
     typealias CommandRunner = ([String], Data) throws -> InstallerProcess.Result
     typealias ToolRunner = (String, [String], Data?) throws -> InstallerProcess.Result
-    private typealias Mounts = [MountedDMG: DMGMountRegistry.Registration]
 
-    fileprivate enum Backend { case diskutil, hdiutil }
+    enum Backend: String, Sendable { case diskutil, hdiutil }
     private struct RetryWithHdiutil: Error {}
 
     static let supportsDiskutilImage = detectDiskutilImage(
@@ -193,14 +177,11 @@ enum DMGSession {
     }
 
     static func probe(_ url: URL) throws -> DMGImageInfo {
-        let registry = DMGMountRegistry.shared
-        return try registry.withMounts { _ in
-            guard !registry.isClosed else { throw ArchiveError.cancelled }
-            return try probe(url.standardizedFileURL, preferDiskutil: supportsDiskutilImage, run: runTool)
-        }
+        guard !DMGMountCoordinator.shared.isClosed else { throw ArchiveError.cancelled }
+        return try probe(url.standardizedFileURL, preferDiskutil: supportsDiskutilImage, run: runTool)
     }
 
-    private static func probe(_ source: URL, preferDiskutil: Bool, run: ToolRunner) throws -> DMGImageInfo {
+    static func probe(_ source: URL, preferDiskutil: Bool, run: ToolRunner) throws -> DMGImageInfo {
         // hdiutil 不接受 --。绝对路径不会被解析成选项。
         if preferDiskutil,
            let result = try? run(diskutil, ["image", "info", "--plist", "--stdinpassphrase", source.path], Data()),
@@ -251,192 +232,211 @@ enum DMGSession {
         guard password?.utf8.contains(0) != true else { throw DMGError.invalidImage("密码包含无效字符") }
         let result = try InstallerProcess.run(hdiutil, ["verify", "-nocache", "-stdinpass", url.standardizedFileURL.path],
                                               stdin: passwordData(password), jobID: jobID)
-        guard result.status == 0 else { throw DMGError.invalidImage(result.message) }
+        guard result.status == 0 else {
+            // 没有校验和的可读写镜像无法校验；imageinfo 能读时给出明确说明。
+            let readable = (try? probe(url)) != nil
+            let reason = readable ? "映像没有可校验的校验和，或内容已损坏" : "无法读取磁盘映像"
+            throw DMGError.invalidImage("\(reason)：\(result.message)")
+        }
     }
+
+    // MARK: - 挂载（旧 API）
 
     static func mount(_ url: URL, password: String? = nil, jobID: UUID? = nil) throws -> MountedDMG {
-        try mount(url, password: password, jobID: jobID, preferDiskutil: supportsDiskutilImage, run: runTool)
+        let lease = try DMGMountCoordinator.shared.acquire(url, password: password, jobID: jobID)
+        DMGMountCoordinator.shared.retainLegacy(lease)
+        return lease.mounted
     }
 
     static func mount(_ url: URL, password: String? = nil, jobID: UUID? = nil,
-                      run: CommandRunner) throws -> MountedDMG {
-        try mount(url, password: password, jobID: jobID, preferDiskutil: false, run: runTool, legacy: run)
+                      run: @escaping CommandRunner) throws -> MountedDMG {
+        let lease = try DMGMountCoordinator.shared.acquire(url, password: password, jobID: jobID,
+                                                          preferDiskutil: false, run: runTool, legacy: run)
+        DMGMountCoordinator.shared.retainLegacy(lease)
+        return lease.mounted
     }
 
     static func mount(_ url: URL, password: String? = nil, jobID: UUID? = nil,
-                      preferDiskutil: Bool, run: ToolRunner) throws -> MountedDMG {
-        try mount(url, password: password, jobID: jobID, preferDiskutil: preferDiskutil, run: run) {
+                      preferDiskutil: Bool, run: @escaping ToolRunner) throws -> MountedDMG {
+        let lease = try DMGMountCoordinator.shared.acquire(url, password: password, jobID: jobID,
+                                                          preferDiskutil: preferDiskutil, run: run) {
             try run(hdiutil, $0, $1)
         }
+        DMGMountCoordinator.shared.retainLegacy(lease)
+        return lease.mounted
     }
 
-    private static func mount(_ url: URL, password: String?, jobID: UUID?, preferDiskutil: Bool,
-                              run: ToolRunner, legacy: CommandRunner) throws -> MountedDMG {
-        let registry = DMGMountRegistry.shared
-        guard !registry.isClosed else { throw ArchiveError.cancelled }
-        try TaskRegistry.checkCancellation(jobID)
-        let source = url.standardizedFileURL
+    // MARK: - 挂载（协调器内部）
 
-        // diskutil info 自身也会临时连接设备，退出时同样要等它收尾。
-        return try registry.withMounts { mounts in
-            guard !registry.isClosed else { throw ArchiveError.cancelled }
-            try TaskRegistry.checkCancellation(jobID)
-            let info = try probe(source, preferDiskutil: preferDiskutil, run: run)
-            let passphrase = info.isEncrypted ? password : nil
-            if info.isEncrypted {
-                guard let passphrase, !passphrase.isEmpty, !passphrase.utf8.contains(0) else {
-                    throw ArchiveError.needsPassword
-                }
-                let unlocked = try imageInfo(source.path, password: passphrase, run: legacy)
-                if unlocked.hasLicenseAgreement { throw DMGError.hasLicenseAgreement }
-            } else if info.hasLicenseAgreement {
-                throw DMGError.hasLicenseAgreement
-            }
-
-            // diskutil 会截断密码里的换行符，含换行的密码仍交给 hdiutil。
-            if preferDiskutil, passphrase?.rangeOfCharacter(from: .newlines) == nil {
-                do {
-                    return try attach(source, jobID: jobID, backend: .diskutil, mounts: &mounts, run: run) { point in
-                        // diskutil 接受以 EOF 结束的密码。即使无密码也禁用交互提示。
-                        try run(diskutil, ["image", "attach", "--plist", "--readOnly", "--nobrowse",
-                                           "--mountPoint", point.path, "--stdinpassphrase", source.path],
-                                passphrase.map { Data($0.utf8) } ?? Data())
-                    }
-                } catch is RetryWithHdiutil {
-                    // 私有挂载点已经清理，可以安全地换后端。
-                }
-            }
-            return try attach(source, jobID: jobID, backend: .hdiutil, mounts: &mounts, run: run) { point in
-                try legacy(["attach", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-plist",
-                            "-mountroot", point.deletingLastPathComponent().path, "-stdinpass", source.path],
-                           passwordData(passphrase))
-            }
-        }
-    }
-
-    private static func attach(_ source: URL, jobID: UUID?, backend: Backend, mounts: inout Mounts,
-                               run: ToolRunner, command: (URL) throws -> InstallerProcess.Result) throws -> MountedDMG {
-        let registry = DMGMountRegistry.shared
-        guard !registry.isClosed else { throw ArchiveError.cancelled }
-        try TaskRegistry.checkCancellation(jobID)
+    static func makeMountRoot() throws -> URL {
         let root = canonicalMountPath(FileManager.default.temporaryDirectory)
             .appendingPathComponent("rrzip-dmg-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        return root
+    }
+
+    static func performAttach(source: URL, root: URL, password: String?, jobID: UUID?, internalJobID: UUID,
+                              preferDiskutil: Bool, run: ToolRunner,
+                              legacy: CommandRunner) throws -> AttachedImage {
+        func checkCancellation() throws {
+            try TaskRegistry.checkCancellation(jobID)
+            try TaskRegistry.checkCancellation(internalJobID)
+            if DMGMountCoordinator.shared.isClosed { throw ArchiveError.cancelled }
+        }
+        try checkCancellation()
+        let info = try probe(source, preferDiskutil: preferDiskutil, run: run)
+        let passphrase = info.isEncrypted ? password : nil
+        if info.isEncrypted {
+            guard let passphrase, !passphrase.isEmpty, !passphrase.utf8.contains(0) else {
+                throw ArchiveError.needsPassword
+            }
+            let unlocked = try imageInfo(source.path, password: passphrase, run: legacy)
+            if unlocked.hasLicenseAgreement { throw DMGError.hasLicenseAgreement }
+        } else if info.hasLicenseAgreement {
+            throw DMGError.hasLicenseAgreement
+        }
+
+        // diskutil 会截断密码里的换行符，含换行的密码仍交给 hdiutil。
+        if preferDiskutil, passphrase?.rangeOfCharacter(from: .newlines) == nil {
+            do {
+                let mounted = try attach(source, root: root, jobID: jobID, internalJobID: internalJobID,
+                                         backend: .diskutil, run: run) { point in
+                    // diskutil 接受以 EOF 结束的密码。即使无密码也禁用交互提示。
+                    try run(diskutil, ["image", "attach", "--plist", "--readOnly", "--nobrowse",
+                                       "--mountPoint", point.path, "--stdinpassphrase", source.path],
+                            passphrase.map { Data($0.utf8) } ?? Data())
+                }
+                return AttachedImage(mounted: mounted, root: root, backend: .diskutil,
+                                     mediaID: mediaRegistryID(mounted.deviceNode), isEncrypted: info.isEncrypted)
+            } catch is RetryWithHdiutil {
+                // 私有挂载点已经清理，可以安全地换后端。
+            }
+        }
+        // diskutil 回退时旧私有根已经清理，换一个全新的根再交给 hdiutil。
+        let fallbackRoot = FileManager.default.fileExists(atPath: root.path) ? root : try makeMountRoot()
+        let mounted = try attach(source, root: fallbackRoot, jobID: jobID, internalJobID: internalJobID,
+                                 backend: .hdiutil, run: run) { point in
+            try legacy(["attach", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-plist",
+                        "-mountroot", point.deletingLastPathComponent().path, "-stdinpass", source.path],
+                       passwordData(passphrase))
+        }
+        return AttachedImage(mounted: mounted, root: fallbackRoot, backend: .hdiutil,
+                             mediaID: mediaRegistryID(mounted.deviceNode), isEncrypted: info.isEncrypted)
+    }
+
+    private static func attach(_ source: URL, root: URL, jobID: UUID?, internalJobID: UUID, backend: Backend,
+                               run: ToolRunner, command: (URL) throws -> InstallerProcess.Result) throws -> MountedDMG {
+        func checkCancellation() throws {
+            try TaskRegistry.checkCancellation(jobID)
+            try TaskRegistry.checkCancellation(internalJobID)
+            if DMGMountCoordinator.shared.isClosed { throw ArchiveError.cancelled }
+        }
+        try checkCancellation()
         let point = diskutilMountPoint(in: root)
-        let mounted: MountedDMG
         do {
             // 保留 attach 的完整回执再响应取消，否则可能无法找到要卸载的设备。
             let result = try command(point)
             guard result.status == 0 else { throw DMGError.mountFailed(result.message) }
-            mounted = try MountedDMG.parseAttachOutput(result.stdout, source: source)
+            let mounted = try MountedDMG.parseAttachOutput(result.stdout, source: source)
             // 某些系统会返回用户已打开的卷。只管理本次私有目录内的挂载（多分区时每个卷都要在）。
             guard mounted.mountPoints.allSatisfy({ ownsMountPoint($0, in: root) }),
                   backend == .hdiutil || canonicalMountPath(mounted.mountPoint).path == point.path else {
-                throw DMGError.mountFailed("映像已在其他位置挂载")
+                throw DMGError.mountFailed("映像已在其他位置挂载，请先在访达中推出后再试")
             }
+            try checkCancellation()
+            return mounted
         } catch {
             // 回执不完整时仍要清理已经挂入本次私有目录的卷。
             if let entities = attachedImages(run: run)?.first(where: { hasMount(in: root, entities: $0) }),
                let recovered = try? MountedDMG.parseEntities(entities, source: source),
                ownsMountPoint(recovered.mountPoint, in: root) {
-                mounts[recovered] = registration(root: root, backend: backend, mounted: recovered)
-                detachRegistered(recovered, from: &mounts, run: run)
-                guard mounts[recovered] == nil else { throw error }
+                _ = detachDevice(recovered.deviceNode, backend: backend, force: true, run: run, legacy: nil)
             }
             let removedRoot = removeMountRoot(root, backend: backend)
-            guard !registry.isClosed else { throw ArchiveError.cancelled }
-            try TaskRegistry.checkCancellation(jobID)
             if case ArchiveError.cancelled = error { throw error }
             if backend == .diskutil, removedRoot { throw RetryWithHdiutil() }
             throw error
         }
-        mounts[mounted] = registration(root: root, backend: backend, mounted: mounted)
-        if registry.isClosed || jobID.map(TaskRegistry.wasCancelled) == true {
-            detachRegistered(mounted, from: &mounts, run: run)
-            throw ArchiveError.cancelled
-        }
-        return mounted
     }
 
-    private static func registration(root: URL, backend: Backend, mounted: MountedDMG) -> DMGMountRegistry.Registration {
-        .init(root: root, backend: backend,
-              mediaID: backend == .diskutil ? mediaRegistryID(mounted.deviceNode) : nil)
-    }
-
-    private static func mediaRegistryID(_ node: String) -> UInt64? {
-        let name = String(node.dropFirst("/dev/".count))
-        let media = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, name))
-        guard media != IO_OBJECT_NULL else { return nil }
-        defer { IOObjectRelease(media) }
-        var id: UInt64 = 0
-        return IORegistryEntryGetRegistryEntryID(media, &id) == KERN_SUCCESS ? id : nil
-    }
+    // MARK: - 卸载
 
     static func markExternalInstallerOpened(_ mounted: MountedDMG) {
-        DMGMountRegistry.shared.markExternalInstallerOpened(mounted)
+        DMGMountCoordinator.shared.markExternalInstallerOpened(mounted)
     }
 
     static func detach(_ mounted: MountedDMG, force: Bool = true) {
-        detach(mounted, force: force, using: runTool)
+        DMGMountCoordinator.shared.releaseLegacy(mounted, force: force, legacy: nil)
     }
 
-    static func detach(_ mounted: MountedDMG, force: Bool = true, run: CommandRunner) {
-        withoutActuallyEscaping(run) { runner in
-            DMGMountRegistry.shared.withMounts {
-                detachRegistered(mounted, from: &$0, force: force, run: runTool, runLegacyDetach: runner)
-            }
-        }
+    static func detach(_ mounted: MountedDMG, force: Bool = true, run: @escaping CommandRunner) {
+        DMGMountCoordinator.shared.releaseLegacy(mounted, force: force, legacy: run)
     }
 
-    static func detach(_ mounted: MountedDMG, force: Bool = true, using run: ToolRunner) {
-        DMGMountRegistry.shared.withMounts { detachRegistered(mounted, from: &$0, force: force, run: run) }
+    static func detach(_ mounted: MountedDMG, force: Bool = true, using run: @escaping ToolRunner) {
+        DMGMountCoordinator.shared.releaseLegacy(mounted, force: force, legacy: nil, tool: run)
     }
 
     static func detachAll() {
-        let registry = DMGMountRegistry.shared
-        // 先关闭准入，再等待进行中的 attach 和卸载归还操作锁。
-        registry.close()
-        registry.withMounts { mounts in
-            for mount in Array(mounts.keys) { detachRegistered(mount, from: &mounts, run: runTool) }
-        }
+        DMGMountCoordinator.shared.detachAll()
     }
 
-    private static func detachRegistered(_ mounted: MountedDMG, from mounts: inout Mounts, force: Bool = true,
-                                         run: ToolRunner, runLegacyDetach: CommandRunner? = nil) {
-        guard let mount = mounts[mounted] else { return }
+    @discardableResult
+    static func performDetach(_ record: DMGMountRecord, force: Bool, run: ToolRunner,
+                              legacy: CommandRunner?) -> Bool {
+        let detached = performDetach(record: record.root.path, deviceNode: record.mounted.deviceNode,
+                                     backend: record.backend, mediaID: record.mediaID, force: force, run: run,
+                                     legacy: legacy, allowForced: !record.externalInstallerOpened,
+                                     mountPoints: record.mounted.mountPoints)
+        if detached { record.ticket?.closeAndRemove() }
+        return detached
+    }
+
+    @discardableResult
+    static func performDetach(record rootPath: String, deviceNode: String, backend: Backend,
+                              mediaID: UInt64?, force: Bool, run: ToolRunner,
+                              legacy: CommandRunner? = nil, allowForced: Bool = true,
+                              mountPoints: [URL] = []) -> Bool {
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         func isAttached() -> Bool {
             // 用户可能已在系统里卸载，设备编号也可能已分给另一个映像。
             // 介质 ID 在单独卸载卷后仍有效，也能区分复用同一 BSD 编号的设备。
-            if let id = mount.mediaID { return mediaRegistryID(mounted.deviceNode) == id }
-            return attachedImages(run: run)?.contains(where: {
-                hasMount(in: mount.root, entities: $0) && $0.contains { $0["dev-entry"] as? String == mounted.deviceNode }
-            }) != false
+            if let mediaID { return mediaRegistryID(deviceNode) == mediaID }
+            guard let images = attachedImages(run: run) else { return false }
+            return images.contains { entities in
+                hasMount(in: root, entities: entities)
+                    && entities.contains { $0["dev-entry"] as? String == deviceNode }
+            }
         }
         func eject(force: Bool) -> Bool {
-            if let runLegacyDetach {
-                return (try? runLegacyDetach(["detach"] + (force ? ["-force"] : []) + [mounted.deviceNode], Data()))?.status == 0
-            }
-            let useDiskutil = mount.backend == .diskutil
-            let arguments = [useDiskutil ? "eject" : "detach"] + (force ? [useDiskutil ? "force" : "-force"] : [])
-                + [mounted.deviceNode]
-            return (try? run(useDiskutil ? diskutil : hdiutil, arguments, Data()))?.status == 0
+            detachDevice(deviceNode, backend: backend, force: force, run: run, legacy: legacy)
         }
         if isAttached(), !eject(force: false), isAttached() {
             // 关窗和退出兜底都不能强制卸载交给系统安装程序的卷。
-            guard force, DMGMountRegistry.shared.allowsForcedDetach(mounted),
-                  eject(force: true) || !isAttached() else { return }
+            guard force, allowForced, eject(force: true) || !isAttached() else { return false }
         }
-        mounts.removeValue(forKey: mounted)
-        DMGMountRegistry.shared.didDetach(mounted)
-        _ = removeMountRoot(mount.root, backend: mount.backend)
+        _ = removeMountRoot(root, backend: backend)
+        return true
     }
 
-    private static func diskutilMountPoint(in root: URL) -> URL {
+    private static func detachDevice(_ deviceNode: String, backend: Backend, force: Bool,
+                                     run: ToolRunner, legacy: CommandRunner?) -> Bool {
+        if let legacy {
+            return (try? legacy(["detach"] + (force ? ["-force"] : []) + [deviceNode], Data()))?.status == 0
+        }
+        let useDiskutil = backend == .diskutil
+        let arguments = [useDiskutil ? "eject" : "detach"] + (force ? [useDiskutil ? "force" : "-force"] : [])
+            + [deviceNode]
+        return (try? run(useDiskutil ? diskutil : hdiutil, arguments, Data()))?.status == 0
+    }
+
+    static func diskutilMountPoint(in root: URL) -> URL {
         root.appendingPathComponent("volume", isDirectory: true)
     }
 
-    private static func removeMountRoot(_ root: URL, backend: Backend) -> Bool {
+    @discardableResult
+    static func removeMountRoot(_ root: URL, backend: Backend) -> Bool {
         if backend == .diskutil {
             let point = diskutilMountPoint(in: root)
             // 失败时可能留下 .autodiskmounted。只有目录已回到临时卷时才能移除标记。
@@ -453,13 +453,44 @@ enum DMGSession {
         return rmdir(root.path) == 0 || errno == ENOENT
     }
 
-    private static func attachedImages(run: ToolRunner) -> [[[String: Any]]]? {
+    static func attachedImages(run: ToolRunner) -> [[[String: Any]]]? {
         guard let result = try? run(hdiutil, ["info", "-plist"], nil), result.status == 0,
               let images = plist(result.stdout)?["images"] as? [[String: Any]] else { return nil }
         return images.compactMap { $0["system-entities"] as? [[String: Any]] }
     }
 
-    private static func hasMount(in root: URL, entities: [[String: Any]]) -> Bool {
+    /// 指定设备此刻的挂载点；查询失败返回 nil（调用方必须保留票据，不能猜）。
+    static func attachedEntities(forDevice deviceNode: String, run: ToolRunner) -> [URL]? {
+        guard let result = try? run(hdiutil, ["info", "-plist"], nil), result.status == 0,
+              let images = plist(result.stdout)?["images"] as? [[String: Any]] else { return nil }
+        var points: [URL] = []
+        for image in images {
+            guard let entities = image["system-entities"] as? [[String: Any]],
+                  entities.contains(where: { $0["dev-entry"] as? String == deviceNode }) else { continue }
+            for entity in entities {
+                guard let path = entity["mount-point"] as? String, path.hasPrefix("/") else { continue }
+                points.append(URL(fileURLWithPath: path, isDirectory: true))
+            }
+        }
+        return points
+    }
+
+    static func imageAttachedExternally(source: URL) -> Bool {
+        guard let images = plistImages(run: runTool) else { return true }
+        let key = canonicalMountPath(source).path
+        return images.contains { image in
+            guard let path = image["image-path"] as? String else { return false }
+            return canonicalMountPath(URL(fileURLWithPath: path)).path == key
+        }
+    }
+
+    private static func plistImages(run: ToolRunner) -> [[String: Any]]? {
+        guard let result = try? run(hdiutil, ["info", "-plist"], nil), result.status == 0,
+              let images = plist(result.stdout)?["images"] as? [[String: Any]] else { return nil }
+        return images
+    }
+
+    static func hasMount(in root: URL, entities: [[String: Any]]) -> Bool {
         entities.contains { entity in
             guard let path = entity["mount-point"] as? String, path.hasPrefix("/") else { return false }
             return ownsMountPoint(URL(fileURLWithPath: path, isDirectory: true), in: root)
@@ -471,12 +502,29 @@ enum DMGSession {
         return point.path != root.path && (try? ArchivePathGuard.validateContained(point, within: root)) != nil
     }
 
-    private static func canonicalMountPath(_ url: URL) -> URL {
+    static func canonicalMountPath(_ url: URL) -> URL {
         // Foundation 在 macOS 上可能保留 /var 别名，diskutil 回执则使用 /private/var。
         guard let resolved = realpath(url.path, nil) else { return url.standardizedFileURL }
         defer { free(resolved) }
         return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
     }
+
+    static func mediaRegistryID(_ node: String) -> UInt64? {
+        let name = String(node.dropFirst("/dev/".count))
+        let media = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, name))
+        guard media != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(media) }
+        var id: UInt64 = 0
+        return IORegistryEntryGetRegistryEntryID(media, &id) == KERN_SUCCESS ? id : nil
+    }
+
+    // MARK: - 列表
+
+    /// 卷根系统元数据：只有这些名字在卷根被剔除。用户目录里的同名项、真实 dotfile 全部保留。
+    private static let rootMetadata: Set<String> = [
+        ".fseventsd", ".Spotlight-V100", ".Trashes", ".DocumentRevisions-V100",
+        ".TemporaryItems", ".VolumeIcon.icns", ".com.apple.timemachine.donotpresent"
+    ]
 
     static func listEntries(in mountPoint: URL, jobID: UUID? = nil) throws -> [ArchiveEntry] {
         try checkReadCancellation(jobID)
@@ -502,10 +550,10 @@ enum DMGSession {
             try checkReadCancellation(jobID)
             let name = file.lastPathComponent
             let values = try file.resourceValues(forKeys: keys)
-            // 与访达默认视图一致：所有以 . 开头的隐藏项都不进列表。
-            // DMG 的 .background / .bg / .VolumeIcon.icns 和系统卷元数据都靠这条规则过滤，
-            // 隐藏目录要直接跳过枚举，避免子文件泄漏出来。
-            if name.hasPrefix(".") {
+            // 数据层只剔除不可恢复的卷噪声：卷根系统元数据与任意层的 .DS_Store。
+            // 用户目录里的 .gitignore / .env / .github 必须保留，否则解压会静默丢文件。
+            if name == ".DS_Store" { continue }
+            if files.level == 1, rootMetadata.contains(name) {
                 if values.isDirectory == true { files.skipDescendants() }
                 continue
             }
@@ -577,11 +625,11 @@ enum DMGSession {
         password.map { Data(($0 + "\0").utf8) } ?? Data()
     }
 
-    private static func runTool(_ executable: String, _ arguments: [String], _ input: Data?) throws -> InstallerProcess.Result {
+    static func runTool(_ executable: String, _ arguments: [String], _ input: Data?) throws -> InstallerProcess.Result {
         try InstallerProcess.run(executable, arguments, stdin: input)
     }
 
-    fileprivate static func plist(_ data: Data) -> [String: Any]? {
+    static func plist(_ data: Data) -> [String: Any]? {
         (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
     }
 }

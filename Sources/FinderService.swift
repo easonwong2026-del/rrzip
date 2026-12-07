@@ -25,11 +25,19 @@ struct FinderCompressOutcome: Sendable {
     var rejected = false
 }
 
-/// 访达「解压」的结果：失败的包名
+/// 访达「解压」的单项失败：逐项给出可展示的原因（密码 / 许可 / 损坏 / 取消）。
+struct FinderExtractFailure: Sendable, Equatable {
+    let name: String
+    let reason: String
+}
+
+/// 访达「解压」的结果：失败的包名与原因
 struct FinderExtractOutcome: Sendable {
-    var failed: [String] = []
+    var failures: [FinderExtractFailure] = []
     /// 退出流程已接管，这次请求没有执行
     var rejected = false
+
+    var failed: [String] { failures.map(\.name) }
 }
 
 /// 访达「合并压缩」的结果：成功给产物，失败给可展示的原因
@@ -99,27 +107,46 @@ enum FinderService {
         }
     }
 
-    /// 解压到各自所在的目录（同名文件跳过）。返回失败的包名。
+    /// 解压到各自所在的目录（同名文件跳过）。返回失败项与原因。
     @discardableResult
     static func extract(_ urls: [URL]) -> Task<FinderExtractOutcome, Never> {
+        let jobID = UUID()
         guard let token = FormalWriteLedger.shared.begin(
-            .finderService, label: "访达服务 · 解压 \(urls.count) 项"
+            .finderService, label: "访达服务 · 解压 \(urls.count) 项",
+            onCancel: { TaskRegistry.cancel(jobID) }
         ) else {
             return Task { FinderExtractOutcome(rejected: true) }
         }
         return Task {
             defer { FormalWriteLedger.shared.end(token) }
+            try? TaskRegistry.claim(jobID)
+            defer { TaskRegistry.release(jobID) }
             var outcome = FinderExtractOutcome()
             for url in urls {
                 do {
+                    try TaskRegistry.checkCancellation(jobID)
                     try await Task.detached(priority: .userInitiated) {
                         try ServiceExtraction.extract(url)
                     }.value
                 } catch {
-                    outcome.failed.append(url.lastPathComponent)
+                    outcome.failures.append(FinderExtractFailure(name: url.lastPathComponent,
+                                                                 reason: classify(error)))
                 }
             }
             return outcome
         }
+    }
+
+    /// 逐项分类：密码缺失、许可协议、取消、损坏各给一句人话。
+    static func classify(_ error: Error) -> String {
+        if case ArchiveError.needsPassword = error { return "需要密码，请用 rrzip 打开后解压" }
+        if case ArchiveError.cancelled = error { return "已取消" }
+        if let dmg = error as? DMGError {
+            switch dmg {
+            case .hasLicenseAgreement: return "包含软件许可协议，请用系统磁盘映像挂载器打开"
+            case .mountFailed, .invalidImage: return dmg.localizedDescription
+            }
+        }
+        return error.localizedDescription
     }
 }

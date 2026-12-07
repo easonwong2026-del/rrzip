@@ -54,7 +54,13 @@ APP_ONLY=(
     # 正式写入账本：原地编辑与访达服务靠它被退出协调看见
     Sources/FormalWriteLedger.swift
     Sources/DMGSession.swift
+    # 进程级挂载租约池：引用计数、单飞、加密口令摘要、写前票据与崩溃自愈
+    Sources/DMGMountCoordinator.swift
+    # 主程序统一容器操作层 + 从 ARCHIVE_CORE 迁入的服务解压计划
+    Sources/ContainerSession.swift
     Sources/AppInstaller.swift
+    # 应用包识别与独立 fail-closed 安全审计（安装前全包深审）
+    Sources/AppBundleAudit.swift
     Sources/DMGInstallFlow.swift
     # 访达服务执行体：测试直接调，验证它进账本、走原子写
     Sources/FinderService.swift

@@ -138,5 +138,44 @@ func runCLITests() {
             expect(try !ArchiveService.list(editable, password: nil).contains { $0.path == "sub/add.txt" },
                    "删除命令实际更新归档")
         }
+        try testCLIDMGRoutes(root)
     } catch { expect(false, "命令行集成测试", "\(error)") }
+}
+
+/// 非 GUI 全入口：CLI 的 list / extract / verify / thumb 走统一容器操作层。
+private func testCLIDMGRoutes(_ root: URL) throws {
+    let fixture = InstallerFixture(root: root.appendingPathComponent("dmg-cli", isDirectory: true))
+    try FileManager.default.createDirectory(at: fixture.root, withIntermediateDirectories: true)
+    let source = try fixture.directory("source")
+    try Data("payload".utf8).write(to: source.appendingPathComponent("File.txt"))
+    _ = try fixture.app("Sample.app", in: source)
+    let image = try fixture.image("cli", from: source)
+
+    let listing = callCLI(["--list", image.path])
+    expect(listing.code == 0 && listing.out.contains("File.txt") && listing.out.contains("Sample.app/"),
+           "CLI --list 原生 DMG", listing.error)
+
+    let destination = fixture.root.appendingPathComponent("out", isDirectory: true)
+    let extracted = callCLI(["--extract", image.path, "-o", destination.path])
+    expect(extracted.code == 0
+           && FileManager.default.fileExists(atPath: destination.appendingPathComponent("File.txt").path),
+           "CLI --extract 原生 DMG", extracted.error)
+
+    let verified = callCLI(["--verify", image.path])
+    expect(verified.code == 0 && verified.out.contains("ok "), "CLI --verify 原生 DMG", verified.error)
+
+    let thumbDirectory = fixture.root.appendingPathComponent("thumb", isDirectory: true)
+    try FileManager.default.createDirectory(at: thumbDirectory, withIntermediateDirectories: true)
+    let rejected = callCLI(["--thumb", image.path, "Sample.app", thumbDirectory.appendingPathComponent("a.png").path])
+    expect(rejected.code == 1, "CLI --thumb 拒绝目录条目", rejected.error)
+
+    let encryptedSource = try fixture.directory("encrypted-source")
+    try Data("secret".utf8).write(to: encryptedSource.appendingPathComponent("secret.txt"))
+    let password = "CLI 口令 " + UUID().uuidString
+    let encrypted = try fixture.image("cli-encrypted", from: encryptedSource, password: password)
+    let missingPassword = callCLI(["--extract", encrypted.path, "-o", fixture.root.appendingPathComponent("x").path])
+    expect(missingPassword.code == 1 && !missingPassword.error.isEmpty, "CLI 加密 DMG 无密码明确失败",
+           missingPassword.error)
+    let unlocked = callCLI(["--list", encrypted.path, "--pass", password])
+    expect(unlocked.code == 0 && unlocked.out.contains("secret.txt"), "CLI 加密 DMG 带密码可列出", unlocked.error)
 }

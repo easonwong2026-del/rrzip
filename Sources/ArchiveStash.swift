@@ -147,8 +147,12 @@ enum ArchiveStash {
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
 
-        try ArchiveService.extract(item.archive, entries: [item.path], to: staging,
-                                   password: password, jobID: jobID)
+        if try ContainerOperations.stashPathIsAmbiguous(item.archive, path: item.path,
+                                                        password: password, jobID: jobID) {
+            throw ArchiveError.tool("「\(item.archive.lastPathComponent)」有多个分区，请重新把它加入暂存区后再导出")
+        }
+        try ContainerOperations.extract(item.archive, entries: [item.path], to: staging,
+                                        password: password, jobID: jobID)
         let produced = staging.appendingPathComponent(item.path)
         // 引擎返回 0 但文件不在（条目名对不上时会这样），不能算导出成功
         guard fm.fileExists(atPath: produced.path) else {
@@ -371,7 +375,7 @@ extension ArchiveModel {
 
                 do {
                     try await Task.detached(priority: .userInitiated) {
-                        try ArchiveService.extract(item.archive, entries: [item.path],
+                        try ContainerOperations.extract(item.archive, entries: [item.path],
                                                    to: folder,
                                                    password: passwordMap[item.archive.path],
                                                    jobID: jobID)

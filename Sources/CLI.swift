@@ -45,11 +45,48 @@ enum CLI {
         }
         do {
             let parsed = try parse(arguments)
-            try execute(parsed, version: version, stdout: stdout)
+            // 每个命令都创建并 claim 真实任务 ID：SIGINT/SIGTERM 才能取消在途子进程。
+            let jobID = UUID()
+            try TaskRegistry.claim(jobID)
+            defer { TaskRegistry.release(jobID) }
+            let signals = SignalCancellation.install(jobID: jobID)
+            defer { signals.cancel() }
+            try execute(parsed, version: version, jobID: jobID, stdout: stdout)
             return 0
         } catch {
             stderr("error: \(error.localizedDescription)")
             return 1
+        }
+    }
+
+    /// 专用队列上的 signal source：信号处理器不直接碰 Swift 锁、Process 或 detach，
+    /// 只把取消写进 TaskRegistry；真正的收尾由正常的错误路径与 defer 完成。
+    private final class SignalCancellation {
+        private let sources: [DispatchSourceSignal]
+        private let queue: DispatchQueue
+
+        private init(sources: [DispatchSourceSignal], queue: DispatchQueue) {
+            self.sources = sources
+            self.queue = queue
+        }
+
+        static func install(jobID: UUID) -> SignalCancellation {
+            let queue = DispatchQueue(label: "com.rrzip.cli.signals")
+            var sources: [DispatchSourceSignal] = []
+            for signalNumber in [SIGINT, SIGTERM] {
+                signal(signalNumber, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: queue)
+                source.setEventHandler { TaskRegistry.cancel(jobID) }
+                source.resume()
+                sources.append(source)
+            }
+            return SignalCancellation(sources: sources, queue: queue)
+        }
+
+        func cancel() {
+            for source in sources { source.cancel() }
+            signal(SIGINT, SIG_DFL)
+            signal(SIGTERM, SIG_DFL)
         }
     }
 
@@ -105,7 +142,8 @@ enum CLI {
         return Arguments(command: command, operands: operands, options: options, overwrite: overwrite)
     }
 
-    private static func execute(_ args: Arguments, version: String?, stdout: (String) -> Void) throws {
+    private static func execute(_ args: Arguments, version: String?, jobID: UUID,
+                                stdout: (String) -> Void) throws {
         let operands = args.operands
         let password = args.options["--pass"]
         switch args.command {
@@ -128,7 +166,7 @@ enum CLI {
             guard rest.isEmpty else { throw ArchiveError.tool("\(args.command) 只接收一个路径") }
             switch args.command {
             case "--list":
-                for entry in try ArchiveService.list(url, password: password) {
+                for entry in try ContainerOperations.list(url, password: password, jobID: jobID) {
                     stdout("\(entry.mode)\t\(entry.size)\t\(entry.modified)\t\(entry.path)")
                 }
             case "--detect":
@@ -138,7 +176,7 @@ enum CLI {
                 stdout("\(detection.format.id)\t\(detection.displayName)\t\(detection.source.rawValue)")
                 stdout("openable=\(detection.format.isOpenable)\tsevenZip=\(detection.format.sevenZipType ?? "-")")
             default:
-                try ArchiveService.verify(url, password: password)
+                try ContainerOperations.verify(url, password: password, jobID: jobID)
                 stdout("ok \(url.path)")
             }
         case "--add":
@@ -157,7 +195,7 @@ enum CLI {
             guard rest.count == 2 else { throw ArchiveError.tool("用法：--thumb <归档> <条目> <输出 PNG>") }
             let side = try number(args.options["--size"], defaultValue: 560, range: 1...4096, option: "--size")
             try thumbnail(url, entry: rest[0], output: URL(fileURLWithPath: rest[1]), password: password,
-                          side: CGFloat(side), stdout: stdout)
+                          side: CGFloat(side), jobID: jobID, stdout: stdout)
         case "--extract":
             guard let output = args.options["-o"] else { throw ArchiveError.tool("--extract 需要 -o <目标目录>") }
             for entry in rest { try ArchivePathGuard.validateRelative(entry) }
@@ -165,7 +203,7 @@ enum CLI {
             let plan = PlannedExtraction(archive: url, destination: destination,
                                          onConflict: args.overwrite ? .overwrite : .skip)
             let result = try FinderJobRunner.extract(plan, password: password, intoNewFolder: false,
-                                                     jobID: nil, onProgress: nil, entries: rest, createDestination: true)
+                                                     jobID: jobID, onProgress: nil, entries: rest, createDestination: true)
             stdout("ok \(destination.path)\t跳过 \(result.skipped) 项")
         case "--create":
             guard !rest.isEmpty else { throw ArchiveError.tool("--create 需要至少一个源文件") }
@@ -205,16 +243,15 @@ enum CLI {
     }
 
     private static func thumbnail(_ archive: URL, entry: String, output: URL, password: String?, side: CGFloat,
-                                  stdout: (String) -> Void) throws {
+                                  jobID: UUID, stdout: (String) -> Void) throws {
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("rrzip-thumb-\(UUID().uuidString)", isDirectory: true)
-        let file = staging.appendingPathComponent(entry)
         try ArchivePathGuard.validateRelative(entry)
-        try ArchivePathGuard.validateContained(file, within: staging)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
-        try ArchiveService.extract(archive, entries: [entry], to: staging, password: password, validateSelection: true)
-        try ArchivePathGuard.validateContained(file.resolvingSymlinksInPath(), within: staging.resolvingSymlinksInPath())
+        // 只接受已校验的常规文件：软链、目录与特殊文件一律拒绝。
+        let file = try ContainerOperations.extractSingleFile(archive, entry: entry, to: staging,
+                                                             password: password, jobID: jobID)
         guard let image = ThumbnailStore.renderForTool(url: file, ext: file.pathExtension.lowercased(), maxPixel: side) else {
             throw ArchiveError.tool("渲染失败 \(entry)")
         }

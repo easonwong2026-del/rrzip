@@ -66,7 +66,7 @@ extension ArchiveModel {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     if frame.detection?.format.id == "dmg" {
-                        try DMGSession.verify(frame.archive, password: password, jobID: jobID)
+                        try ContainerOperations.verify(frame.archive, password: password, jobID: jobID)
                     } else {
                         try ArchiveService.verify(frame.archive, password: password, jobID: jobID)
                     }

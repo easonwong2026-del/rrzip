@@ -264,8 +264,7 @@ private func testDMGBackendMounts() {
             expect(unmountedButAttached == preferDiskutil, "diskutil unmountDisk 只卸载文件系统")
             DMGSession.detach(mounted, using: trace)
             let expected = preferDiskutil ? [[diskutil, "image", "info"], [diskutil, "image", "attach"], [diskutil, "eject"]]
-                : [[hdiutil, "isencrypted"], [hdiutil, "imageinfo"], [hdiutil, "attach"], [hdiutil, "info"],
-                   [hdiutil, "detach"]]
+                : [[hdiutil, "isencrypted"], [hdiutil, "imageinfo"], [hdiutil, "attach"], [hdiutil, "detach"]]
             expect(commands.count == expected.count && zip(commands, expected).allSatisfy { $0.starts(with: $1) },
                    preferDiskutil ? "现代 APFS 流程调用 diskutil 探测、挂载及弹出" : "关闭能力开关后完整走旧后端",
                    "\(commands)")
@@ -805,9 +804,13 @@ private func testDMGHiddenEntriesAndKinds() {
         expect(link?.helpText == "Applications → /Applications", "符号链接悬停提示显示目标")
         expect(link.map { $0.accessibilityDescription.contains("/Applications") } == true,
                "符号链接可访问性描述包含目标而不是大小")
-        expect(entries.allSatisfy { entry in
-            !entry.path.split(separator: "/").contains { $0.hasPrefix(".") }
-        }, "隐藏项及其子文件都不进入列表", "\(entries.map(\.path))")
+        expect(!entries.contains { $0.path == ".DS_Store" || $0.path.hasSuffix("/.DS_Store") },
+               "任意层的 .DS_Store 都不进入数据列表", "\(entries.map(\.path))")
+        expect(!entries.contains { $0.path == ".VolumeIcon.icns" }, "卷根系统元数据不进入数据列表")
+        // PR 1 起数据层保留用户可见的隐藏目录（视图层默认隐藏留待 PR 2）。
+        expect(entries.contains { $0.path == ".background/background.png" }
+               && entries.contains { $0.path == ".bg/bg.png" },
+               "数据层保留 .background 与 .bg，解压不丢用户文件", "\(entries.map(\.path))")
         expect(entries.contains { $0.path == "说明.txt" }, "普通文件仍可见")
     }
 }
@@ -908,8 +911,8 @@ private func testDMGContentPlans() {
             expect(false, "真实多应用 DMG 分类")
         }
         let multipleEntries = try DMGSession.listEntries(in: multipleImage.mountPoint)
-        expect(!multipleEntries.contains { $0.path.hasPrefix(".background") },
-               "真实镜像列表默认隐藏 .background", "\(multipleEntries.map(\.path))")
+        expect(multipleEntries.contains { $0.path == ".background/background.png" },
+               "真实镜像数据层保留 .background（视图层隐藏留待 PR 2）", "\(multipleEntries.map(\.path))")
 
         let plain = try fixture.directory("plain")
         try Data().write(to: plain.appendingPathComponent("Data.txt"))
@@ -945,9 +948,9 @@ private func testDMGRelativePathsAndSize() {
         let alias = fixture.root.appendingPathComponent("alias")
         try fixture.fm.createSymbolicLink(atPath: alias.path, withDestinationPath: root.path)
         let entries = try DMGSession.listEntries(in: URL(fileURLWithPath: alias.path + "/./", isDirectory: true))
-        let paths = ["目录/", unicodeName, "链接"].sorted()
+        let paths = ["目录/", "目录/.Trashes/", "目录/.Trashes/内容.txt", unicodeName, "链接"].sorted()
         expect(entries.map { Data($0.path.utf8) } == paths.map { Data($0.utf8) },
-               "规范化卷路径后逐字节保留相对路径、跳过隐藏目录并过滤 .DS_Store",
+               "规范化卷路径后逐字节保留相对路径、保留用户隐藏目录并过滤 .DS_Store",
                "\(entries.map(\.path))")
         expect(entries.first { $0.path == "链接" }?.symlinkTarget == "目录/.Trashes", "目录软链保留原目标")
         let size = try DMGSession.directorySize(at: root)

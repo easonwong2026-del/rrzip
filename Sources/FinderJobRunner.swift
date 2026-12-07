@@ -148,12 +148,12 @@ enum FinderJobRunner {
 
     static func extract(_ plan: PlannedExtraction, password: String?) throws -> Int {
         let existed = FileManager.default.fileExists(atPath: plan.destination.path)
-        let entries = try ArchiveService.list(plan.archive, password: password)
+        let entries = try ContainerOperations.list(plan.archive, password: password)
         let clashes = (existed && plan.onConflict == .skip)
             ? conflictCount(entries: entries, destination: plan.destination) : 0
         do {
-            try ArchiveService.extract(plan.archive, entries: [], to: plan.destination,
-                                       password: password, onConflict: plan.onConflict)
+            try ContainerOperations.extract(plan.archive, entries: [], to: plan.destination,
+                                            password: password, onConflict: plan.onConflict)
             return clashes
         } catch {
             removeIfNewlyCreated(plan.destination, existedBefore: existed)
@@ -182,9 +182,9 @@ enum FinderJobRunner {
         let staged = parent.appendingPathComponent(".rrzip-\(UUID().uuidString)", isDirectory: true)
         guard mkdir(staged.path, intoNewFolder ? 0o777 : 0o700) == 0 else { throw fileError(errno) }
         defer { removeExtractionStage(staged) }
-        try ArchiveService.extract(plan.archive, entries: entries, to: staged, password: password,
-                                   onConflict: .overwrite, jobID: jobID, onProgress: onProgress,
-                                   validateSelection: true)
+        try ContainerOperations.extract(plan.archive, entries: entries, to: staged, password: password,
+                                        onConflict: .overwrite, jobID: jobID, onProgress: onProgress,
+                                        validateSelection: true)
         try TaskRegistry.checkCancellation(jobID)
 
         if intoNewFolder {

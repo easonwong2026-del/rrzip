@@ -361,6 +361,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.sessions.cancelFinderTask = { AppDelegate.finderTaskWorker.cancelCurrent() }
         TerminationCoordinator.shared.host = Self.sessions
         Self.finderTaskWorker.start()
+        // 崩溃残留的私有挂载在后台自愈，不阻塞首帧。
+        DispatchQueue.global(qos: .utility).async {
+            DMGMountCoordinator.shared.cleanupOrphanedMounts()
+        }
         DispatchQueue.main.async { Self.installOpenDocumentHandler() }
     }
 
@@ -372,8 +376,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.askTerminationChoice() ?? .keepUsing
         }
         coordinator.onTerminate = {
-            // 走 reply 而不是 exit(0)：让 AppKit 正常走完终止流程
-            NSApp.reply(toApplicationShouldTerminate: true)
+            // 退出排空接入异步终止阶段：先封禁新 acquire/read，锁外卸载完毕再 reply。
+            DMGMountCoordinator.shared.beginShutdown()
+            Task.detached {
+                DMGMountCoordinator.shared.drainForTermination()
+                await MainActor.run {
+                    // 走 reply 而不是 exit(0)：让 AppKit 正常走完终止流程
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+            }
         }
         coordinator.onAbort = {
             NSApp.reply(toApplicationShouldTerminate: false)
@@ -425,12 +436,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard TerminationCoordinator.shared.requestTermination() == .terminateNow else { return .terminateLater }
         FormalWriteLedger.shared.setGate(.terminating)
+        // 没有队列任务，但可能还有私有挂载：进入有限的异步挂载收尾。
+        // 主线程绝不阻塞等待 hdiutil / diskutil。
+        if DMGMountCoordinator.shared.hasActiveMounts {
+            DMGMountCoordinator.shared.beginShutdown()
+            Task.detached {
+                DMGMountCoordinator.shared.drainForTermination()
+                await MainActor.run { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+            return .terminateLater
+        }
         return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         Self.finderTaskWorker.stopWatching()
-        DMGSession.detachAll()
+        // 只封禁新准入；卸载交给退出排空与下次启动的自愈，主线程不等子进程。
+        DMGMountCoordinator.shared.beginShutdown()
     }
 
     /// 激活时补扫队列，也取旧版扩展可能留下的通知。
@@ -492,20 +514,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 后者的默认策略是覆盖，服务入口没有确认界面，不能替用户覆盖同名文件。
     @objc func extractHereWithRrzip(_ pboard: NSPasteboard, userData: String,
                                     error: AutoreleasingUnsafeMutablePointer<NSString>) {
-        let urls = readURLs(from: pboard).filter { ArchiveService.canOpen($0) }
+        let urls = readURLs(from: pboard).filter { ContainerGate.canOpen($0) }
         guard !urls.isEmpty else { return }
         let task = FinderService.extract(urls)
         Task { @MainActor in
             let outcome = await task.value
             // 退出流程已接管：这次请求根本没执行，不弹窗、不报错
             guard !outcome.rejected else { return }
-            let failed = outcome.failed
-            if failed.isEmpty {
+            let failures = outcome.failures
+            if failures.isEmpty {
                 FinderReveal.reveal(urls.map { $0.deletingLastPathComponent() })
             } else {
                 let alert = NSAlert()
-                alert.messageText = "有 \(failed.count) 个包没能解压"
-                alert.informativeText = failed.joined(separator: "\n")
+                alert.messageText = "有 \(failures.count) 个包没能解压"
+                alert.informativeText = failures.map { "\($0.name)：\($0.reason)" }.joined(separator: "\n")
                     + "\n\n加密包需要密码，请用 rrzip 打开后解压。"
                 alert.runModal()
             }

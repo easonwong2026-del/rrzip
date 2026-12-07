@@ -37,6 +37,9 @@ let groups: [(name: String, run: () -> Void)] = [
     ("DropRouter", runDropRouterTests),
     ("DMGInstallFlow", runDMGInstallFlowTests),
     ("DMGInstaller", runDMGInstallerTests),
+    ("DMGMountCoordinator", runDMGMountCoordinatorTests),
+    ("ContainerSession", runContainerSessionTests),
+    ("AppBundleAudit", runAppBundleAuditTests),
 ]
 
 func usageError(_ message: String) -> Never {
