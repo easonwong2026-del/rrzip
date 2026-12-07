@@ -6,9 +6,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   build-test:
@@ -18,24 +21,114 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: 定位 PR 的变更范围
+        if: github.event_name == 'pull_request'
+        id: pr-diff
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base=$(git merge-base --all "$PR_BASE" "$PR_HEAD")
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::无法确定唯一的 PR 合并基点'
+            exit 1
+          fi
+          git switch --detach "$PR_HEAD"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      # v3 的无 token 分支用 Git 比较显式 base 和 HEAD，包含重命名两端且没有 API 文件数上限。
+      - name: 判断 PR 是否只改文档
+        if: github.event_name == 'pull_request'
+        id: paths
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          token: ''
+          base: ${{ steps.pr-diff.outputs.base }}
+          predicate-quantifier: every
+          filters: |
+            changed:
+              - '**'
+            non_docs:
+              - '!Docs/**/*'
+              - '!README.md'
+              - '!RELEASE_NOTES.md'
+              - '!AGENTS.md'
+              - '!DESIGN.md'
+
+      - name: 恢复 PR 合并提交并确定门禁范围
+        if: github.event_name == 'pull_request'
+        env:
+          CHANGED: ${{ steps.paths.outputs.changed }}
+          NON_DOCS: ${{ steps.paths.outputs.non_docs }}
+        run: |
+          git switch --detach "$GITHUB_SHA"
+          if [[ "$CHANGED" == true && "$NON_DOCS" == false ]]; then
+            echo 'CI_DOCS_ONLY=true' >> "$GITHUB_ENV"
+            echo 'PR 只改文档，跳过 Swift 与 DMG 门禁。'
+          fi
 
       - name: 工具链信息
+        if: env.CI_DOCS_ONLY != 'true'
         run: |
           swift --version
           /usr/bin/tar --version
           sw_vers
 
+      - name: 检查视图接线与严格并发
+        if: env.CI_DOCS_ONLY != 'true'
+        run: ./scripts/check-targets.sh
+
+      - name: 读取 7-Zip 版本和预期摘要
+        if: env.CI_DOCS_ONLY != 'true'
+        id: sevenzip
+        run: |
+          version=$(sed -n 's/^VERSION="\([0-9.]*\)"$/\1/p' scripts/fetch-7zz.sh)
+          sha256=$(sed -n 's/^EXPECTED_BIN_SHA256="${SEVENZIP_BIN_SHA256:-\([0-9a-f]*\)}"$/\1/p' scripts/fetch-7zz.sh)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+$ || ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::无法从 scripts/fetch-7zz.sh 读取 7-Zip 版本和 SHA256'
+            exit 1
+          fi
+          printf 'version=%s\nsha256=%s\n' "$version" "$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 7-Zip 引擎缓存
+        if: env.CI_DOCS_ONLY != 'true'
+        id: sevenzip-cache
+        uses: actions/cache@v4
+        with:
+          path: Assets/7zz
+          key: 7zz-${{ runner.os }}-${{ runner.arch }}-${{ steps.sevenzip.outputs.version }}-${{ steps.sevenzip.outputs.sha256 }}
+
       - name: 下载 7-Zip 引擎
-        run: ./scripts/fetch-7zz.sh
+        if: env.CI_DOCS_ONLY != 'true' && steps.sevenzip-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -f Assets/7zz
+          ./scripts/fetch-7zz.sh
+
+      - name: 校验 7-Zip 引擎
+        if: env.CI_DOCS_ONLY != 'true'
+        env:
+          EXPECTED_SHA256: ${{ steps.sevenzip.outputs.sha256 }}
+        run: |
+          if [[ ! -f Assets/7zz || -L Assets/7zz ]]; then
+            echo '::error::Assets/7zz 缺失或不是普通文件'
+            exit 1
+          fi
+          if ! printf '%s  Assets/7zz\n' "$EXPECTED_SHA256" | shasum -a 256 -c -; then
+            echo "::error::Assets/7zz 的 SHA256 校验失败（预期 ${EXPECTED_SHA256}）"
+            exit 1
+          fi
+          chmod +x Assets/7zz
 
       - name: 单元测试与断言基线
+        if: env.CI_DOCS_ONLY != 'true'
         run: ./scripts/check-tests.sh
 
-      - name: 检查视图接线与严格并发
-        run: ./scripts/check-targets.sh 2>&1 | tee /tmp/check.log
-        shell: bash
-
       - name: 构建 app
+        if: env.CI_DOCS_ONLY != 'true'
         run: |
           ./build.sh > /tmp/build.log 2>&1 || {
             echo "::error::build.sh 失败，以下为最后 25 行"
@@ -47,25 +140,11 @@ jobs:
           tail -5 /tmp/build.log
 
       - name: 校验产物与当前版本发布说明
+        if: env.CI_DOCS_ONLY != 'true'
         run: ./scripts/verify-bundle.sh
 
-      # 失败日志只看得到「exit code 1」，靠这个把尾部贴到 PR 上
-      - name: 失败时贴日志
-        if: failure() && github.event.pull_request.number
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for f in /tmp/test.log /tmp/check.log /tmp/build.log; do
-            [ -f "$f" ] || continue
-            {
-              echo '```'
-              tail -60 "$f"
-              echo '```'
-            } > /tmp/ci-body.md
-            gh pr comment "${{ github.event.pull_request.number }}" --body-file /tmp/ci-body.md || true
-          done
-
       - name: 上传 app
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: rrzip-app
@@ -74,6 +153,7 @@ jobs:
 
       # PR 页面上直接能下 dmg，省得本地再打一次
       - name: 上传 dmg
+        if: env.CI_DOCS_ONLY != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rrzip-dmg
