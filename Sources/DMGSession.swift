@@ -51,7 +51,34 @@ struct DMGImageInfo: Equatable, Sendable {
 struct MountedDMG: Equatable, Hashable, Sendable {
     let source: URL
     let deviceNode: String
-    let mountPoint: URL
+    /// 映像可能带有多个可浏览卷；第一个是默认浏览目标。
+    let mountPoints: [URL]
+
+    var mountPoint: URL { mountPoints[0] }
+
+    init(source: URL, deviceNode: String, mountPoints: [URL]) {
+        precondition(!mountPoints.isEmpty, "挂载卷列表不能为空")
+        self.source = source
+        self.deviceNode = deviceNode
+        self.mountPoints = mountPoints
+    }
+
+    /// 把指定卷提到首位。设备与来源不变，注册表仍按同一个挂载对象登记与卸载。
+    func mounting(_ point: URL) -> MountedDMG {
+        guard mountPoints.first != point, mountPoints.contains(point) else { return self }
+        return MountedDMG(source: source, deviceNode: deviceNode,
+                          mountPoints: [point] + mountPoints.filter { $0 != point })
+    }
+
+    // 同一设备的所有卷属于同一次挂载：卷顺序变化不应让注册表找不到登记。
+    static func == (lhs: MountedDMG, rhs: MountedDMG) -> Bool {
+        lhs.deviceNode == rhs.deviceNode && lhs.source.standardizedFileURL == rhs.source.standardizedFileURL
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(deviceNode)
+        hasher.combine(source.standardizedFileURL)
+    }
 
     static func parseAttachOutput(_ data: Data, source: URL) throws -> MountedDMG {
         guard let entities = DMGSession.plist(data)?["system-entities"] as? [[String: Any]] else {
@@ -68,20 +95,26 @@ struct MountedDMG: Equatable, Hashable, Sendable {
     }
 
     fileprivate static func parseEntities(_ entities: [[String: Any]], source: URL) throws -> MountedDMG {
+        var mountPoints: [URL] = []
+        var firstDevice: String?
         for entity in entities {
             guard let path = entity["mount-point"] as? String, path.hasPrefix("/"),
                   let device = deviceNode(in: entity) else {
                 continue
             }
-            // APFS 的挂载分区常在另一个合成磁盘上，卸载时仍需使用映像的物理设备。
-            let partitionMaps = ["GUID_partition_scheme", "Apple_partition_scheme", "FDisk_partition_scheme"]
-            let wholeDisks = entities.filter { deviceNode(in: $0, whole: true) != nil }
-            let root = wholeDisks.first { partitionMaps.contains($0["content-hint"] as? String ?? "") }
-                ?? wholeDisks.first
-            return MountedDMG(source: source, deviceNode: root.flatMap { deviceNode(in: $0) } ?? device,
-                              mountPoint: URL(fileURLWithPath: path, isDirectory: true))
+            mountPoints.append(URL(fileURLWithPath: path, isDirectory: true))
+            if firstDevice == nil { firstDevice = device }
         }
-        throw DMGError.mountFailed("映像没有可浏览的挂载卷")
+        guard !mountPoints.isEmpty, let fallbackDevice = firstDevice else {
+            throw DMGError.mountFailed("映像没有可浏览的挂载卷")
+        }
+        // APFS 的挂载分区常在另一个合成磁盘上，卸载时仍需使用映像的物理设备。
+        let partitionMaps = ["GUID_partition_scheme", "Apple_partition_scheme", "FDisk_partition_scheme"]
+        let wholeDisks = entities.filter { deviceNode(in: $0, whole: true) != nil }
+        let root = wholeDisks.first { partitionMaps.contains($0["content-hint"] as? String ?? "") }
+            ?? wholeDisks.first
+        return MountedDMG(source: source, deviceNode: root.flatMap { deviceNode(in: $0) } ?? fallbackDevice,
+                          mountPoints: mountPoints)
     }
 }
 
@@ -297,8 +330,8 @@ enum DMGSession {
             let result = try command(point)
             guard result.status == 0 else { throw DMGError.mountFailed(result.message) }
             mounted = try MountedDMG.parseAttachOutput(result.stdout, source: source)
-            // 某些系统会返回用户已打开的卷。只管理本次私有目录内的挂载。
-            guard ownsMountPoint(mounted.mountPoint, in: root),
+            // 某些系统会返回用户已打开的卷。只管理本次私有目录内的挂载（多分区时每个卷都要在）。
+            guard mounted.mountPoints.allSatisfy({ ownsMountPoint($0, in: root) }),
                   backend == .hdiutil || canonicalMountPath(mounted.mountPoint).path == point.path else {
                 throw DMGError.mountFailed("映像已在其他位置挂载")
             }
@@ -461,8 +494,6 @@ enum DMGSession {
                                                          }) else {
             throw DMGError.mountFailed("无法读取挂载卷")
         }
-        let volumeMetadata: Set = [".Trashes", ".fseventsd", ".Spotlight-V100", ".DocumentRevisions-V100",
-                                    ".TemporaryItems", ".VolumeIcon.icns"]
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
@@ -471,7 +502,10 @@ enum DMGSession {
             try checkReadCancellation(jobID)
             let name = file.lastPathComponent
             let values = try file.resourceValues(forKeys: keys)
-            if name == ".DS_Store" || (files.level == 1 && volumeMetadata.contains(name)) {
+            // 与访达默认视图一致：所有以 . 开头的隐藏项都不进列表。
+            // DMG 的 .background / .bg / .VolumeIcon.icns 和系统卷元数据都靠这条规则过滤，
+            // 隐藏目录要直接跳过枚举，避免子文件泄漏出来。
+            if name.hasPrefix(".") {
                 if values.isDirectory == true { files.skipDescendants() }
                 continue
             }

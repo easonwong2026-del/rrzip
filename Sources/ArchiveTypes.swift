@@ -87,7 +87,14 @@ struct ArchiveEntry: Identifiable, Hashable {
 
     var isDirectory: Bool { mode.utf8.first == 0x64 || path.utf8.last == 0x2F }
     var isSymlink: Bool { mode.utf8.first == 0x6C || symlinkTarget != nil }
+    var isAppBundle: Bool { isDirectory && !isSymlink && ext == "app" }
     var isArchive: Bool { ArchiveKind.isArchive(ext: ext) }
+
+    /// 行悬停提示：符号链接带上目标，避免只看到 `13 B` 的文档名。
+    var helpText: String {
+        guard let symlinkTarget else { return path }
+        return "\(path) → \(symlinkTarget)"
+    }
 
     private static func lowercasedASCIIFast(
         _ source: String, from start: String.UTF8View.Index, to end: String.UTF8View.Index

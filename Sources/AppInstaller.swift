@@ -93,10 +93,33 @@ enum AppInstaller {
     }
 
     static func inspectMountedDMG(at mountPoint: URL, entries: [ArchiveEntry]? = nil) -> DMGContentPlan {
-        let items = (try? fm.contentsOfDirectory(at: mountPoint, includingPropertiesForKeys: [.isSymbolicLinkKey],
-                                                 options: [.skipsHiddenFiles])) ?? []
-        let visible = items.filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        if let plan = contentPlan(at: mountPoint, entries: entries) { return plan }
+        // 部分打包器会在卷根再套一层普通目录。只有恰好一个可见子目录时才向下探测一层，
+        // 多个同级目录无法判断哪个是安装载荷，继续按普通文件浏览。
+        let visible = visibleChildren(at: mountPoint)
+        let directories = visible.filter(isPlainDirectory)
+        if directories.count == 1, let wrapper = directories.first,
+           let plan = contentPlan(at: wrapper, entries: nil) {
+            return plan
+        }
+        return .plainFiles
+    }
+
+    /// 多分区映像：首卷没有安装内容时依次检查其余卷。
+    /// 返回的挂载对象把选中的卷提到首位，浏览、解压与安装卡片因此共用同一个 `mountPoint`。
+    static func inspectMountedDMG(in mounted: MountedDMG,
+                                  entries: [ArchiveEntry]? = nil) -> (mounted: MountedDMG, plan: DMGContentPlan) {
+        let plan = inspectMountedDMG(at: mounted.mountPoint, entries: entries)
+        guard plan == .plainFiles else { return (mounted, plan) }
+        for point in mounted.mountPoints.dropFirst() {
+            let candidate = inspectMountedDMG(at: point, entries: nil)
+            if candidate != .plainFiles { return (mounted.mounting(point), candidate) }
+        }
+        return (mounted, plan)
+    }
+
+    private static func contentPlan(at directory: URL, entries: [ArchiveEntry]?) -> DMGContentPlan? {
+        let visible = visibleChildren(at: directory)
         let packages = visible.filter { ["pkg", "mpkg"].contains($0.pathExtension.lowercased()) }
         if !packages.isEmpty { return .installerPackages(packages) }
 
@@ -106,7 +129,10 @@ enum AppInstaller {
             let prior = sizes[name, default: 0]
             sizes[name] = prior + min(max(0, entry.size), Int64.max - prior)
         }
-        let apps = visible.compactMap { appBundle(at: $0, size: sizes[Substring($0.lastPathComponent)]) }
+        let apps = visible.compactMap { item -> AppBundleCandidate? in
+            guard isPlainDirectory(item) else { return nil }
+            return appBundle(at: item, size: sizes[Substring(item.lastPathComponent)])
+        }
         let mainApps = apps.filter { app in
             !["uninstall", "helper", "updater"].contains { app.name.localizedCaseInsensitiveContains($0) }
         }
@@ -114,7 +140,19 @@ enum AppInstaller {
         if let first = candidates.first {
             return candidates.count == 1 ? .singleApp(first) : .multipleApps(candidates)
         }
-        return .plainFiles
+        return nil
+    }
+
+    private static func visibleChildren(at directory: URL) -> [URL] {
+        let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey],
+                                                 options: [.skipsHiddenFiles])) ?? []
+        return items.filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    private static func isPlainDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink != true
     }
 
     static func inspectZipEntries(_ entries: [ArchiveEntry]) -> ZipAppCandidate? {
@@ -300,25 +338,118 @@ enum AppInstaller {
                               onLockWait: onLockWait)
     }
 
+    private struct BundleLayout {
+        let root: URL
+        /// 标准布局是外层 `.app`；WrappedBundle 是内层 `.app`。
+        let bundleRoot: URL
+        let info: [String: Any]
+        let isWrapped: Bool
+    }
+
     private static func appBundle(at url: URL, size: Int64? = nil) -> AppBundleCandidate? {
         let root = url.standardizedFileURL
         guard root.pathExtension.lowercased() == "app",
               (try? fm.attributesOfItem(atPath: root.path)[.type]) as? FileAttributeType == .typeDirectory,
-              let info = bundleInfo(at: root),
-              info["CFBundlePackageType"] == nil || info["CFBundlePackageType"] as? String == "APPL"
-                || info["CFBundlePackageType"] as? String == "",
-              let executable = value("CFBundleExecutable", in: info), isPathComponent(executable) else { return nil }
-        let program = root.appendingPathComponent("Contents/MacOS").appendingPathComponent(executable)
-            .resolvingSymlinksInPath()
-        guard (try? ArchivePathGuard.validateContained(program, within: root.resolvingSymlinksInPath())) != nil,
-              (try? program.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-              fm.isExecutableFile(atPath: program.path) else { return nil }
+              let layout = bundleLayout(at: root),
+              allowsApplicationPackageType(layout.info["CFBundlePackageType"]),
+              executableURL(for: layout) != nil else { return nil }
         let name = root.lastPathComponent
         return AppBundleCandidate(id: root.path, name: name,
-                                  displayName: localizedDisplayName(at: root, info: info),
-                                  bundleIdentifier: value("CFBundleIdentifier", in: info),
-                                  shortVersion: value("CFBundleShortVersionString", in: info),
-                                  bundleVersion: value("CFBundleVersion", in: info), sourceURL: root, size: size)
+                                  displayName: localizedDisplayName(at: layout.isWrapped ? layout.bundleRoot : root,
+                                                                    info: layout.info),
+                                  bundleIdentifier: value("CFBundleIdentifier", in: layout.info),
+                                  shortVersion: value("CFBundleShortVersionString", in: layout.info),
+                                  bundleVersion: value("CFBundleVersion", in: layout.info), sourceURL: root, size: size)
+    }
+
+    /// 只接受 macOS 明确当作应用的包类型。第三方打包器会写 `????`，
+    /// 而 `BNDL` / `FMWK` / `XPC!` 等是明确不是应用的包，不能放行。
+    private static func allowsApplicationPackageType(_ value: Any?) -> Bool {
+        guard let value else { return true }
+        guard let type = value as? String else { return false }
+        return type.isEmpty || type == "APPL" || type == "????"
+    }
+
+    private static func bundleLayout(at root: URL) -> BundleLayout? {
+        let resolvedRoot = root.resolvingSymlinksInPath()
+        if let info = readPlist(at: root.appendingPathComponent("Contents/Info.plist"), within: resolvedRoot) {
+            return BundleLayout(root: root, bundleRoot: root, info: info, isWrapped: false)
+        }
+        // Apple Silicon 上的 iOS/iPadOS 应用没有 Contents 目录，真正的包在 Wrapper/ 里。
+        guard let inner = wrappedBundle(at: root) else { return nil }
+        let info = readPlist(at: inner.appendingPathComponent("Contents/Info.plist"), within: resolvedRoot)
+            ?? readPlist(at: inner.appendingPathComponent("Info.plist"), within: resolvedRoot)
+        guard let info else { return nil }
+        return BundleLayout(root: root, bundleRoot: inner, info: info, isWrapped: true)
+    }
+
+    private static func wrappedBundle(at root: URL) -> URL? {
+        let outer = root.resolvingSymlinksInPath()
+        if let wrapped = containedDirectory(root.appendingPathComponent("WrappedBundle"), within: outer) {
+            return wrapped
+        }
+        guard let wrapper = containedDirectory(root.appendingPathComponent("Wrapper"), within: outer) else { return nil }
+        let items = (try? fm.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: [.isDirectoryKey],
+                                                 options: [.skipsHiddenFiles])) ?? []
+        let apps = items.filter { $0.pathExtension.lowercased() == "app" }
+            .filter { containedDirectory($0, within: outer) != nil }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        // 与外层同名的内层包优先，避免包装里同时带辅助应用时挑错。
+        let stem = root.deletingPathExtension().lastPathComponent
+        return apps.first { $0.deletingPathExtension().lastPathComponent == stem } ?? apps.first
+    }
+
+    /// 解析软链后必须仍在外层 `.app` 内部，并确实是目录。
+    private static func containedDirectory(_ url: URL, within root: URL) -> URL? {
+        let resolved = url.resolvingSymlinksInPath()
+        guard (try? ArchivePathGuard.validateContained(resolved, within: root)) != nil,
+              (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+        return resolved
+    }
+
+    private static func executableURL(for layout: BundleLayout) -> URL? {
+        let names: [String]
+        if let raw = layout.info["CFBundleExecutable"] {
+            // 声明了就必须合法。非法值直接拒绝，不能靠名字回退绕过校验。
+            guard let declared = raw as? String else { return nil }
+            if declared.isEmpty {
+                names = fallbackExecutableNames(for: layout)
+            } else {
+                guard isPathComponent(declared) else { return nil }
+                names = [declared]
+            }
+        } else {
+            names = fallbackExecutableNames(for: layout)
+        }
+        guard !names.isEmpty else { return nil }
+
+        let root = layout.root.resolvingSymlinksInPath()
+        // iOS/iPadOS 包的可执行文件直接位于内层 `.app/<name>`。
+        let directories: [URL] = layout.isWrapped
+            ? [layout.bundleRoot, layout.bundleRoot.appendingPathComponent("Contents/MacOS", isDirectory: true)]
+            : [layout.root.appendingPathComponent("Contents/MacOS", isDirectory: true)]
+        for name in names {
+            for directory in directories {
+                let program = directory.appendingPathComponent(name).resolvingSymlinksInPath()
+                guard (try? ArchivePathGuard.validateContained(program, within: root)) != nil,
+                      (try? program.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      fm.isExecutableFile(atPath: program.path) else { continue }
+                return program
+            }
+        }
+        return nil
+    }
+
+    /// 缺少 `CFBundleExecutable` 时按 CoreFoundation 约定回退：包名去掉 `.app`，再试 `CFBundleName`。
+    private static func fallbackExecutableNames(for layout: BundleLayout) -> [String] {
+        var names: [String] = []
+        let stem = layout.bundleRoot.deletingPathExtension().lastPathComponent
+        if isPathComponent(stem) { names.append(stem) }
+        if let bundleName = value("CFBundleName", in: layout.info), isPathComponent(bundleName),
+           !names.contains(bundleName) {
+            names.append(bundleName)
+        }
+        return names
     }
 
     static func localizedDisplayName(at root: URL, info: [String: Any]? = nil,
@@ -354,7 +485,7 @@ enum AppInstaller {
     }
 
     private static func bundleInfo(at root: URL) -> [String: Any]? {
-        readPlist(at: root.appendingPathComponent("Contents/Info.plist"), within: root.resolvingSymlinksInPath())
+        bundleLayout(at: root)?.info
     }
 
     private static func containedURL(_ url: URL, within root: URL) -> URL? {

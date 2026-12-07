@@ -35,8 +35,9 @@ extension DMGSession {
     static func selectEntries(_ entries: [ArchiveEntry], matching paths: [String]) -> [ArchiveEntry] {
         if paths.isEmpty {
             return entries.filter { entry in
-                // The conventional drag-to-install shortcut points outside the volume.
-                entry.path != "Applications" || entry.symlinkTarget != "/Applications"
+                // 卷根顶层指向 /Applications 的拖放快捷方式（名字可能是 Applications、
+                // 应用程序或空格）在全部解压时一律跳过。显式单选仍交给路径守卫拦截。
+                !(entry.isSymlink && entry.symlinkTarget == "/Applications" && isVolumeRootItem(entry.path))
             }
         }
         var nodes: [SelectionTrieNode] = [SelectionTrieNode()]
@@ -128,6 +129,11 @@ extension DMGSession {
                 }
             }()
         }
+    }
+
+    private static func isVolumeRootItem(_ path: String) -> Bool {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        return !trimmed.isEmpty && !trimmed.contains("/")
     }
 
     static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,

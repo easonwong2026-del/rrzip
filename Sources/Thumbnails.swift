@@ -295,6 +295,23 @@ struct EntryThumbnail: View {
     /// 大图标要更清晰，按显示尺寸给 2 倍像素
     private var pixel: CGFloat { max(160, side * 2) }
 
+    /// 已挂载 DMG 里的 `.app` 可以直接从卷上取系统认定的真实图标。
+    /// 其他归档里的应用包没有可读取的包路径，退回 `.appBundle` 专属徽标。
+    @State private var appIcon: NSImage?
+
+    @MainActor
+    private var mountedAppURL: URL? {
+        guard entry.isAppBundle, let volume = model.installation?.volume, volume.isAvailable else { return nil }
+        return try? DMGSession.entryURL(entry.path, in: volume.mounted)
+    }
+
+    /// 图标读取不放在 body 里：先画徽标，等这一行首次渲染完再从缓存/系统补上真实图标。
+    @MainActor
+    private func loadAppIconIfNeeded() {
+        guard appIcon == nil, let url = mountedAppURL else { return }
+        appIcon = AppBundleIconCache.shared.icon(for: url)
+    }
+
     var body: some View {
         let key = store.cacheKey(for: entry, model: model, maxPixel: pixel)
         let request = "\(key)|\(store.version)"
@@ -311,6 +328,12 @@ struct EntryThumbnail: View {
                         RoundedRectangle(cornerRadius: corner)
                             .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
                     )
+            } else if let icon = appIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: side, height: side)
+                    .accessibilityHidden(true)
             } else {
                 KindBadge(kind: FileKind(entry), side: side, corner: corner)
             }
@@ -322,7 +345,25 @@ struct EntryThumbnail: View {
             }
             guard !Task.isCancelled else { return }
             readyRequest = request
+            loadAppIconIfNeeded()
         }
     }
 
+}
+
+/// 列表里 `.app` 的真实图标来自系统，按包路径缓存在主线程复用。
+/// 只服务已挂载 DMG 的浏览态；归档内的应用包拿不到可读取的包路径。
+@MainActor
+private final class AppBundleIconCache {
+    static let shared = AppBundleIconCache()
+
+    private let cache = NSCache<NSString, NSImage>()
+
+    func icon(for url: URL) -> NSImage? {
+        let key = url.path as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        cache.setObject(icon, forKey: key)
+        return icon
+    }
 }

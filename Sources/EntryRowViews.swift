@@ -47,7 +47,7 @@ struct EntryRow: View {
                 }
             }
 
-            if entry.isArchive && !entry.isDirectory {
+            if entry.isArchive && !entry.isDirectory && !entry.isSymlink {
                 // 只是一条提示：以前用「嵌套」胶囊，34pt 全是从文件名那里借的
                 Image(systemName: "shippingbox.fill")
                     .font(.system(size: 8.5, weight: .semibold))
@@ -57,7 +57,8 @@ struct EntryRow: View {
 
             Spacer(minLength: Space.m)
 
-            Text(entry.isDirectory ? "—" : entry.displaySize)
+            // 目录和符号链接都没有可比的逻辑大小，显示破折号比 13 B 更诚实。
+            Text(entry.isDirectory || entry.isSymlink ? "—" : entry.displaySize)
                 .font(TypeScale.data())
                 .foregroundStyle(.secondary)
                 .frame(width: Metrics.sizeColumn, alignment: .trailing)
@@ -130,7 +131,7 @@ struct EntryRow: View {
             model.select(entry)
             takeKeyboardFocus(model)
         }
-        .help(entry.path)
+        .help(entry.helpText)
     }
 }
 
@@ -204,7 +205,7 @@ struct ColumnRow: View {
             model.select(entry)
             takeKeyboardFocus(model)
         }
-        .help(entry.path)
+        .help(entry.helpText)
     }
 }
 
@@ -218,6 +219,13 @@ struct IconTile: View {
 
     @State var hovering = false
 
+    private var iconSubtitle: String {
+        if entry.isSymlink { return "链接" }
+        if entry.isAppBundle { return "应用" }
+        if entry.isDirectory { return "文件夹" }
+        return entry.displaySize
+    }
+
     var body: some View {
         VStack(spacing: 5) {
             EntryThumbnail(entry: entry, model: model, side: 64, corner: 10)
@@ -230,7 +238,7 @@ struct IconTile: View {
                 .truncationMode(.middle)
                 .frame(height: 27, alignment: .top)
 
-            Text(entry.isDirectory ? "文件夹" : entry.displaySize)
+            Text(iconSubtitle)
                 .font(.system(size: 9.5).monospacedDigit())
                 .foregroundStyle(.tertiary)
         }
@@ -266,7 +274,7 @@ struct IconTile: View {
             model.select(entry)
             takeKeyboardFocus(model)
         }
-        .help(entry.path)
+        .help(entry.helpText)
     }
 }
 
