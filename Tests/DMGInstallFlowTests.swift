@@ -316,6 +316,15 @@ private func testImagePresentationPlans() {
         expect(alias?.sizeColumnText == "—" && alias?.previewSizeText == "—"
                && alias?.kindDisplayName == "替身" && alias.map { FileKind($0).symbol } == "arrowshape.turn.up.right",
                "真实替身使用链接图标、替身类型和空大小")
+        if let alias, let source = model.makePayloadSource() {
+            var rejected = false
+            model.payloadURL(for: alias, source: source) { url, failure in
+                rejected = url == nil && failure == .extractionFailed
+            }
+            expect(rejected, "Finder 文件承诺不能通过挂载路径导出卷根替身")
+        } else {
+            expect(false, "真实替身提供文件承诺来源")
+        }
         expect(model.entries.contains { $0.path == "Other Alias" && $0.isAlias && $0.linkTarget != "/Applications" },
                "其他目标的真实 Finder 替身也可识别")
         model.searchText = "ci.yml"
@@ -337,6 +346,13 @@ private func testImagePresentationPlans() {
         model.toggleHiddenFiles()
         expect(model.current?.prefix == "repo/" && model.visibleEntries.allSatisfy { !$0.name.hasPrefix(".") },
                "在隐藏目录内关闭显示时回到最近的可见祖先")
+        model.goBack()
+        if let directory = model.visibleEntries.first(where: { $0.path == "repo/" }) {
+            model.activate(directory)
+            expect(model.status == "1 个项目 · repo", "进入目录后的状态栏只统计可见条目", model.status)
+        } else {
+            expect(false, "镜像可导航到 repo 目录")
+        }
         if let frame = model.current {
             let destination = try fixture.directory("extract-all")
             let defaults = UserDefaults.standard
@@ -380,19 +396,43 @@ private func testImagePresentationPlans() {
         let staticAlias = repo.appendingPathComponent("Other Alias")
         try fixture.fm.copyItem(at: plain.appendingPathComponent("Other Alias"), to: staticAlias)
         for format in ["zip", "tar"] {
-            let window = ArchiveModel()
-            defer { window.closeWindow() }
+            guard openInstallArchive(disk, in: model) else { return }
+            model.toggleHiddenFiles()
+            model.toggleHiddenFiles()
             let archive = fixture.root.appendingPathComponent("dotfiles.\(format)")
             try Tar.create(at: archive, from: [repo.appendingPathComponent(".env"), staticAlias], format: format)
-            guard openInstallArchive(archive, in: window) else { return }
-            expect(window.showHiddenFiles && window.displayEntries.contains { $0.path == ".env" },
-                   "\(format) 窗口默认显示用户点文件")
-            expect(window.entries.contains { $0.path == "Other Alias" && $0.kind == .regularFile },
+            guard openInstallArchive(archive, in: model) else { return }
+            expect(model.showHiddenFiles && model.displayEntries.contains { $0.path == ".env" },
+                   "同窗从切换过两次的 DMG 打开 \(format) 后恢复默认显示")
+            expect(model.entries.contains { $0.path == "Other Alias" && $0.kind == .regularFile },
                    "\(format) 静态列表不猜测替身")
-            window.toggleHiddenFiles()
-            expect(!window.showHiddenFiles && !window.displayEntries.contains { $0.path == ".env" },
+            model.toggleHiddenFiles()
+            expect(!model.showHiddenFiles && !model.displayEntries.contains { $0.path == ".env" },
                    "\(format) 窗口也支持切换隐藏")
+            let oldFrameID = model.current?.id
+            model.loadFrame(url: archive, resetTrail: true)
+            expect(waitUntil { !model.isLoading && model.current?.id != oldFrameID }
+                   && !model.showHiddenFiles && !model.displayEntries.contains { $0.path == ".env" },
+                   "原地刷新同一个 \(format) 保留开关")
         }
+
+        guard openInstallArchive(disk, in: model) else { return }
+        model.toggleHiddenFiles()
+        guard openInstallArchive(disk, in: model) else { return }
+        expect(model.showHiddenFiles && model.displayEntries.contains { $0.path == ".hidden.txt" },
+               "同一 DMG 等待旧卷卸载后重开时保留开关")
+        model.returnHome()
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "回到首页后卸载原镜像")
+        let otherDisk = fixture.root.appendingPathComponent("another.dmg")
+        try fixture.fm.copyItem(at: disk, to: otherDisk)
+        guard openInstallArchive(otherDisk, in: model) else { return }
+        expect(!model.showHiddenFiles && !model.displayEntries.contains { $0.path == ".hidden.txt" },
+               "返回首页后打开另一个 DMG 恢复默认隐藏")
+        model.toggleHiddenFiles()
+        model.toggleHiddenFiles()
+        model.returnHome()
+        expect(model.showHiddenFiles, "返回首页时清除当前的隐藏文件开关")
+        expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "首页清理另一个 DMG 的挂载")
 
         model.mountDMG = { _, _ in throw DMGError.hasLicenseAgreement }
         guard openInstallArchive(disk, in: model) else { return }
@@ -1112,8 +1152,10 @@ private func testNestedZipKeepsSource() {
               let entry = model.visibleEntries.first(where: { $0.name == "nested.zip" }) else {
             return expect(false, "外层归档含有单应用 ZIP")
         }
+        model.toggleHiddenFiles()
         model.enter(entry)
         expect(waitUntil { model.isNested && !model.isLoading }, "从外层归档进入嵌套 ZIP")
+        expect(model.showHiddenFiles, "进入嵌套 ZIP 后恢复其默认显示策略")
         guard let nested = model.current, let flow = model.installation, case .zip = flow.content else {
             return expect(false, "嵌套 ZIP 仍识别安装候选")
         }

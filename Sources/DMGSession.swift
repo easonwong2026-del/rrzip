@@ -625,8 +625,8 @@ enum DMGSession {
                 ? String(decoding: filePath.utf8.dropFirst(prefixLength), as: UTF8.self)
                 : file.pathComponents.suffix(files.level).joined(separator: "/")
             let isLink = values.isSymbolicLink == true
-            let isAlias = !isLink && values.isAliasFile == true
-            let isDirectory = !isLink && !isAlias && values.isDirectory == true
+            let isAlias = !isLink && values.isRegularFile == true && values.isAliasFile == true
+            let isDirectory = !isLink && values.isDirectory == true
             let target = isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: filePath) : nil
             let kind: EntryKind? = isAlias ? .alias(target: aliasTarget(at: file)) : nil
             let modified = values.contentModificationDate
@@ -645,6 +645,12 @@ enum DMGSession {
     }
 
     private static func aliasTarget(at file: URL) -> String? {
+        let maxBytes = 4 * 1024 * 1024
+        var info = stat()
+        guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size <= maxBytes else { return nil }
+        let resourceSize = getxattr(file.path, "com.apple.ResourceFork", nil, 0, 0, XATTR_NOFOLLOW)
+        guard resourceSize >= 0 ? resourceSize <= maxBytes : errno == ENOATTR else { return nil }
         guard let data = try? URL.bookmarkData(withContentsOf: file) else { return nil }
         var stale = false
         return try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting],

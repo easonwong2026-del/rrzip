@@ -197,7 +197,12 @@ extension ArchiveModel {
         selection = []
     }
 
-    /// 拖拽加入：按包内路径登记，不需要先把文件解出来
+    /// 用拖拽源登记的条目类型判断，跨窗口也无需解压或重新列目录。
+    func addToStash(_ item: EntryDrag.DraggedEntry) {
+        guard item.kind == .regularFile else { return }
+        addToStash(archive: item.archive, path: item.path, size: item.size)
+    }
+
     func addToStash(archive: URL, path: String, size: Int64) {
         guard !path.hasSuffix("/") else { return }
         if !stash.contains(where: { $0.archive == archive && $0.path == path }) {

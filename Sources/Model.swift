@@ -147,6 +147,10 @@ final class ArchiveModel {
         }
         pruneSelectionToDisplayed()
     }
+
+    func resetHiddenFilesPreference() {
+        hiddenFilesPreference = nil
+    }
     /// 键盘导航计数。视图只在它变化时才把选中行滚进视口；
     /// 单击 / ⌘ 多选 / ⇧ 连选 / ⌘A 一律不动滚动位置。
     private(set) var keyboardScrollTick: Int = 0
@@ -441,7 +445,7 @@ final class ArchiveModel {
                          prefix: entry.path)
         trail.append(next)
         selection = []
-        status = "\(ArchiveIndex.childCount(of: entry.path, in: frame.entries)) 个项目 · \(entry.name)"
+        status = "\(visibleEntries.count) 个项目 · \(entry.name)"
     }
     var passwords: [String: String] = [:]
 

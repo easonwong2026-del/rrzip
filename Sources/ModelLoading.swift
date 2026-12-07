@@ -106,6 +106,8 @@ extension ArchiveModel {
             return
         }
         let parentFrameID = resetTrail ? nil : current?.id
+        // 同一映像重开时会先清空 trail 等旧卷卸载，提前记住是否换包。
+        let switchedArchive = current?.archive.path != url.path
         loadTask?.cancel()
         installation?.cancelEntriesLoad()
         loadGeneration &+= 1
@@ -143,7 +145,8 @@ extension ArchiveModel {
                 resetTrail: resetTrail,
                 restorePrefix: restorePrefix,
                 generation: generation,
-                parentFrameID: parentFrameID
+                parentFrameID: parentFrameID,
+                switchedArchive: switchedArchive
             )
         }
     }
@@ -154,6 +157,7 @@ extension ArchiveModel {
         loadGeneration &+= 1
         openingArchive = nil
         openingPhase = nil
+        resetHiddenFilesPreference()
         trail = []
         selection = []
         searchText = ""
@@ -167,7 +171,8 @@ extension ArchiveModel {
         resetTrail: Bool,
         restorePrefix: String? = nil,
         generation: UInt64,
-        parentFrameID: UUID?
+        parentFrameID: UUID?,
+        switchedArchive: Bool
     ) async {
         // 嵌套包在 enter() 里挂过占用：从解压完成一直兜到它进 trail。
         // 这里所有出口（成功、读失败、等密码时被取消）都要放掉，否则那份临时
@@ -319,8 +324,8 @@ extension ArchiveModel {
         )
         // 换包就是换浏览上下文：旧关键词留在输入框里，新包会被旧条件筛成
         // 「没有匹配的文件」，看起来像空包。打开另一个包、进嵌套包都按这个语义走。
-        let switchedArchive = resetTrail || trail.last?.archive.path != url.path
-        if switchedArchive { searchText = "" }
+        if resetTrail || switchedArchive { searchText = "" }
+        if switchedArchive { resetHiddenFilesPreference() }
         if resetTrail {
             trail = [frame]
             recordRecent(url)

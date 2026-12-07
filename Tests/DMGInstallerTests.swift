@@ -957,6 +957,71 @@ private func testDMGHiddenEntriesAndKinds() {
     }
 }
 
+private func testDMGAliasSizeLimits() {
+    installerScenario("DMG alias size limits") { fixture in
+        let source = try fixture.directory("source")
+        let applications = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let dataAlias = source.appendingPathComponent("Large Data Alias")
+        let resourceAlias = source.appendingPathComponent("Large Resource Alias")
+        for alias in [dataAlias, resourceAlias] { try fixture.alias(at: alias, to: applications) }
+        let size = 4 * 1024 * 1024 + 1
+        do {
+            let dataFork = try FileHandle(forWritingTo: dataAlias)
+            defer { try? dataFork.close() }
+            try dataFork.truncate(atOffset: UInt64(size))
+        }
+        let resourceFork = Data(repeating: 0xA5, count: size)
+        let wroteFork = resourceFork.withUnsafeBytes {
+            setxattr(resourceAlias.path, "com.apple.ResourceFork", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        guard wroteFork == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let directory = try fixture.directory("source/Flagged")
+        let payload = Data("目录内容".utf8)
+        try payload.write(to: directory.appendingPathComponent("payload.txt"))
+        // FinderInfo 的大端 flags 字段从第 8 字节开始，kIsAlias 为 0x8000。
+        var finderInfo = [UInt8](repeating: 0, count: 32)
+        finderInfo[8] = 0x80
+        guard setxattr(directory.path, "com.apple.FinderInfo", &finderInfo, finderInfo.count, 0, XATTR_NOFOLLOW) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+
+        let image = try fixture.image("aliases", from: source)
+        let destination = try fixture.directory("extracted")
+        try DMGSession.withMounted(image) { mounted in
+            let entries = try DMGSession.listEntries(in: mounted.mountPoint)
+            for original in [dataAlias, resourceAlias] {
+                let name = original.lastPathComponent
+                let url = mounted.mountPoint.appendingPathComponent(name)
+                let bytes = original == dataAlias
+                    ? try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                    : getxattr(url.path, "com.apple.ResourceFork", nil, 0, 0, XATTR_NOFOLLOW)
+                let bookmark = try URL.bookmarkData(withContentsOf: url)
+                var stale = false
+                let target = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
+                                     relativeTo: nil, bookmarkDataIsStale: &stale)
+                expect(bytes == size && target.path == "/Applications",
+                       "\(name) 在镜像内保留超限文件叉与可解析的 /Applications 书签", "大小 \(bytes ?? -1)")
+                expect(entries.first { $0.path == name }?.kind == .alias(target: nil),
+                       "\(name) 超限时仍列为替身，但不解析目标")
+            }
+            let flagged = mounted.mountPoint.appendingPathComponent("Flagged", isDirectory: true)
+            let infoSize = getxattr(flagged.path, "com.apple.FinderInfo", &finderInfo, finderInfo.count, 0, XATTR_NOFOLLOW)
+            expect(infoSize == finderInfo.count && finderInfo[8] & 0x80 != 0, "真实挂载卷保留目录的 Finder Alias 标记")
+            expect(entries.contains { $0.path == "Flagged/" && $0.kind == .directory && $0.mode == "d" },
+                   "带替身标记的目录保持目录语义")
+            try DMGSession.copyEntries(entries, selecting: [], in: mounted, to: destination, jobID: nil) { _ in }
+        }
+        let copiedData = destination.appendingPathComponent(dataAlias.lastPathComponent)
+        let copiedResource = destination.appendingPathComponent(resourceAlias.lastPathComponent)
+        expect((try? copiedData.resourceValues(forKeys: [.fileSizeKey]).fileSize) == size,
+               "全量解压保留超过上限的替身数据叉")
+        expect(getxattr(copiedResource.path, "com.apple.ResourceFork", nil, 0, 0, XATTR_NOFOLLOW) == size,
+               "全量解压保留超过上限的替身资源叉")
+        expect((try? Data(contentsOf: destination.appendingPathComponent("Flagged/payload.txt"))) == payload,
+               "全量解压保留带替身标记目录的子项")
+    }
+}
+
 private func testMuseStyleDMGInstall() {
     installerScenario("Muse style DMG") { fixture in
         let source = try fixture.directory("source")
@@ -1569,6 +1634,7 @@ func runDMGInstallerTests() {
     testSingleDirectoryWrapperPlan()
     testMultiVolumeSelection()
     testDMGHiddenEntriesAndKinds()
+    testDMGAliasSizeLimits()
     testMuseStyleDMGInstall()
     testWrappedBundleDMGInstall()
     testSingleDirectoryWrapperDMG()
