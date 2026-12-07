@@ -30,6 +30,7 @@ final class ThumbnailStore {
     /// 设置里的「清理缓存」：缩略图不必留着
     func clear() {
         cache.removeAllObjects()
+        AppBundleIconCache.shared.clear()
         // 失败记录也得清。只清 cache 的话，之前渲染失败的图片和 PDF
         // 会一直留在 failed 里，以后每次滚动回来都直接被挡掉、永远不重试。
         failed.removeAll()
@@ -295,28 +296,18 @@ struct EntryThumbnail: View {
     /// 大图标要更清晰，按显示尺寸给 2 倍像素
     private var pixel: CGFloat { max(160, side * 2) }
 
-    /// 已挂载 DMG 里的 `.app` 可以直接从卷上取系统认定的真实图标。
-    /// 其他归档里的应用包没有可读取的包路径，退回 `.appBundle` 专属徽标。
-    @State private var appIcon: NSImage?
-
-    @MainActor
-    private var mountedAppURL: URL? {
-        guard entry.isAppBundle, let volume = model.installation?.volume, volume.isAvailable else { return nil }
-        return try? DMGSession.entryURL(entry.path, in: volume.mounted)
-    }
-
-    /// 图标读取不放在 body 里：先画徽标，等这一行首次渲染完再从缓存/系统补上真实图标。
-    @MainActor
-    private func loadAppIconIfNeeded() {
-        guard appIcon == nil, let url = mountedAppURL else { return }
-        appIcon = AppBundleIconCache.shared.icon(for: url)
-    }
+    /// 已挂载 DMG 里的 `.app` 图标结果。绑定加载时的 request：
+    /// 切包、切条目或清缓存后 request 变化，旧图立即失效，不会被下一个同名字段复用。
+    @State private var appIcon: AppIconState?
 
     var body: some View {
         let key = store.cacheKey(for: entry, model: model, maxPixel: pixel)
         let request = "\(key)|\(store.version)"
         let ready = readyRequest == request
         let cached = store.cached(forKey: key)
+        // 卷不可用（已卸载/正在卸载）时立即撤下真实图标，只留应用包徽标。
+        let icon = entry.isAppBundle && model.installation?.volume?.isAvailable == true
+            ? appIcon?.image(matching: request) : nil
         Group {
             if let image = cached {
                 Image(decorative: image, scale: 1)
@@ -328,8 +319,8 @@ struct EntryThumbnail: View {
                         RoundedRectangle(cornerRadius: corner)
                             .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
                     )
-            } else if let icon = appIcon {
-                Image(nsImage: icon)
+            } else if let icon {
+                Image(decorative: icon, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: side, height: side)
@@ -345,25 +336,83 @@ struct EntryThumbnail: View {
             }
             guard !Task.isCancelled else { return }
             readyRequest = request
-            loadAppIconIfNeeded()
+            await loadAppIcon(for: request, key: key)
         }
     }
 
+    /// 图标读取必须走卷的读锁并在后台执行：主线程不做同步文件 I/O，
+    /// 也不会在卸载/重挂载期间绕过 DMGVolume 的可用性检查。
+    @MainActor
+    private func loadAppIcon(for request: String, key: String) async {
+        guard entry.isAppBundle, let volume = model.installation?.volume, volume.isAvailable else { return }
+        if let hit = AppBundleIconCache.shared.icon(forKey: key) {
+            appIcon = AppIconState(request: request, image: hit)
+            return
+        }
+        let path = entry.path
+        let loaded = try? await volume.readInBackground { mounted in
+            try AppBundleIconLoader.load(path: path, in: mounted)
+        }
+        guard !Task.isCancelled else { return }
+        if let image = loaded?.image {
+            AppBundleIconCache.shared.store(image, forKey: key)
+        }
+        appIcon = AppIconState(request: request, image: loaded?.image)
+    }
 }
 
-/// 列表里 `.app` 的真实图标来自系统，按包路径缓存在主线程复用。
-/// 只服务已挂载 DMG 的浏览态；归档内的应用包拿不到可读取的包路径。
+/// 请求键与图标绑定。request 不匹配时返回 nil，保证切包后不会显示上一个包的同名应用图标。
+struct AppIconState {
+    let request: String
+    let image: CGImage?
+
+    func image(matching currentRequest: String) -> CGImage? {
+        request == currentRequest ? image : nil
+    }
+}
+
+/// 跨线程传回的图标载荷。CGImage 不可变，只在后台读取后交给主线程展示。
+struct LoadedAppIcon: @unchecked Sendable {
+    let image: CGImage
+}
+
+enum AppBundleIconLoader {
+    /// 在 `DMGVolume.readInBackground` 的读锁保护下解析包路径并取系统图标。
+    static func load(path: String, in mounted: MountedDMG) throws -> LoadedAppIcon? {
+        let url = try DMGSession.entryURL(path, in: mounted)
+        guard let image = NSWorkspace.shared.icon(forFile: url.path)
+            .cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return LoadedAppIcon(image: image)
+    }
+}
+
+private final class CGImageBox {
+    let image: CGImage
+    init(_ image: CGImage) { self.image = image }
+}
+
+/// 列表里 `.app` 的真实图标缓存。与缩略图缓存一起按条数上限回收，
+/// `ThumbnailStore.clear()` 也会同步清空这里。
 @MainActor
-private final class AppBundleIconCache {
+final class AppBundleIconCache {
     static let shared = AppBundleIconCache()
+    static let countLimit = 128
 
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache = NSCache<NSString, CGImageBox>()
 
-    func icon(for url: URL) -> NSImage? {
-        let key = url.path as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        cache.setObject(icon, forKey: key)
-        return icon
+    init() {
+        cache.countLimit = Self.countLimit
+    }
+
+    func icon(forKey key: String) -> CGImage? {
+        cache.object(forKey: key as NSString)?.image
+    }
+
+    func store(_ image: CGImage, forKey key: String) {
+        cache.setObject(CGImageBox(image), forKey: key as NSString)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
     }
 }

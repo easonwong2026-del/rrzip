@@ -681,6 +681,31 @@ private func testAppBundleVariants() {
                                           withDestinationURL: outside.appendingPathComponent("Outside.app"))
         expect(AppInstaller.inspectMountedDMG(at: escapeParent) == .plainFiles,
                "WrappedBundle 软链逃逸出外层包时拒绝")
+
+        // 逃逸 WrappedBundle 与合法 Wrapper/ 共存：存在即必须合法，禁止回退。
+        let coexistParent = try fixture.directory("wrapped-coexist")
+        let coexist = try fixture.wrappedApp("Coexist.app", in: coexistParent)
+        try fixture.fm.removeItem(at: coexist.appendingPathComponent("WrappedBundle"))
+        try fixture.fm.createSymbolicLink(at: coexist.appendingPathComponent("WrappedBundle"),
+                                          withDestinationURL: outside.appendingPathComponent("Outside.app"))
+        expect(AppInstaller.inspectMountedDMG(at: coexistParent) == .plainFiles,
+               "逃逸 WrappedBundle 与合法 Wrapper 共存时拒绝整包")
+
+        // Wrapper 内合法应用与逃逸软链共存：必须 fail-closed。
+        let wrapperEscapeParent = try fixture.directory("wrapper-escape")
+        let wrapperEscape = try fixture.wrappedApp("WrapperEscape.app", in: wrapperEscapeParent, useSymlink: false)
+        try fixture.fm.createSymbolicLink(at: wrapperEscape.appendingPathComponent("Wrapper/Escape.app"),
+                                          withDestinationURL: outside.appendingPathComponent("Outside.app"))
+        expect(AppInstaller.inspectMountedDMG(at: wrapperEscapeParent) == .plainFiles,
+               "Wrapper 内逃逸软链与合法应用共存时拒绝整包")
+
+        // WrappedBundle 指向自身（"."）：不得被当作合法内层包。
+        let selfParent = try fixture.directory("wrapped-self")
+        let selfApp = try fixture.wrappedApp("Self.app", in: selfParent, useSymlink: false)
+        try fixture.fm.createSymbolicLink(atPath: selfApp.appendingPathComponent("WrappedBundle").path,
+                                          withDestinationPath: ".")
+        expect(AppInstaller.inspectMountedDMG(at: selfParent) == .plainFiles,
+               "WrappedBundle 自引用时拒绝整包")
     }
 }
 
@@ -713,6 +738,13 @@ private func testSingleDirectoryWrapperPlan() {
         _ = try fixture.app("Two.app", in: two)
         expect(AppInstaller.inspectMountedDMG(at: ambiguous) == .plainFiles,
                "多个同级子目录时不猜测安装载荷")
+
+        // 已被拒收的 .app 不能被当成包裹目录继续向下探测。
+        let rejectedParent = try fixture.directory("rejected-app")
+        let broken = try fixture.directory("rejected-app/Broken.app")
+        _ = try fixture.app("Inner.app", in: broken)
+        expect(AppInstaller.inspectMountedDMG(at: rejectedParent) == .plainFiles,
+               "拒收的 .app 不会被当作包裹目录穿透")
     }
 }
 
@@ -744,7 +776,7 @@ private func testMultiVolumeSelection() {
         } else {
             expect(false, "首卷应用应优先")
         }
-        expect(mounted.mounting(first) == mounted, "已经位于首位的卷不改变挂载对象")
+        expect(mounted.mounting(first).mountPoints == mounted.mountPoints, "已经位于首位的卷不改变挂载顺序")
     }
 }
 

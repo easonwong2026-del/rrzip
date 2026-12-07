@@ -97,7 +97,8 @@ enum AppInstaller {
         // 部分打包器会在卷根再套一层普通目录。只有恰好一个可见子目录时才向下探测一层，
         // 多个同级目录无法判断哪个是安装载荷，继续按普通文件浏览。
         let visible = visibleChildren(at: mountPoint)
-        let directories = visible.filter(isPlainDirectory)
+        // 已被内容识别拒收的 `.app`/包目录不再当作包裹层向下穿透。
+        let directories = visible.filter { isPlainDirectory($0) && !isPackageDirectory($0) }
         if directories.count == 1, let wrapper = directories.first,
            let plan = contentPlan(at: wrapper, entries: nil) {
             return plan
@@ -153,6 +154,12 @@ enum AppInstaller {
     private static func isPlainDirectory(_ url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
         return values.isDirectory == true && values.isSymbolicLink != true
+    }
+
+    /// `.app` 或系统认定的 package 目录不能当作单层包裹继续向下探测。
+    private static func isPackageDirectory(_ url: URL) -> Bool {
+        if url.pathExtension.lowercased() == "app" { return true }
+        return (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true
     }
 
     static func inspectZipEntries(_ entries: [ArchiveEntry]) -> ZipAppCandidate? {
@@ -385,25 +392,41 @@ enum AppInstaller {
 
     private static func wrappedBundle(at root: URL) -> URL? {
         let outer = root.resolvingSymlinksInPath()
-        if let wrapped = containedDirectory(root.appendingPathComponent("WrappedBundle"), within: outer) {
-            return wrapped
+        let wrappedURL = root.appendingPathComponent("WrappedBundle")
+        // lstat 语义：断链也算「存在」。只要存在就必须是合法的内层 `.app`，
+        // 指向包外或指向自身时整包拒绝，不能静默回退去扫描 Wrapper/。
+        if (try? fm.attributesOfItem(atPath: wrappedURL.path)) != nil {
+            return containedDirectory(wrappedURL, within: outer, appOnly: true)
         }
         guard let wrapper = containedDirectory(root.appendingPathComponent("Wrapper"), within: outer) else { return nil }
         let items = (try? fm.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: [.isDirectoryKey],
                                                  options: [.skipsHiddenFiles])) ?? []
-        let apps = items.filter { $0.pathExtension.lowercased() == "app" }
-            .filter { containedDirectory($0, within: outer) != nil }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        var apps: [URL] = []
+        for item in items {
+            // fail-closed：Wrapper 内任何逃逸出外层包或解析回外层包自身的子项，
+            // 都让整个包装失去安装资格，不能跳过它继续挑别的。
+            let resolved = item.resolvingSymlinksInPath()
+            let resolvedPath = resolved.standardizedFileURL.path
+            guard resolvedPath != outer.standardizedFileURL.path,
+                  (try? ArchivePathGuard.validateContained(resolved, within: outer)) != nil else { return nil }
+            guard item.pathExtension.lowercased() == "app" else { continue }
+            guard let app = containedDirectory(item, within: outer, appOnly: true) else { return nil }
+            apps.append(app)
+        }
+        apps.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         // 与外层同名的内层包优先，避免包装里同时带辅助应用时挑错。
         let stem = root.deletingPathExtension().lastPathComponent
         return apps.first { $0.deletingPathExtension().lastPathComponent == stem } ?? apps.first
     }
 
-    /// 解析软链后必须仍在外层 `.app` 内部，并确实是目录。
-    private static func containedDirectory(_ url: URL, within root: URL) -> URL? {
-        let resolved = url.resolvingSymlinksInPath()
-        guard (try? ArchivePathGuard.validateContained(resolved, within: root)) != nil,
-              (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+    /// 解析软链后必须仍在外层 `.app` 内部、不是外层包自身，并确实是目录。
+    /// `appOnly` 还要求目标是 `.app` 包。
+    private static func containedDirectory(_ url: URL, within root: URL, appOnly: Bool = false) -> URL? {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        guard resolved.path != root.standardizedFileURL.path,
+              (try? ArchivePathGuard.validateContained(resolved, within: root)) != nil,
+              (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              !appOnly || resolved.pathExtension.lowercased() == "app" else { return nil }
         return resolved
     }
 

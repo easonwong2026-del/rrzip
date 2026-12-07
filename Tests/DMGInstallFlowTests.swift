@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 rrzip contributors
 
+import CoreGraphics
 import Foundation
 import os
 
@@ -69,6 +70,21 @@ private func testNativeDiskImageBrowsing() {
         try fixture.fm.createDirectory(at: hidden, withIntermediateDirectories: true)
         try fixture.fm.createSymbolicLink(at: hidden.appendingPathComponent("Escape"),
                                           withDestinationURL: URL(fileURLWithPath: "/Applications"))
+        for name in ["LoopOnly", "ChainOnly"] {
+            let directory = source.appendingPathComponent(name, isDirectory: true)
+            let links = directory.appendingPathComponent(".hidden", isDirectory: true)
+            try fixture.fm.createDirectory(at: links, withIntermediateDirectories: true)
+        }
+        // 2 跳循环：逐条看都在卷内，必须靠统一校验识别。
+        try fixture.fm.createSymbolicLink(atPath: source.appendingPathComponent("LoopOnly/.hidden/a").path,
+                                          withDestinationPath: "b")
+        try fixture.fm.createSymbolicLink(atPath: source.appendingPathComponent("LoopOnly/.hidden/b").path,
+                                          withDestinationPath: "a")
+        // 多跳链式循环。
+        for (name, target) in [("a", "b"), ("b", "c"), ("c", "a")] {
+            try fixture.fm.createSymbolicLink(atPath: source.appendingPathComponent("ChainOnly/.hidden/\(name)").path,
+                                              withDestinationPath: target)
+        }
         let image = try fixture.image("single-apfs", from: source, fs: "APFS")
         let listings = OSAllocatedUnfairLock(initialState: 0)
         model.listDMGEntries = { root in
@@ -107,6 +123,16 @@ private func testNativeDiskImageBrowsing() {
                 hiddenRejected = payload.failure == .extractionFailed
             }
             expect(waitUntil { hiddenRejected }, "隐藏目录里的逃逸软链仍被目录导出拦截")
+            for path in ["LoopOnly/", "ChainOnly/"] {
+                let loopEntry = ArchiveEntry(path: path, size: 0, modified: "", mode: "d")
+                var loopRejected = false
+                Task {
+                    let payload = await model.heldPayloadURL(for: loopEntry, source: payloadSource)
+                    if let url = payload.url { model.releaseHeldPayload(url, source: payloadSource) }
+                    loopRejected = payload.failure == .extractionFailed
+                }
+                expect(waitUntil { loopRejected }, "\(path) 的循环软链在目录导出时被拦截")
+            }
         } else {
             expect(false, "安装卡片保留镜像的导出来源")
         }
@@ -1072,10 +1098,39 @@ private func testDMGSelectEntriesTrieEdgeCases() {
     )
 }
 
+@MainActor
+private func testDMGAppIconState() {
+    print("DMG · 应用包图标缓存与切包失效")
+    let space = CGColorSpaceCreateDeviceRGB()
+    guard let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let image = context.makeImage() else {
+        return expect(false, "创建测试图标")
+    }
+    let keyA = ThumbnailStore.cacheKey(archivePath: "/tmp/AppA.dmg", size: 10, modified: nil,
+                                       entry: "App.app/", maxPixel: 20)
+    let keyB = ThumbnailStore.cacheKey(archivePath: "/tmp/AppB.dmg", size: 10, modified: nil,
+                                       entry: "App.app/", maxPixel: 20)
+    expect(keyA != keyB, "不同镜像中的同名应用使用不同图标键")
+    let state = AppIconState(request: keyA, image: image)
+    expect(state.image(matching: keyB) == nil, "切包后旧图标立即失效")
+    expect(state.image(matching: keyA) === image, "同一请求复用已加载图标")
+
+    let cache = AppBundleIconCache()
+    cache.store(image, forKey: keyA)
+    expect(cache.icon(forKey: keyA) === image, "应用图标缓存可命中")
+    expect(cache.icon(forKey: keyB) == nil, "应用图标缓存不会跨镜像命中")
+    AppBundleIconCache.shared.store(image, forKey: keyA)
+    ThumbnailStore.shared.clear()
+    expect(AppBundleIconCache.shared.icon(forKey: keyA) == nil, "清理缩略图缓存同时清空应用图标")
+    expect(AppBundleIconCache.countLimit == 128, "应用图标缓存设置条数上限")
+}
+
 func runDMGInstallFlowTests() {
     print("DMG 安装卡、ZIP 横幅与窗口生命周期")
     testDMGSelectEntriesTrieEdgeCases()
     MainActor.assumeIsolated {
+        testDMGAppIconState()
         testNativeDiskImageBrowsing()
         testImagePresentationPlans()
         testLateMountAfterClose()
