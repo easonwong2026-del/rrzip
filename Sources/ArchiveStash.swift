@@ -374,7 +374,7 @@ extension ArchiveModel {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
                 do {
-                    try await Task.detached(priority: .userInitiated) {
+                    _ = try await Task.detached(priority: .userInitiated) {
                         try ContainerOperations.extract(item.archive, entries: [item.path],
                                                    to: folder,
                                                    password: passwordMap[item.archive.path],

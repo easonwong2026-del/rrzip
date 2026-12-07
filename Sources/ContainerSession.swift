@@ -121,19 +121,27 @@ enum ContainerOperations {
 
     // MARK: - 解压
 
+    /// 返回因同名而跳过的条目数。原生 DMG 在自己的挂载租约内完成全部预检与复制，
+    /// 一次操作只 attach 一次；静态归档沿用原有的「先列后解」计数。
+    @discardableResult
     static func extract(_ url: URL, entries: [String], to destination: URL,
                         password: String?,
                         onConflict: ArchiveConflictPolicy = .overwrite,
                         jobID: UUID? = nil,
                         preferredEngine: ArchiveEngine? = nil,
                         onProgress: (@Sendable (Double) -> Void)? = nil,
-                        validateSelection: Bool = false) throws {
+                        validateSelection: Bool = false) throws -> Int {
         guard isNativeDMG(url) else {
+            var skipped = 0
+            if onConflict == .skip {
+                let listed = try ArchiveService.list(url, password: password, jobID: jobID)
+                skipped = conflictCount(entries: listed, destination: destination)
+            }
             try ArchiveService.extract(url, entries: entries, to: destination, password: password,
                                        onConflict: onConflict, jobID: jobID,
                                        preferredEngine: preferredEngine, onProgress: onProgress,
                                        validateSelection: validateSelection)
-            return
+            return skipped
         }
         for entry in entries { try ArchivePathGuard.validateRelative(entry) }
         try TaskRegistry.checkCancellation(jobID)
@@ -152,23 +160,24 @@ enum ContainerOperations {
                 }
             }
             let mounted = lease.mounted.mounting(volume.mountPoint)
-            _ = try DMGSession.copyEntries(listed, selecting: entries, in: mounted, to: destination,
-                                           onConflict: onConflict, jobID: jobID) { progress($0, onProgress) }
-            return
+            let skipped = try DMGSession.copyEntries(listed, selecting: entries, in: mounted, to: destination,
+                                                     onConflict: onConflict, jobID: jobID) { progress($0, onProgress) }
+            return skipped
         }
 
+        var skipped = 0
         if entries.isEmpty {
             for (index, volume) in volumes.enumerated() {
                 try TaskRegistry.checkCancellation(jobID)
                 let listed = try DMGSession.listEntries(in: volume.mountPoint, jobID: jobID)
                 let target = destination.appendingPathComponent(volume.id, isDirectory: true)
                 let mounted = lease.mounted.mounting(volume.mountPoint)
-                _ = try DMGSession.copyEntries(listed, selecting: [], in: mounted, to: target,
-                                               onConflict: onConflict, jobID: jobID) { value in
+                skipped += try DMGSession.copyEntries(listed, selecting: [], in: mounted, to: target,
+                                                      onConflict: onConflict, jobID: jobID) { value in
                     progress((Double(index) + value) / Double(volumes.count), onProgress)
                 }
             }
-            return
+            return skipped
         }
 
         // 显式选择：条目必须带卷 ID 前缀，未知卷或卷内不存在都明确报错。
@@ -191,12 +200,24 @@ enum ContainerOperations {
             }
             let target = destination.appendingPathComponent(volume.id, isDirectory: true)
             let mounted = lease.mounted.mounting(volume.mountPoint)
-            _ = try DMGSession.copyEntries(listed, selecting: paths, in: mounted, to: target,
-                                           onConflict: onConflict, jobID: jobID) { _ in
+            skipped += try DMGSession.copyEntries(listed, selecting: paths, in: mounted, to: target,
+                                                  onConflict: onConflict, jobID: jobID) { _ in
                 progress(Double(completed + 1) / Double(grouped.count), onProgress)
             }
             completed += 1
         }
+        return skipped
+    }
+
+    /// 目标目录里已存在多少个包内同名文件（只数文件，不数目录，且过滤越界路径）。
+    private static func conflictCount(entries: [ArchiveEntry], destination: URL) -> Int {
+        entries.filter { entry in
+            guard !entry.isDirectory else { return false }
+            guard (try? ArchivePathGuard.validateRelative(entry.path)) != nil else { return false }
+            let target = destination.appendingPathComponent(entry.path)
+            guard (try? ArchivePathGuard.validateContained(target, within: destination)) != nil else { return false }
+            return FileManager.default.fileExists(atPath: target.path)
+        }.count
     }
 
     /// 只取一个已校验的普通文件（`--thumb` 与预览用）。多卷时接受 `<卷 ID>/<路径>`。

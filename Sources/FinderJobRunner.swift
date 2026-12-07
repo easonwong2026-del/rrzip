@@ -148,13 +148,10 @@ enum FinderJobRunner {
 
     static func extract(_ plan: PlannedExtraction, password: String?) throws -> Int {
         let existed = FileManager.default.fileExists(atPath: plan.destination.path)
-        let entries = try ContainerOperations.list(plan.archive, password: password)
-        let clashes = (existed && plan.onConflict == .skip)
-            ? conflictCount(entries: entries, destination: plan.destination) : 0
         do {
-            try ContainerOperations.extract(plan.archive, entries: [], to: plan.destination,
-                                            password: password, onConflict: plan.onConflict)
-            return clashes
+            // 只解一次：跳过计数由容器层在预检时给出，原生 DMG 因此只 attach 一次。
+            return try ContainerOperations.extract(plan.archive, entries: [], to: plan.destination,
+                                                   password: password, onConflict: plan.onConflict)
         } catch {
             removeIfNewlyCreated(plan.destination, existedBefore: existed)
             throw error
@@ -382,18 +379,6 @@ enum FinderJobRunner {
             }
         }
         return skipped
-    }
-
-    /// 目标目录里已存在多少个包内同名文件（只数文件，不数目录，且过滤越界路径）
-    private static func conflictCount(entries: [ArchiveEntry]?, destination: URL) -> Int {
-        guard let entries else { return 0 }
-        return entries.filter { entry in
-            guard !entry.isDirectory else { return false }
-            guard (try? ArchivePathGuard.validateRelative(entry.path)) != nil else { return false }
-            let target = destination.appendingPathComponent(entry.path)
-            guard (try? ArchivePathGuard.validateContained(target, within: destination)) != nil else { return false }
-            return FileManager.default.fileExists(atPath: target.path)
-        }.count
     }
 
     /// 失败时别留空目录：本次新建的删掉，本来就存在的别碰
