@@ -209,9 +209,11 @@ extension ArchiveModel {
                         let mounted = try mountDMG(url, password)
                         do {
                             if Task.isCancelled { throw ArchiveError.cancelled }
-                            let plan = AppInstaller.inspectMountedDMG(at: mounted.mountPoint, entries: nil)
-                            let entries = plan == .plainFiles ? try await list(mounted.mountPoint) : []
-                            return (mounted, entries, plan)
+                            // 多分区映像的首卷可能只是额外数据；选中带安装内容的卷后，
+                            // 卡片、列表和后续复制都使用同一个 mountPoint。
+                            let (volume, plan) = AppInstaller.inspectMountedDMG(in: mounted)
+                            let entries = plan == .plainFiles ? try await list(volume.mountPoint) : []
+                            return (volume, entries, plan)
                         } catch {
                             DMGSession.detach(mounted)
                             throw error

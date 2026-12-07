@@ -16,20 +16,51 @@ struct InstallerFixture {
 
     @discardableResult
     func app(_ name: String, in directory: URL, version: String = "1.9",
-             build: String = "1", packageType: String = "APPL", executableMode: Int = 0o755) throws -> URL {
+             build: String = "1", packageType: String = "APPL", executableMode: Int = 0o755,
+             declaresExecutable: Bool = true, executableName: String = "demo",
+             bundleName: String? = nil, displayName: String? = nil) throws -> URL {
         let app = directory.appendingPathComponent(name, isDirectory: true)
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
         try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
-        try plist(["CFBundleDisplayName": "测试 \(app.deletingPathExtension().lastPathComponent)",
-                   "CFBundleIdentifier": "test.rrzip.installer",
-                   "CFBundleShortVersionString": version, "CFBundleVersion": build,
-                   "CFBundlePackageType": packageType, "CFBundleExecutable": "demo"])
-            .write(to: contents.appendingPathComponent("Info.plist"))
-        let executable = macOS.appendingPathComponent("demo")
+        var info: [String: Any] = [
+            "CFBundleDisplayName": displayName ?? "测试 \(app.deletingPathExtension().lastPathComponent)",
+            "CFBundleIdentifier": "test.rrzip.installer",
+            "CFBundleShortVersionString": version, "CFBundleVersion": build,
+            "CFBundlePackageType": packageType
+        ]
+        if let bundleName { info["CFBundleName"] = bundleName }
+        if declaresExecutable { info["CFBundleExecutable"] = executableName }
+        try plist(info).write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = macOS.appendingPathComponent(executableName)
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
         try fm.setAttributes([.posixPermissions: executableMode], ofItemAtPath: executable.path)
         return app
+    }
+
+    /// iOS/iPadOS 在 Mac 上的包装：外层 `.app` 里放 `Wrapper/<name>.app`，
+    /// 可执行文件直接位于内层包根目录，`WrappedBundle` 通常是指向它的软链。
+    @discardableResult
+    func wrappedApp(_ name: String, in directory: URL, version: String = "3.0",
+                    identifier: String = "test.rrzip.wrapped", useSymlink: Bool = true,
+                    executableMode: Int = 0o755) throws -> URL {
+        let outer = directory.appendingPathComponent(name, isDirectory: true)
+        let inner = outer.appendingPathComponent("Wrapper", isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: inner, withIntermediateDirectories: true)
+        let stem = (name as NSString).deletingPathExtension
+        try plist(["CFBundlePackageType": "APPL", "CFBundleIdentifier": identifier,
+                   "CFBundleShortVersionString": version, "CFBundleVersion": "7",
+                   "CFBundleDisplayName": "包裹 \(stem)", "CFBundleExecutable": stem])
+            .write(to: inner.appendingPathComponent("Info.plist"))
+        let executable = inner.appendingPathComponent(stem)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        try fm.setAttributes([.posixPermissions: executableMode], ofItemAtPath: executable.path)
+        if useSymlink {
+            try fm.createSymbolicLink(atPath: outer.appendingPathComponent("WrappedBundle").path,
+                                      withDestinationPath: "Wrapper/\(name)")
+        }
+        return outer
     }
 
     func image(_ name: String, from source: URL, fs: String = "HFS+", password: String? = nil) throws -> URL {
@@ -110,6 +141,7 @@ private func testDMGPlists() {
         )
         expect(single.source == source && single.deviceNode == "/dev/disk4s1", "单分区无根设备时使用挂载分区")
         expect(single.mountPoint.path == "/Volumes/Sample", "读出单分区挂载路径")
+        expect(single.mountPoints.map(\.path) == ["/Volumes/Sample"], "单分区保留一个挂载卷")
         let multiple = try MountedDMG.parseAttachOutput(plist(["system-entities": [
             ["dev-entry": "/dev/disk5"],
             ["dev-entry": "/dev/disk4", "content-hint": "GUID_partition_scheme"],
@@ -119,6 +151,9 @@ private func testDMGPlists() {
         ]]), source: source)
         expect(multiple.deviceNode == "/dev/disk4", "APFS 选择物理根设备用于卸载")
         expect(multiple.mountPoint.path == "/private/tmp/rrzip mount/测试卷", "保留首个嵌套挂载路径与空格")
+        expect(multiple.mountPoints.map(\.path)
+               == ["/private/tmp/rrzip mount/测试卷", "/private/tmp/rrzip mount/第二卷"],
+               "保留全部挂载卷而不只第一个")
         expectInstallerFailure("无挂载卷的 attach 输出被拒绝", { $0 is DMGError }) {
             _ = try MountedDMG.parseAttachOutput(plist(["system-entities": [["dev-entry": "/dev/disk4"]]]),
                                                  source: source)
@@ -391,6 +426,21 @@ private func testDMGMultiPartitionFallback() {
             _ = try? fixture.run(diskutil, ["eject", node])
             throw error
         }
+        // 第二分区写入应用：首卷只有普通数据，安装卡片应切换到第二卷。
+        let secondPartition = "\(node)s2"
+        var secondVolume: URL?
+        if let infoData = try? fixture.run(diskutil, ["info", "-plist", secondPartition]),
+           let info = (try? PropertyListSerialization.propertyList(from: infoData, format: nil)) as? [String: Any],
+           let path = info["MountPoint"] as? String, !path.isEmpty {
+            secondVolume = URL(fileURLWithPath: path, isDirectory: true)
+        }
+        if secondVolume == nil {
+            try fixture.run(diskutil, ["mount", secondPartition])
+            secondVolume = URL(fileURLWithPath: "/Volumes/\(names[1])", isDirectory: true)
+        }
+        guard let secondVolume else { throw DMGError.mountFailed("无法挂载测试映像的第二分区") }
+        _ = try fixture.app("Second.app", in: secondVolume)
+        try fixture.run(diskutil, ["unmount", secondPartition])
         try fixture.run(diskutil, ["eject", node])
         var failedRoot: URL?
         var failure: String?
@@ -410,6 +460,17 @@ private func testDMGMultiPartitionFallback() {
         let root = mounted.mountPoint.deletingLastPathComponent()
         let contents = try fixture.fm.contentsOfDirectory(atPath: root.path)
         expect(Set(contents) == Set(names), "hdiutil 将两个卷均挂入私有目录")
+        expect(mounted.mountPoints.count == 2, "挂载对象保留两个可浏览卷", "\(mounted.mountPoints)")
+        let secondPoint = mounted.mountPoints.first { $0.lastPathComponent == names[1] }
+        let (contentVolume, plan) = AppInstaller.inspectMountedDMG(in: mounted)
+        if case .singleApp(let candidate) = plan {
+            expect(contentVolume.mountPoint == secondPoint && candidate.name == "Second.app",
+                   "首卷无应用时切换第二卷作为安装与浏览目标")
+            let contentEntries = try DMGSession.listEntries(in: contentVolume.mountPoint)
+            expect(contentEntries.contains { $0.path == "Second.app/" }, "选中卷的浏览列表包含应用包")
+        } else {
+            expect(false, "第二分区的应用应被识别")
+        }
         DMGSession.detach(mounted)
         let attached = try fixture.run(hdiutil, ["info", "-plist"])
         expect(!fixture.fm.fileExists(atPath: root.path) && attached.range(of: Data(image.lastPathComponent.utf8)) == nil,
@@ -518,6 +579,302 @@ private func testNativeDMGInstall() {
     }
 }
 
+private func testAppBundleVariants() {
+    installerScenario("bundle variants") { fixture in
+        // 复现 Muse-15.1.dmg：Info.plist 省略 CFBundleExecutable，可执行文件与包同名。
+        let museDirectory = try fixture.directory("muse")
+        let muse = try fixture.app("Muse.app", in: museDirectory, version: "15.1", build: "15",
+                                   declaresExecutable: false, executableName: "Muse", bundleName: "Muse")
+        if case .singleApp(let app) = AppInstaller.inspectMountedDMG(at: museDirectory) {
+            expect(app.name == "Muse.app" && app.shortVersion == "15.1" && app.displayName == "测试 Muse",
+                   "省略 CFBundleExecutable 时按包名回退识别应用")
+            expect(app.sourceURL == muse, "回退识别仍指向外层应用包")
+        } else {
+            expect(false, "省略 CFBundleExecutable 的应用应识别为单应用")
+        }
+
+        let emptyDirectory = try fixture.directory("empty-exec")
+        let empty = try fixture.app("Empty.app", in: emptyDirectory, declaresExecutable: false,
+                                    executableName: "Empty")
+        try plist(["CFBundlePackageType": "APPL", "CFBundleExecutable": ""])
+            .write(to: empty.appendingPathComponent("Contents/Info.plist"))
+        if case .singleApp = AppInstaller.inspectMountedDMG(at: emptyDirectory) {
+            expect(true, "空 CFBundleExecutable 按包名回退")
+        } else {
+            expect(false, "空 CFBundleExecutable 按包名回退")
+        }
+
+        let nameDirectory = try fixture.directory("name-fallback")
+        _ = try fixture.app("Different.app", in: nameDirectory, declaresExecutable: false,
+                            executableName: "Launcher", bundleName: "Launcher")
+        if case .singleApp(let app) = AppInstaller.inspectMountedDMG(at: nameDirectory) {
+            expect(app.name == "Different.app", "包名回退失败后使用 CFBundleName 定位可执行文件")
+        } else {
+            expect(false, "CFBundleName 回退应识别应用")
+        }
+
+        let missingDirectory = try fixture.directory("missing-exec")
+        _ = try fixture.app("Missing.app", in: missingDirectory, declaresExecutable: false,
+                            executableName: "Other")
+        expect(AppInstaller.inspectMountedDMG(at: missingDirectory) == .plainFiles,
+               "缺少可执行文件时仍拒绝应用包")
+
+        let invalidDirectory = try fixture.directory("invalid-exec")
+        let invalid = try fixture.app("Invalid.app", in: invalidDirectory, declaresExecutable: false,
+                                      executableName: "Invalid")
+        try plist(["CFBundlePackageType": "APPL", "CFBundleExecutable": "../Invalid"])
+            .write(to: invalid.appendingPathComponent("Contents/Info.plist"))
+        expect(AppInstaller.inspectMountedDMG(at: invalidDirectory) == .plainFiles,
+               "非法的 CFBundleExecutable 不得回退绕过")
+
+        let questionsDirectory = try fixture.directory("question-type")
+        _ = try fixture.app("Question.app", in: questionsDirectory, packageType: "????")
+        if case .singleApp = AppInstaller.inspectMountedDMG(at: questionsDirectory) {
+            expect(true, "CFBundlePackageType ???? 识别为应用")
+        } else {
+            expect(false, "CFBundlePackageType ???? 识别为应用")
+        }
+        for type in ["BNDL", "FMWK", "XPC!"] {
+            let directory = try fixture.directory("type-\(type)")
+            _ = try fixture.app("Type.app", in: directory, packageType: type)
+            expect(AppInstaller.inspectMountedDMG(at: directory) == .plainFiles,
+                   "明确非应用包类型 \(type) 仍被拒绝")
+        }
+
+        let linkDirectory = try fixture.directory("linked-exec")
+        let linked = try fixture.app("Linked.app", in: linkDirectory)
+        let linkedExecutable = linked.appendingPathComponent("Contents/MacOS/demo")
+        try fixture.fm.removeItem(at: linkedExecutable)
+        try fixture.fm.createSymbolicLink(at: linkedExecutable, withDestinationURL: URL(fileURLWithPath: "/bin/sh"))
+        expect(AppInstaller.inspectMountedDMG(at: linkDirectory) == .plainFiles,
+               "可执行文件软链逃逸出应用包时拒绝")
+
+        let wrappedDirectory = try fixture.directory("wrapped")
+        let wrapped = try fixture.wrappedApp("Wrapped.app", in: wrappedDirectory)
+        if case .singleApp(let app) = AppInstaller.inspectMountedDMG(at: wrappedDirectory) {
+            expect(app.displayName == "包裹 Wrapped" && app.shortVersion == "3.0"
+                   && app.bundleVersion == "7" && app.sourceURL == wrapped,
+                   "WrappedBundle 读取内层名称、版本并保留外层安装源")
+        } else {
+            expect(false, "WrappedBundle 应识别为单应用")
+        }
+
+        let wrapperOnlyDirectory = try fixture.directory("wrapper-only")
+        _ = try fixture.wrappedApp("WrapperOnly.app", in: wrapperOnlyDirectory, useSymlink: false)
+        if case .singleApp(let app) = AppInstaller.inspectMountedDMG(at: wrapperOnlyDirectory) {
+            expect(app.name == "WrapperOnly.app", "没有 WrappedBundle 软链时扫描 Wrapper/*.app")
+        } else {
+            expect(false, "Wrapper/*.app 应识别为单应用")
+        }
+
+        let noExecDirectory = try fixture.directory("wrapped-no-exec")
+        _ = try fixture.wrappedApp("NoExec.app", in: noExecDirectory, executableMode: 0o644)
+        expect(AppInstaller.inspectMountedDMG(at: noExecDirectory) == .plainFiles,
+               "WrappedBundle 内层可执行文件缺少执行位时拒绝")
+
+        let outside = try fixture.directory("wrapped-outside")
+        _ = try fixture.wrappedApp("Outside.app", in: outside)
+        let escapeParent = try fixture.directory("wrapped-escape")
+        let escape = escapeParent.appendingPathComponent("Escape.app", isDirectory: true)
+        try fixture.fm.createDirectory(at: escape, withIntermediateDirectories: true)
+        try fixture.fm.createSymbolicLink(at: escape.appendingPathComponent("WrappedBundle"),
+                                          withDestinationURL: outside.appendingPathComponent("Outside.app"))
+        expect(AppInstaller.inspectMountedDMG(at: escapeParent) == .plainFiles,
+               "WrappedBundle 软链逃逸出外层包时拒绝")
+
+        // 逃逸 WrappedBundle 与合法 Wrapper/ 共存：存在即必须合法，禁止回退。
+        let coexistParent = try fixture.directory("wrapped-coexist")
+        let coexist = try fixture.wrappedApp("Coexist.app", in: coexistParent)
+        try fixture.fm.removeItem(at: coexist.appendingPathComponent("WrappedBundle"))
+        try fixture.fm.createSymbolicLink(at: coexist.appendingPathComponent("WrappedBundle"),
+                                          withDestinationURL: outside.appendingPathComponent("Outside.app"))
+        expect(AppInstaller.inspectMountedDMG(at: coexistParent) == .plainFiles,
+               "逃逸 WrappedBundle 与合法 Wrapper 共存时拒绝整包")
+
+        // Wrapper 内合法应用与逃逸软链共存：必须 fail-closed。
+        let wrapperEscapeParent = try fixture.directory("wrapper-escape")
+        let wrapperEscape = try fixture.wrappedApp("WrapperEscape.app", in: wrapperEscapeParent, useSymlink: false)
+        try fixture.fm.createSymbolicLink(at: wrapperEscape.appendingPathComponent("Wrapper/Escape.app"),
+                                          withDestinationURL: outside.appendingPathComponent("Outside.app"))
+        expect(AppInstaller.inspectMountedDMG(at: wrapperEscapeParent) == .plainFiles,
+               "Wrapper 内逃逸软链与合法应用共存时拒绝整包")
+
+        // WrappedBundle 指向自身（"."）：不得被当作合法内层包。
+        let selfParent = try fixture.directory("wrapped-self")
+        let selfApp = try fixture.wrappedApp("Self.app", in: selfParent, useSymlink: false)
+        try fixture.fm.createSymbolicLink(atPath: selfApp.appendingPathComponent("WrappedBundle").path,
+                                          withDestinationPath: ".")
+        expect(AppInstaller.inspectMountedDMG(at: selfParent) == .plainFiles,
+               "WrappedBundle 自引用时拒绝整包")
+    }
+}
+
+private func testSingleDirectoryWrapperPlan() {
+    installerScenario("single wrapper") { fixture in
+        let volume = try fixture.directory("volume")
+        let payload = try fixture.directory("volume/Payload")
+        let app = try fixture.app("Payload.app", in: payload)
+        let background = try fixture.directory("volume/.background")
+        try Data("bg".utf8).write(to: background.appendingPathComponent("background.png"))
+        try Data("x".utf8).write(to: volume.appendingPathComponent("Read Me.txt"))
+        if case .singleApp(let candidate) = AppInstaller.inspectMountedDMG(at: volume) {
+            expect(candidate.sourceURL == app, "单层包裹目录向下探测一层找到应用")
+        } else {
+            expect(false, "单层包裹目录应识别为单应用")
+        }
+
+        let packagesVolume = try fixture.directory("packages-volume")
+        let packageFolder = try fixture.directory("packages-volume/Installer")
+        try Data().write(to: packageFolder.appendingPathComponent("Setup.pkg"))
+        if case .installerPackages(let urls) = AppInstaller.inspectMountedDMG(at: packagesVolume) {
+            expect(urls.map(\.lastPathComponent) == ["Setup.pkg"], "单层包裹目录内的 pkg 也可识别")
+        } else {
+            expect(false, "单层包裹目录应识别安装包")
+        }
+
+        let ambiguous = try fixture.directory("ambiguous")
+        _ = try fixture.directory("ambiguous/One")
+        let two = try fixture.directory("ambiguous/Two")
+        _ = try fixture.app("Two.app", in: two)
+        expect(AppInstaller.inspectMountedDMG(at: ambiguous) == .plainFiles,
+               "多个同级子目录时不猜测安装载荷")
+
+        // 已被拒收的 .app 不能被当成包裹目录继续向下探测。
+        let rejectedParent = try fixture.directory("rejected-app")
+        let broken = try fixture.directory("rejected-app/Broken.app")
+        _ = try fixture.app("Inner.app", in: broken)
+        expect(AppInstaller.inspectMountedDMG(at: rejectedParent) == .plainFiles,
+               "拒收的 .app 不会被当作包裹目录穿透")
+    }
+}
+
+private func testMultiVolumeSelection() {
+    installerScenario("multi volume plans") { fixture in
+        let source = fixture.root.appendingPathComponent("multi.dmg")
+        let first = try fixture.directory("vol1")
+        let second = try fixture.directory("vol2")
+        try Data("readme".utf8).write(to: first.appendingPathComponent("Read Me.txt"))
+        let app = try fixture.app("Second.app", in: second)
+        let mounted = MountedDMG(source: source, deviceNode: "/dev/disk42", mountPoints: [first, second])
+        expect(mounted.mountPoint == first && mounted.mountPoints == [first, second], "多卷挂载保留返回顺序")
+        let (volume, plan) = AppInstaller.inspectMountedDMG(in: mounted)
+        if case .singleApp(let candidate) = plan {
+            expect(volume.mountPoint == second && candidate.name == "Second.app" && candidate.sourceURL == app,
+                   "首卷为普通文件时选用第二卷的应用并同步挂载点")
+        } else {
+            expect(false, "第二卷的应用应被选中")
+        }
+        expect(volume == mounted && volume.hashValue == mounted.hashValue, "卷顺序变化不影响挂载对象身份")
+
+        let firstVolume = try fixture.directory("vol-app")
+        _ = try fixture.app("First.app", in: firstVolume)
+        let both = MountedDMG(source: source, deviceNode: "/dev/disk43", mountPoints: [firstVolume, second])
+        let (chosen, chosenPlan) = AppInstaller.inspectMountedDMG(in: both)
+        if case .singleApp(let candidate) = chosenPlan {
+            expect(chosen.mountPoint == firstVolume && candidate.name == "First.app",
+                   "首卷含应用时保持首卷为浏览目标")
+        } else {
+            expect(false, "首卷应用应优先")
+        }
+        expect(mounted.mounting(first).mountPoints == mounted.mountPoints, "已经位于首位的卷不改变挂载顺序")
+    }
+}
+
+private func testDMGHiddenEntriesAndKinds() {
+    installerScenario("DMG hidden entries") { fixture in
+        let volume = try fixture.directory("volume")
+        let background = try fixture.directory("volume/.background")
+        try Data("bg".utf8).write(to: background.appendingPathComponent("background.png"))
+        let bg = try fixture.directory("volume/.bg")
+        try Data("bg".utf8).write(to: bg.appendingPathComponent("bg.png"))
+        try Data().write(to: volume.appendingPathComponent(".DS_Store"))
+        try Data("icon".utf8).write(to: volume.appendingPathComponent(".VolumeIcon.icns"))
+        let app = try fixture.app("Muse.app", in: volume, version: "15.1",
+                                  declaresExecutable: false, executableName: "Muse")
+        try Data().write(to: app.appendingPathComponent("Contents/.DS_Store"))
+        try fixture.fm.createSymbolicLink(atPath: volume.appendingPathComponent("Applications").path,
+                                          withDestinationPath: "/Applications")
+        try Data("hello".utf8).write(to: volume.appendingPathComponent("说明.txt"))
+
+        let entries = try DMGSession.listEntries(in: volume)
+        expect(entries.contains { $0.path == "Muse.app/" && FileKind($0).symbol == "app.fill" },
+               "列表把 .app 识别为应用包")
+        expect(entries.contains { $0.path == "Applications" && FileKind($0).symbol == "link" },
+               "列表把符号链接识别为链接")
+        let link = entries.first { $0.path == "Applications" }
+        expect(link?.helpText == "Applications → /Applications", "符号链接悬停提示显示目标")
+        expect(link.map { $0.accessibilityDescription.contains("/Applications") } == true,
+               "符号链接可访问性描述包含目标而不是大小")
+        expect(entries.allSatisfy { entry in
+            !entry.path.split(separator: "/").contains { $0.hasPrefix(".") }
+        }, "隐藏项及其子文件都不进入列表", "\(entries.map(\.path))")
+        expect(entries.contains { $0.path == "说明.txt" }, "普通文件仍可见")
+    }
+}
+
+private func testMuseStyleDMGInstall() {
+    installerScenario("Muse style DMG") { fixture in
+        let source = try fixture.directory("source")
+        _ = try fixture.app("Muse.app", in: source, version: "15.1", build: "15",
+                            declaresExecutable: false, executableName: "Muse", bundleName: "Muse")
+        try Data().write(to: source.appendingPathComponent(".DS_Store"))
+        try fixture.fm.createSymbolicLink(atPath: source.appendingPathComponent("Applications").path,
+                                          withDestinationPath: "/Applications")
+        let image = try fixture.image("Muse-15.1", from: source)
+        let mounted = try DMGSession.mount(image)
+        defer { DMGSession.detach(mounted) }
+        guard case .singleApp(let candidate) = AppInstaller.inspectMountedDMG(at: mounted.mountPoint) else {
+            return expect(false, "省略 CFBundleExecutable 的真实 DMG 识别为单应用")
+        }
+        expect(candidate.name == "Muse.app" && candidate.shortVersion == "15.1"
+               && candidate.displayName == "测试 Muse", "真实镜像读取应用名与版本")
+        let destination = try fixture.directory("Applications")
+        let installed = try AppInstaller.installApp(from: candidate.sourceURL, options: fixture.option(destination))
+        expect(fixture.fm.isExecutableFile(atPath: installed.appendingPathComponent("Contents/MacOS/Muse").path),
+               "回退识别的应用可正常安装并保留执行权限")
+    }
+}
+
+private func testWrappedBundleDMGInstall() {
+    installerScenario("wrapped DMG") { fixture in
+        let source = try fixture.directory("source")
+        _ = try fixture.wrappedApp("IOSApp.app", in: source)
+        let image = try fixture.image("wrapped", from: source)
+        let mounted = try DMGSession.mount(image)
+        defer { DMGSession.detach(mounted) }
+        guard case .singleApp(let candidate) = AppInstaller.inspectMountedDMG(at: mounted.mountPoint) else {
+            return expect(false, "真实 WrappedBundle 镜像识别为单应用")
+        }
+        expect(candidate.displayName == "包裹 IOSApp" && candidate.shortVersion == "3.0",
+               "真实 WrappedBundle 读取内层展示名与版本")
+        let destination = try fixture.directory("Applications")
+        let installed = try AppInstaller.installApp(from: candidate.sourceURL, options: fixture.option(destination))
+        expect(fixture.fm.isExecutableFile(atPath:
+                installed.appendingPathComponent("Wrapper/IOSApp.app/IOSApp").path),
+               "WrappedBundle 安装复制外层包并保留内层可执行权限")
+        expect(AppInstaller.inspectExistingApp(named: "IOSApp.app", in: destination)?.shortVersion == "3.0",
+               "安装后的 WrappedBundle 也能读取版本")
+    }
+}
+
+private func testSingleDirectoryWrapperDMG() {
+    installerScenario("wrapper dir DMG") { fixture in
+        let source = try fixture.directory("source")
+        let payload = try fixture.directory("source/Payload")
+        _ = try fixture.app("Payload.app", in: payload, version: "2.0")
+        let image = try fixture.image("wrapped-dir", from: source)
+        let mounted = try DMGSession.mount(image)
+        defer { DMGSession.detach(mounted) }
+        guard case .singleApp(let candidate) = AppInstaller.inspectMountedDMG(at: mounted.mountPoint) else {
+            return expect(false, "单层包裹目录的真实 DMG 识别为单应用")
+        }
+        expect(candidate.sourceURL.path.contains("/Payload/Payload.app"),
+               "包裹目录内的应用作为安装源")
+        let entries = try DMGSession.listEntries(in: mounted.mountPoint)
+        expect(entries.contains { $0.path == "Payload/" }, "浏览仍能从卷根进入包裹目录")
+    }
+}
+
 private func testDMGContentPlans() {
     installerScenario("DMG plans") { fixture in
         let packages = try fixture.directory("packages")
@@ -541,6 +898,8 @@ private func testDMGContentPlans() {
         try fixture.app("WrongType.app", in: multiple, packageType: "BNDL")
         try fixture.fm.createSymbolicLink(atPath: multiple.appendingPathComponent("Alias.app").path,
                                          withDestinationPath: "A.app")
+        let background = try fixture.directory("multiple/.background")
+        try Data("bg".utf8).write(to: background.appendingPathComponent("background.png"))
         let multipleImage = try DMGSession.mount(fixture.image("multi", from: multiple))
         defer { DMGSession.detach(multipleImage) }
         if case .multipleApps(let apps) = AppInstaller.inspectMountedDMG(at: multipleImage.mountPoint) {
@@ -548,6 +907,9 @@ private func testDMGContentPlans() {
         } else {
             expect(false, "真实多应用 DMG 分类")
         }
+        let multipleEntries = try DMGSession.listEntries(in: multipleImage.mountPoint)
+        expect(!multipleEntries.contains { $0.path.hasPrefix(".background") },
+               "真实镜像列表默认隐藏 .background", "\(multipleEntries.map(\.path))")
 
         let plain = try fixture.directory("plain")
         try Data().write(to: plain.appendingPathComponent("Data.txt"))
@@ -583,9 +945,10 @@ private func testDMGRelativePathsAndSize() {
         let alias = fixture.root.appendingPathComponent("alias")
         try fixture.fm.createSymbolicLink(atPath: alias.path, withDestinationPath: root.path)
         let entries = try DMGSession.listEntries(in: URL(fileURLWithPath: alias.path + "/./", isDirectory: true))
-        let paths = ["目录/", "目录/.Trashes/", "目录/.Trashes/内容.txt", unicodeName, "链接"].sorted()
+        let paths = ["目录/", unicodeName, "链接"].sorted()
         expect(entries.map { Data($0.path.utf8) } == paths.map { Data($0.utf8) },
-               "规范化卷路径后逐字节保留相对路径、排序和过滤规则", "\(entries.map(\.path))")
+               "规范化卷路径后逐字节保留相对路径、跳过隐藏目录并过滤 .DS_Store",
+               "\(entries.map(\.path))")
         expect(entries.first { $0.path == "链接" }?.symlinkTarget == "目录/.Trashes", "目录软链保留原目标")
         let size = try DMGSession.directorySize(at: root)
         expect(size == 8, "应用大小跳过 .DS_Store 且不跟随目录软链")
@@ -1028,6 +1391,13 @@ func runDMGInstallerTests() {
     testDMGBackendMounts()
     testDMGLicenseFallback()
     testDMGMultiPartitionFallback()
+    testAppBundleVariants()
+    testSingleDirectoryWrapperPlan()
+    testMultiVolumeSelection()
+    testDMGHiddenEntriesAndKinds()
+    testMuseStyleDMGInstall()
+    testWrappedBundleDMGInstall()
+    testSingleDirectoryWrapperDMG()
     testDMGContentPlans()
     testLocalizedDisplayNames()
     testDMGRelativePathsAndSize()

@@ -193,6 +193,8 @@ extension FileKind {
     var tint: Color {
         switch self {
         case .folder: return Color(hex: 0x3B82F6)
+        case .appBundle: return Color(hex: 0x0E86B8)
+        case .symlink: return Color(hex: 0x7A8799)
         case .archive: return Palette.brand
         case .image: return Color(hex: 0xF59E0B)
         case .pdf: return Color(hex: 0xE5484D)
@@ -318,6 +320,10 @@ extension View {
 
 extension ArchiveEntry {
     var accessibilityDescription: String {
-        isDirectory ? "文件夹" : "文件，\(displaySize)"
+        if isSymlink {
+            return symlinkTarget.map { "符号链接，指向 \($0)" } ?? "符号链接"
+        }
+        if isDirectory { return isAppBundle ? "应用程序包" : "文件夹" }
+        return "文件，\(displaySize)"
     }
 }

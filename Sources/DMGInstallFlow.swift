@@ -14,15 +14,36 @@ extension DMGSession {
         return url
     }
 
-    static func validateDirectoryExport(_ directory: String, entries: [ArchiveEntry], in mounted: MountedDMG) throws {
-        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+    /// 拖动导出目录前检查其中所有软链。不能依赖浏览列表：列表默认隐藏 `.` 开头的条目，
+    /// 直接在卷上枚举真实内容才不会漏掉隐藏目录里的逃逸软链。软链必须收集后统一校验，
+    /// 逐条校验看不出 2 跳循环与多跳组合。
+    static func validateDirectoryExport(_ directory: String, in mounted: MountedDMG) throws {
         let root = try entryURL(directory, in: mounted)
-        for entry in entries where entry.path.hasPrefix(prefix) {
-            guard let target = entry.symlinkTarget else { continue }
-            let relative = String(entry.path.dropFirst(prefix.count))
-            try ArchivePathGuard.validateSymlink(target, at: relative)
-            try ArchivePathGuard.validateContained(entryURL(entry.path, in: mounted), within: root)
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let prefixLength = prefix.utf8.count
+        var readError: Error?
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey],
+                                                         errorHandler: { _, error in
+                                                             readError = error
+                                                             return false
+                                                         }) else {
+            throw ArchiveError.unsafePath(directory)
         }
+        var links: [(path: String, target: String)] = []
+        for case let file as URL in files {
+            if Task.isCancelled { throw ArchiveError.cancelled }
+            guard try file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true else { continue }
+            try ArchivePathGuard.validateContained(file.resolvingSymlinksInPath(), within: root)
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: file.path)
+            let filePath = file.path
+            let relative = filePath.utf8.starts(with: prefix.utf8)
+                ? String(decoding: filePath.utf8.dropFirst(prefixLength), as: UTF8.self)
+                : file.pathComponents.suffix(files.level).joined(separator: "/")
+            links.append((relative, target))
+        }
+        if let readError { throw readError }
+        try ArchivePathGuard.validateSymlinks(links)
     }
 
     private struct SelectionTrieNode {
@@ -35,8 +56,9 @@ extension DMGSession {
     static func selectEntries(_ entries: [ArchiveEntry], matching paths: [String]) -> [ArchiveEntry] {
         if paths.isEmpty {
             return entries.filter { entry in
-                // The conventional drag-to-install shortcut points outside the volume.
-                entry.path != "Applications" || entry.symlinkTarget != "/Applications"
+                // 卷根顶层指向 /Applications 的拖放快捷方式（名字可能是 Applications、
+                // 应用程序或空格）在全部解压时一律跳过。显式单选仍交给路径守卫拦截。
+                !(entry.isSymlink && entry.symlinkTarget == "/Applications" && isVolumeRootItem(entry.path))
             }
         }
         var nodes: [SelectionTrieNode] = [SelectionTrieNode()]
@@ -128,6 +150,11 @@ extension DMGSession {
                 }
             }()
         }
+    }
+
+    private static func isVolumeRootItem(_ path: String) -> Bool {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        return !trimmed.isEmpty && !trimmed.contains("/")
     }
 
     static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,

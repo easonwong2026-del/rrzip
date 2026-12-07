@@ -192,14 +192,9 @@ extension ArchiveModel {
         guard volume?.beginReading() != false else { return (nil, .sourceChanged) }
         if let volume, entry.isDirectory {
             do {
-                let frame = source.frame
-                if frame.entriesLoaded {
-                    try DMGSession.validateDirectoryExport(entry.path, entries: frame.entries, in: volume.mounted)
-                } else {
-                    try await volume.readInBackground { mounted in
-                        let entries = try DMGSession.listEntries(in: mounted.mountPoint)
-                        try DMGSession.validateDirectoryExport(entry.path, entries: entries, in: mounted)
-                    }
+                // 直接在卷上枚举软链，隐藏目录里的逃逸链接也不会因为列表过滤而漏检。
+                try await volume.readInBackground { mounted in
+                    try DMGSession.validateDirectoryExport(entry.path, in: mounted)
                 }
             } catch {
                 volume.endReading()
