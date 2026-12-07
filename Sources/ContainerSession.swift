@@ -52,7 +52,7 @@ enum ContainerOperations {
             try zip(mounted.mountPoints, prefixes(mounted)).flatMap { point, prefix in
                 try DMGSession.listEntries(in: point, jobID: jobID).map {
                     ArchiveEntry(path: prefix + $0.path, size: $0.size, modified: $0.modified, mode: $0.mode,
-                                 modifiedDate: $0.modifiedDate, symlinkTarget: $0.symlinkTarget)
+                                 modifiedDate: $0.modifiedDate, kind: $0.kind)
                 }
             }
         }
@@ -99,7 +99,7 @@ enum ContainerOperations {
                     throw ArchiveError.tool("磁盘映像中未找到「\(prefix + missing)」")
                 }
                 let selected = DMGSession.selectEntries(list, matching: paths)
-                try DMGSession.validateCopyEntries(selected)
+                try DMGSession.validateCopyEntries(selected, explicitlySelected: !entries.isEmpty)
                 return (point, prefix, selected)
             }
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)

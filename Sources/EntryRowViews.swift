@@ -47,7 +47,7 @@ struct EntryRow: View {
                 }
             }
 
-            if entry.isArchive && !entry.isDirectory && !entry.isSymlink {
+            if entry.isArchive {
                 // 只是一条提示：以前用「嵌套」胶囊，34pt 全是从文件名那里借的
                 Image(systemName: "shippingbox.fill")
                     .font(.system(size: 8.5, weight: .semibold))
@@ -57,8 +57,7 @@ struct EntryRow: View {
 
             Spacer(minLength: Space.m)
 
-            // 目录和符号链接都没有可比的逻辑大小，显示破折号比 13 B 更诚实。
-            Text(entry.isDirectory || entry.isSymlink ? "—" : entry.displaySize)
+            Text(entry.sizeColumnText)
                 .font(TypeScale.data())
                 .foregroundStyle(.secondary)
                 .frame(width: Metrics.sizeColumn, alignment: .trailing)
@@ -101,6 +100,7 @@ struct EntryRow: View {
                 model.prepareContextSelection(entry)
                 model.activate(entry)
             }
+            .disabled(entry.isLinkLike)
             Button(group > 1 ? "解压 \(group) 项到…" : "解压到…") {
                 model.prepareContextSelection(entry)
                 model.extractSelection()
@@ -109,13 +109,13 @@ struct EntryRow: View {
                 model.prepareContextSelection(entry)
                 SaveAsFlow.present(entry, model: model)
             }
-            .disabled(entry.isDirectory || group > 1)
+            .disabled(!entry.isRegularFile || group > 1)
             Divider()
             Button("加入暂存区") {
                 model.prepareContextSelection(entry)
                 model.addSelectionToStash()
             }
-            .disabled(entry.isDirectory)
+            .disabled(!entry.isRegularFile)
             Button("加入文件…") { model.addFiles() }
                 .disabled(model.isNested)
             Button(group > 1 ? "删除这 \(group) 项…" : "从压缩包删除…") {
@@ -219,13 +219,6 @@ struct IconTile: View {
 
     @State var hovering = false
 
-    private var iconSubtitle: String {
-        if entry.isSymlink { return "链接" }
-        if entry.isAppBundle { return "应用" }
-        if entry.isDirectory { return "文件夹" }
-        return entry.displaySize
-    }
-
     var body: some View {
         VStack(spacing: 5) {
             EntryThumbnail(entry: entry, model: model, side: 64, corner: 10)
@@ -238,7 +231,7 @@ struct IconTile: View {
                 .truncationMode(.middle)
                 .frame(height: 27, alignment: .top)
 
-            Text(iconSubtitle)
+            Text(entry.kindDisplayName)
                 .font(.system(size: 9.5).monospacedDigit())
                 .foregroundStyle(.tertiary)
         }

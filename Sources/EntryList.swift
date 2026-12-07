@@ -32,7 +32,7 @@ extension ContentView {
                     .overlay(alignment: .trailing) {
                         // 太窄时浮层会把列表压没，此时只保留空格快速查看
                         if proxy.size.width >= Layout.overlayPreviewMinWidth,
-                           let entry = model.selectedEntry, !entry.isDirectory {
+                           let entry = model.selectedEntry, entry.kind != .directory {
                             compactPreview
                                 .padding(.trailing, Space.l)
                                 .padding(.top, Space.l)
@@ -404,7 +404,7 @@ extension ContentView {
                 .help("解压选中的 \(model.selection.count) 项到文件夹…")
             if let entry = model.selectedEntry,
                SaveAsFlow.allowsSingleFileExport(selectionCount: model.selection.count,
-                                                 isDirectory: entry.isDirectory) {
+                                                 entry: entry) {
                 Button("另存为…") { exportSelected() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -424,7 +424,7 @@ extension ContentView {
         // 多选不静默只存第一个：批量走「解压选中项」或暂存区导出
         guard let entry = model.selectedEntry,
               SaveAsFlow.allowsSingleFileExport(selectionCount: model.selection.count,
-                                                isDirectory: entry.isDirectory)
+                                                entry: entry)
         else { return }
         SaveAsFlow.present(entry, model: model)
     }

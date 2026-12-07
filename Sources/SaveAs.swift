@@ -103,14 +103,14 @@ enum SaveAsFlow {
     /// 只有「恰好一个普通文件」才走单文件另存为。
     /// 多选以前会静默只存第一个，现在一律交给「解压选中项」或暂存区导出。
     nonisolated static func allowsSingleFileExport(selectionCount: Int,
-                                                   isDirectory: Bool) -> Bool {
-        selectionCount == 1 && !isDirectory
+                                                   entry: ArchiveEntry) -> Bool {
+        selectionCount == 1 && entry.isRegularFile
     }
 
     /// 单个文件的「另存为」。目录和多选不走这里。
     /// 目录用「解压到文件夹」，多选用暂存区导出，避免隐式只保存第一项。
     static func present(_ entry: ArchiveEntry, model: ArchiveModel) {
-        guard allowsSingleFileExport(selectionCount: 1, isDirectory: entry.isDirectory) else { return }
+        guard allowsSingleFileExport(selectionCount: 1, entry: entry) else { return }
         let mountedSource = model.current?.installation?.volume == nil ? nil : model.makePayloadSource()
 
         let panel = NSSavePanel()

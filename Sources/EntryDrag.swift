@@ -29,6 +29,7 @@ enum EntryDrag {
         let archive: URL
         let path: String
         let size: Int64
+        let kind: EntryKind
     }
 
     /// 一次拖拽的全部产物：给 `NSDraggingItem` 的 provider、兑现者、令牌。
@@ -157,7 +158,7 @@ enum EntryDrag {
     @MainActor static func receiveStashDrop(_ providers: [NSItemProvider], model: ArchiveModel) async {
         for provider in providers {
             guard let item = await draggedEntry(for: provider) else { continue }
-            model.addToStash(archive: item.archive, path: item.path, size: item.size)
+            model.addToStash(item)
         }
     }
 
@@ -174,7 +175,7 @@ enum EntryDrag {
         for provider in tokenProviders {
             startTokenRead(provider) { item in
                 guard let item else { return }
-                model.addToStash(archive: item.archive, path: item.path, size: item.size)
+                model.addToStash(item)
             }
         }
         return true
@@ -298,7 +299,7 @@ enum EntryDrag {
     @MainActor static func makeDrag(for entry: ArchiveEntry, model: ArchiveModel) -> Drag? {
         guard let source = model.makePayloadSource(), source.identity != nil else { return nil }
         let token = beginDrag(DraggedEntry(archive: source.frame.archive, path: entry.path,
-                                           size: entry.size))
+                                           size: entry.size, kind: entry.kind))
         let promise = Promise(entry: entry, model: model, source: source)
         let provider = NSFilePromiseProvider(fileType: promisedFileType(for: entry).identifier,
                                              delegate: promise)

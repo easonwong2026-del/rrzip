@@ -174,7 +174,7 @@ extension ArchiveModel {
     /// 把当前选中项放进暂存区
     func addSelectionToStash() {
         guard let frame = current else { return }
-        let items = selectionOrder.filter { selection.contains($0.id) }
+        let items = selectionOrder.filter { $0.isRegularFile && selection.contains($0.id) }
         guard !items.isEmpty else { return }
         var existingPaths = Set<String>()
         existingPaths.reserveCapacity(stash.count)
@@ -183,7 +183,7 @@ extension ArchiveModel {
         }
         var added: [StashItem] = []
         added.reserveCapacity(items.count)
-        for entry in items where !entry.isDirectory {
+        for entry in items {
             if existingPaths.insert(entry.path).inserted {
                 added.append(StashItem(archive: frame.archive, path: entry.path, size: entry.size))
             }
@@ -197,7 +197,12 @@ extension ArchiveModel {
         selection = []
     }
 
-    /// 拖拽加入：按包内路径登记，不需要先把文件解出来
+    /// 用拖拽源登记的条目类型判断，跨窗口也无需解压或重新列目录。
+    func addToStash(_ item: EntryDrag.DraggedEntry) {
+        guard item.kind == .regularFile else { return }
+        addToStash(archive: item.archive, path: item.path, size: item.size)
+    }
+
     func addToStash(archive: URL, path: String, size: Int64) {
         guard !path.hasSuffix("/") else { return }
         if !stash.contains(where: { $0.archive == archive && $0.path == path }) {

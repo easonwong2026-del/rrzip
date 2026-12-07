@@ -54,7 +54,7 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
             close()
             return
         }
-        guard let entry, !entry.isDirectory else { return }
+        guard let entry, entry.isRegularFile else { return }
 
         let id = UUID()
         requestID = id

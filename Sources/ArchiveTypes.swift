@@ -3,8 +3,17 @@
 //
 import Foundation
 
+enum PackageKind: Hashable, Sendable {
+    case app, installer, bundle
+}
+
+enum EntryKind: Hashable, Sendable {
+    case regularFile, directory, package(PackageKind)
+    case symlink(target: String?), alias(target: String?)
+}
+
 /// 一层归档的条目
-struct ArchiveEntry: Identifiable, Hashable {
+struct ArchiveEntry: Identifiable, Hashable, Sendable {
     /// 用路径做标识：刷新列表后选中状态不会丢
     var id: String { path }
     let path: String
@@ -12,16 +21,29 @@ struct ArchiveEntry: Identifiable, Hashable {
     let modified: String
     let mode: String
     let modifiedDate: Date?
-    let symlinkTarget: String?
+    let kind: EntryKind
 
     init(path: String, size: Int64, modified: String, mode: String,
-         modifiedDate: Date? = nil, symlinkTarget: String? = nil) {
+         modifiedDate: Date? = nil, symlinkTarget: String? = nil, kind: EntryKind? = nil) {
         self.path = path
         self.size = size
         self.modified = modified
         self.mode = mode
         self.modifiedDate = modifiedDate
-        self.symlinkTarget = symlinkTarget
+        if let kind {
+            self.kind = kind
+        } else if mode.utf8.first == 0x6C || symlinkTarget != nil {
+            self.kind = .symlink(target: symlinkTarget)
+        } else if mode.utf8.first == 0x64 || path.utf8.last == 0x2F {
+            switch Self.pathExtension(path) {
+            case "app": self.kind = .package(.app)
+            case "pkg", "mpkg": self.kind = .package(.installer)
+            case "bundle", "framework", "prefpane": self.kind = .package(.bundle)
+            default: self.kind = .directory
+            }
+        } else {
+            self.kind = .regularFile
+        }
     }
 
     var name: String {
@@ -44,7 +66,9 @@ struct ArchiveEntry: Identifiable, Hashable {
         return String(path[start..<end])
     }
 
-    var ext: String {
+    var ext: String { Self.pathExtension(path) }
+
+    private static func pathExtension(_ path: String) -> String {
         let utf8 = path.utf8
         var end = utf8.endIndex
         while end > utf8.startIndex {
@@ -85,15 +109,54 @@ struct ArchiveEntry: Identifiable, Hashable {
         return ""
     }
 
-    var isDirectory: Bool { mode.utf8.first == 0x64 || path.utf8.last == 0x2F }
-    var isSymlink: Bool { mode.utf8.first == 0x6C || symlinkTarget != nil }
-    var isAppBundle: Bool { isDirectory && !isSymlink && ext == "app" }
-    var isArchive: Bool { ArchiveKind.isArchive(ext: ext) }
+    var isDirectory: Bool { kind == .directory || isPackage }
+    var isPackage: Bool { if case .package = kind { return true }; return false }
+    var isRegularFile: Bool { kind == .regularFile }
+    var isSymlink: Bool { if case .symlink = kind { return true }; return false }
+    var isAlias: Bool { if case .alias = kind { return true }; return false }
+    var isLinkLike: Bool { isSymlink || isAlias }
+    var isAppBundle: Bool { kind == .package(.app) }
+    var isArchive: Bool { isRegularFile && ArchiveKind.isArchive(ext: ext) }
 
-    /// 行悬停提示：符号链接带上目标，避免只看到 `13 B` 的文档名。
+    var symlinkTarget: String? {
+        if case let .symlink(target) = kind { return target }
+        return nil
+    }
+
+    var linkTarget: String? {
+        if case let .alias(target) = kind { return target }
+        return symlinkTarget
+    }
+
+    /// 点目录下的条目也要从搜索和目录树中隐藏。
+    static func isHiddenPath(_ path: String) -> Bool {
+        var atStart = true
+        for byte in path.utf8 {
+            if atStart && byte == 0x2E { return true }
+            atStart = byte == 0x2F
+        }
+        return false
+    }
+
+    var sizeColumnText: String { isRegularFile ? displaySize : "—" }
+    var previewSizeText: String { isLinkLike ? sizeColumnText : kindDisplayName }
+
+    var kindDisplayName: String {
+        switch kind {
+        case .regularFile: return displaySize
+        case .directory: return "文件夹"
+        case .package(.app): return "应用程序"
+        case .package(.installer): return "安装包"
+        case .package(.bundle): return "软件包"
+        case .symlink: return "符号链接"
+        case .alias: return "替身"
+        }
+    }
+
     var helpText: String {
-        guard let symlinkTarget else { return path }
-        return "\(path) → \(symlinkTarget)"
+        guard isLinkLike else { return path }
+        if let linkTarget { return "\(path) → \(linkTarget)" }
+        return "\(path) · \(kindDisplayName)"
     }
 
     private static func lowercasedASCIIFast(

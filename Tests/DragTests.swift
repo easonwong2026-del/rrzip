@@ -394,7 +394,8 @@ private func testTokenIdentifiesInternalDrops() {
         }
         expect(EntryDrag.activeTokenCount == 1, "登记表只留最新一条会话", "\(EntryDrag.activeTokenCount)")
         expect(EntryDrag.draggedEntry(forToken: first.token) == nil, "上一条会话的令牌已作废")
-        expect(EntryDrag.draggedEntry(forToken: drag.token) == EntryDrag.DraggedEntry(archive: zip, path: "照片/", size: photos.size),
+        let folderDrag = EntryDrag.DraggedEntry(archive: zip, path: photos.path, size: photos.size, kind: photos.kind)
+        expect(EntryDrag.draggedEntry(forToken: drag.token) == folderDrag,
                "令牌反查出登记的条目")
 
         // 2. drop 侧：从暂存板项建出来的 provider 读令牌反查（目录没有载荷，也只能靠令牌）
@@ -408,7 +409,7 @@ private func testTokenIdentifiesInternalDrops() {
         expect(!dropSide.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
                "drop 侧 provider 上没有文件 URL（识别不走 URL）")
         let found = lookup(dropSide)
-        expect(found == EntryDrag.DraggedEntry(archive: zip, path: "照片/", size: photos.size),
+        expect(found == folderDrag,
                "drop 侧按令牌识别出内部拖拽", found?.path ?? "nil")
 
         // 3. 跨窗进共享暂存：另一个窗口的模型按同一条令牌登记，不解压
@@ -422,7 +423,7 @@ private func testTokenIdentifiesInternalDrops() {
             expect(false, "另一窗口按令牌识别")
             return
         }
-        other.addToStash(archive: item.archive, path: item.path, size: item.size)
+        other.addToStash(item)
         expect(other.stash.count == 1 && other.stash.first?.path == "说明.txt", "跨窗：另一窗口按令牌识别并进暂存")
         expect(other.isStashVisible, "暂存条自动显示")
         expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0 && !ScratchUsage.shared.isWorking,
@@ -436,7 +437,8 @@ private func testTokenIdentifiesInternalDrops() {
         expect(lookup(NSItemProvider(contentsOf: zip)!) == nil, "访达拖进来的文件不算内部拖拽")
         expect(lookup(tokenProvider("00000000-0000-0000-0000-000000000000")) == nil, "猜错的令牌不算内部拖拽")
         expect(lookup(NSItemProvider()) == nil, "什么都没有的 provider 不算内部拖拽")
-        expect(lookup(tokenProvider(fileDrag.token)) == EntryDrag.DraggedEntry(archive: zip, path: "说明.txt", size: entry.size),
+        expect(lookup(tokenProvider(fileDrag.token))
+               == EntryDrag.DraggedEntry(archive: zip, path: entry.path, size: entry.size, kind: entry.kind),
                "拖拽进行中：拿着真令牌来的 provider 算内部拖拽")
 
         // 5. 拖拽结束（完成 / 取消 / 失败）：令牌立刻作废，拿着同一个令牌再来也不算
@@ -568,6 +570,23 @@ private func testStashBarOnlyAcceptsTokenDrops() {
                "\(model.stash.map(\.path))")
         expect(model.isStashVisible, "暂存条自动显示")
         expect(model.cachedPayloadCount == 0 && model.payloadDirectoryCountOnDisk == 0, "进暂存不解压")
+
+        let other = ArchiveModel()
+        for kind: EntryKind in [.symlink(target: "说明.txt"), .alias(target: "/Applications")] {
+            let link = ArchiveEntry(path: "快捷方式", size: 1, modified: "", mode: "-", kind: kind)
+            guard let drag = EntryDrag.makeDrag(for: link, model: model) else {
+                return expect(false, "装配 \(link.kindDisplayName) 拖拽")
+            }
+            defer { EntryDrag.endDrag(drag.token) }
+            let provider = tokenProvider(drag.token)
+            done = false
+            Task {
+                await EntryDrag.receiveStashDrop([provider], model: other)
+                done = true
+            }
+            expect(waitUntil(5) { done } && other.stash.isEmpty && !other.isStashVisible,
+                   "另一窗口的暂存条不登记\(link.kindDisplayName)")
+        }
     }
 }
 
@@ -1825,10 +1844,8 @@ private func testCollidingSourcesStaySeparate() {
         try? fm.setAttributes([.modificationDate: stampA], ofItemAtPath: pathA.path)
 
         // 回归用例的前提：这对归档在旧的字符串键下确实撞成同一个键
-        let legacyA = ThumbnailStore.cacheKey(archivePath: pathA.path, size: Int64(sizeA),
-                                             modified: stampA, entry: "x.txt", maxPixel: 0)
-        let legacyB = ThumbnailStore.cacheKey(archivePath: pathB.path, size: Int64(sizeB),
-                                             modified: stampB, entry: entryInB, maxPixel: 0)
+        let legacyA = "\(pathA.path)|\(stampAMs)|\(sizeA)|x.txt|0"
+        let legacyB = "\(pathB.path)|\(stampBMs)|\(sizeB)|\(entryInB)|0"
         expect(legacyA == legacyB, "这对归档在旧的字符串键下确实碰撞（用例前提）")
 
         // a) 缓存不跨来源命中：先导出 A，再导出 B
@@ -2246,7 +2263,7 @@ private func testEndDragDelaysTokenInvalidation() {
             return
         }
         let token = EntryDrag.beginDrag(
-            EntryDrag.DraggedEntry(archive: source.frame.archive, path: entry.path, size: entry.size)
+            EntryDrag.DraggedEntry(archive: source.frame.archive, path: entry.path, size: entry.size, kind: entry.kind)
         )
         expect(EntryDrag.activeTokenCount == 1, "拖拽开始时登记了令牌")
 

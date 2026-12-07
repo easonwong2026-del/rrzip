@@ -287,7 +287,8 @@ extension ArchiveModel {
         guard volume.isAvailable, !payloads.isLocked(volume.mounted.source),
               let url = try? DMGSession.entryURL(entry.path, in: volume.mounted),
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey]),
-              entry.isDirectory ? values.isDirectory == true : values.isRegularFile == true else { return nil }
+              entry.isDirectory ? values.isDirectory == true
+                  : entry.isRegularFile && values.isRegularFile == true else { return nil }
         return url
     }
 

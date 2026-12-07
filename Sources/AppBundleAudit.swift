@@ -262,24 +262,22 @@ enum AppBundleRecognizer {
         return info.st_mode & S_IFMT == S_IFREG
     }
 
-    /// 从受信根到目标逐段 lstat，任何一段是软链都拒绝。
+    /// 从受信根下一层到目标逐段 lstat，任何一段是软链都拒绝。
     /// 绝不先调用会跟随末端软链的 `resolvingSymlinksInPath()` 再判断。
     static func noSymlinkAncestors(_ url: URL, within root: URL) -> Bool {
         let base = root.standardizedFileURL
         let target = url.standardizedFileURL
         let basePath = base.path
         let targetPath = target.path
-        guard targetPath == basePath || targetPath.hasPrefix(basePath.hasSuffix("/") ? basePath : basePath + "/") else {
-            return false
-        }
-        // Darwin 的固定系统别名允许映射，调用方传入的其他祖先必须是物理目录。
-        let parts = targetPath.split(separator: "/")
-        var current = ""
-        for (index, component) in parts.enumerated() {
-            if index == 0, ["var", "tmp", "etc"].contains(component) { current = "/private" }
-            current += "/" + component
+        if targetPath == basePath { return true }
+        let prefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        guard targetPath.hasPrefix(prefix) else { return false }
+        var current = prefix
+        for component in targetPath.dropFirst(prefix.count).split(separator: "/") {
+            current += component
             var info = stat()
             guard lstat(current, &info) == 0, info.st_mode & S_IFMT != S_IFLNK else { return false }
+            current += "/"
         }
         return true
     }

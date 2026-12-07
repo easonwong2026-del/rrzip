@@ -121,6 +121,7 @@ enum Metrics {
     static let radiusPill: CGFloat = 4
     static let radiusRow: CGFloat = 6
     static let radiusThumb: CGFloat = 8
+    static let previewPackageIcon: CGFloat = 64
     static let radiusIconTile: CGFloat = 9
     static let radiusCard: CGFloat = 10
     static let radiusHero: CGFloat = 18
@@ -193,8 +194,8 @@ extension FileKind {
     var tint: Color {
         switch self {
         case .folder: return Color(hex: 0x3B82F6)
-        case .appBundle: return Color(hex: 0x0E86B8)
-        case .symlink: return Color(hex: 0x7A8799)
+        case .appBundle, .package: return Color(hex: 0x0E86B8)
+        case .symlink, .alias: return Color(hex: 0x7A8799)
         case .archive: return Palette.brand
         case .image: return Color(hex: 0xF59E0B)
         case .pdf: return Color(hex: 0xE5484D)
@@ -320,10 +321,7 @@ extension View {
 
 extension ArchiveEntry {
     var accessibilityDescription: String {
-        if isSymlink {
-            return symlinkTarget.map { "符号链接，指向 \($0)" } ?? "符号链接"
-        }
-        if isDirectory { return isAppBundle ? "应用程序包" : "文件夹" }
-        return "文件，\(displaySize)"
+        if let linkTarget { return "\(kindDisplayName)，指向 \(linkTarget)" }
+        return isRegularFile ? "文件，\(displaySize)" : kindDisplayName
     }
 }

@@ -55,12 +55,7 @@ extension DMGSession {
     /// 消除逐层 `String(path[..<slash])` 拷贝与前缀全量哈希的 O(N·D²) 开销。
     static func selectEntries(_ entries: [ArchiveEntry], matching paths: [String]) -> [ArchiveEntry] {
         if paths.isEmpty {
-            return entries.filter { entry in
-                // 卷根顶层指向 /Applications 的拖放快捷方式（名字可能是 Applications、
-                // 应用程序或空格）在全部解压时一律跳过。显式单选仍交给路径守卫拦截。
-                !(entry.isSymlink && ["/Applications", "/Applications/"].contains(entry.symlinkTarget ?? "")
-                  && isVolumeRootItem(entry.path))
-            }
+            return entries.filter { !isApplicationsShortcut($0) }
         }
         var nodes: [SelectionTrieNode] = [SelectionTrieNode()]
         nodes.reserveCapacity(paths.count * 2 + 1)
@@ -153,9 +148,12 @@ extension DMGSession {
         }
     }
 
-    private static func isVolumeRootItem(_ path: String) -> Bool {
-        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
-        return !trimmed.isEmpty && !trimmed.contains("/")
+    private static func isApplicationsShortcut(_ entry: ArchiveEntry) -> Bool {
+        guard let target = entry.linkTarget, target == "/Applications" || target == "/Applications/" else {
+            return false
+        }
+        let path = entry.path.hasSuffix("/") ? entry.path.dropLast() : entry.path[...]
+        return !path.isEmpty && !path.contains("/")
     }
 
     static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,
@@ -164,15 +162,18 @@ extension DMGSession {
         try paths.forEach { try ArchivePathGuard.validateRelative($0) }
         let items = selectEntries(entries, matching: paths)
         if !paths.isEmpty, items.isEmpty { throw ArchiveError.tool("镜像中未找到选中的项目") }
-        try validateCopyEntries(items)
+        try validateCopyEntries(items, explicitlySelected: !paths.isEmpty)
         try copySelectedEntries(items, in: mounted, to: destination, onConflict: onConflict,
                                 jobID: jobID, progress: progress)
     }
 
-    static func validateCopyEntries(_ items: [ArchiveEntry]) throws {
+    static func validateCopyEntries(_ items: [ArchiveEntry], explicitlySelected: Bool) throws {
         for entry in items {
             try ArchivePathGuard.validateRelative(entry.path)
             guard entry.mode != "?" else { throw ArchiveError.unsafePath(entry.path) }
+            if explicitlySelected, entry.isAlias, isApplicationsShortcut(entry) {
+                throw ArchiveError.unsafePath(entry.path)
+            }
         }
         try ArchivePathGuard.validateSymlinks(items.compactMap { entry in
             entry.symlinkTarget.map { (entry.path, $0) }

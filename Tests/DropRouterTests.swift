@@ -371,7 +371,7 @@ private func testInternalTokenNeverHighlightsOrTakesOver() {
         return
     }
     let token = EntryDrag.beginDrag(
-        EntryDrag.DraggedEntry(archive: source.frame.archive, path: entry.path, size: entry.size)
+        EntryDrag.DraggedEntry(archive: source.frame.archive, path: entry.path, size: entry.size, kind: entry.kind)
     )
     defer { EntryDrag.endDrag(token) }
     let provider = RecordingProvider(token: token)

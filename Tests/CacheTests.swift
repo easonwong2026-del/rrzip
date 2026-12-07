@@ -27,41 +27,31 @@ private func makePNG(at url: URL, side: Int = 8) -> Bool {
 /// 缓存键必须带上包的身份：同名包被替换后不能命中旧缩略图
 func testThumbnailCacheKeyIdentity() {
     print("缩略图缓存 · 键")
-    let stamp = Date(timeIntervalSince1970: 1_700_000_000)
-    let base = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/照片.zip", size: 1_024, modified: stamp, entry: "a.jpg", maxPixel: 160
-    )
-
-    let same = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/照片.zip", size: 1_024, modified: stamp, entry: "a.jpg", maxPixel: 160
-    )
-    expect(base == same, "同一个包的同一个条目可以复用")
-
-    let otherSize = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/照片.zip", size: 2_048, modified: stamp, entry: "a.jpg", maxPixel: 160
-    )
-    expect(base != otherSize, "内容换了（大小变）就换键")
-
-    let otherTime = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/照片.zip", size: 1_024,
-        modified: stamp.addingTimeInterval(0.001), entry: "a.jpg", maxPixel: 160
-    )
-    expect(base != otherTime, "同一秒内被替换也认得出来（毫秒精度）")
-
-    let otherArchive = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/文档.zip", size: 1_024, modified: stamp, entry: "a.jpg", maxPixel: 160
-    )
-    expect(base != otherArchive, "不同包的同名条目不串图")
-
-    let otherPixel = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/照片.zip", size: 1_024, modified: stamp, entry: "a.jpg", maxPixel: 320
-    )
-    expect(base != otherPixel, "尺寸档位仍然分开")
-
-    let unknown = ThumbnailStore.cacheKey(
-        archivePath: "/tmp/照片.zip", size: nil, modified: nil, entry: "a.jpg", maxPixel: 160
-    )
-    expect(unknown.contains("|0|0|"), "读不到属性时退化成稳定键，不崩", unknown)
+    MainActor.assumeIsolated {
+        let store = ThumbnailStore()
+        let model = ArchiveModel()
+        let url = fixtures.appendingPathComponent("basic.zip")
+        let identity = PayloadCache.SourceIdentity.capture(url)
+        let other = PayloadCache.SourceIdentity.capture(fixtures.appendingPathComponent("bundle.tgz"))
+        expect(identity != nil && other != nil && identity != other, "两份真实归档源身份不同")
+        let entry = ArchiveEntry(path: "a.jpg", size: 1, modified: "", mode: "-")
+        let frame = ArchiveModel.Frame(archive: url, entries: [entry], engine: .libarchive, expectedIdentity: identity)
+        model.trail = [frame]
+        let base = store.key(for: entry, model: model, maxPixel: 160)
+        expect(base != nil && base == store.key(for: entry, model: model, maxPixel: 160), "同一请求复用缓存键")
+        expect(base != store.key(for: entry, model: model, maxPixel: 320), "尺寸档位分开")
+        model.trail = [.init(archive: url, entries: [entry], engine: .libarchive, expectedIdentity: other)]
+        expect(base != store.key(for: entry, model: model, maxPixel: 160), "同路径替换后使用新的源身份")
+        let otherURL = url.deletingLastPathComponent().appendingPathComponent("另一个.zip")
+        model.trail = [.init(archive: otherURL, entries: [entry], engine: .libarchive, expectedIdentity: identity)]
+        expect(base != store.key(for: entry, model: model, maxPixel: 160), "不同包的同名条目不串图")
+        model.trail = [.init(archive: url, entries: [entry], engine: .libarchive)]
+        let fallback = store.key(for: entry, model: model, maxPixel: 160)
+        expect(fallback != nil && fallback == store.key(for: entry, model: model, maxPixel: 160),
+               "读不到身份时同一帧仍有稳定的键")
+        model.trail = [.init(archive: url, entries: [entry], engine: .libarchive)]
+        expect(fallback != store.key(for: entry, model: model, maxPixel: 160), "未知身份的新帧不命中旧缓存")
+    }
 }
 
 /// 清理之后，之前失败的缩略图必须允许重新生成
@@ -86,34 +76,32 @@ func testThumbnailClearAllowsRetry() {
             let model = ArchiveModel()
             model.open(url: archive)
             guard waitUntil(15, { model.current != nil }),
-                  let frame = model.current,
-                  let entry = frame.entries.first(where: { $0.path == "pic.png" }) else {
+                  let entry = model.current?.entries.first(where: { $0.path == "pic.png" }) else {
                 expect(false, "测试包没打开")
                 return
             }
 
             let store = ThumbnailStore()
-            let key = ThumbnailStore.cacheKey(
-                archivePath: archive.path,
-                size: frame.archiveSize,
-                modified: frame.archiveModified,
-                entry: entry.path,
-                maxPixel: 160
-            )
-
-            // 模拟「上次渲染失败」
-            store.noteFailure(key)
-            var blocked = false
-            store.thumbnail(for: entry, model: model, maxPixel: 160) { image in
-                blocked = image == nil
+            guard let key = store.key(for: entry, model: model, maxPixel: 160) else {
+                return expect(false, "图片生成缓存键")
             }
-            expect(blocked, "失败记录命中时不再重复解压")
-            expect(store.failedCount == 1, "失败记录已登记", "实际 \(store.failedCount)")
+            var finished = false
+            var retried = false
+            Task {
+                _ = await store.load(key) { nil }
+                _ = await store.load(key) { retried = true; return nil }
+                finished = true
+            }
+            expect(waitUntil { finished }, "登记一次实际的渲染失败")
+            expect(!retried, "失败记录命中时不再重复解压")
 
             let versionBefore = store.version
             store.clear()
-            expect(store.failedCount == 0, "清理会清掉失败记录")
             expect(store.version > versionBefore, "清理后通知界面刷新")
+            guard let newKey = store.key(for: entry, model: model, maxPixel: 160) else {
+                return expect(false, "清理后生成新缓存键")
+            }
+            expect(key != newKey, "清理后的请求有新的缓存版本")
 
             let clearVersion = store.version
             let invalidated = OSAllocatedUnfairLock(initialState: false)
@@ -124,22 +112,21 @@ func testThumbnailClearAllowsRetry() {
             }
             var image: CGImage?
             var done = false
-            store.thumbnail(for: entry, model: model, maxPixel: 160) { result in
-                image = result
+            Task {
+                image = await store.loadMedia(for: entry, model: model, request: newKey)
                 done = true
             }
             expect(waitUntil(20, { done }), "清理后重新发起渲染")
             expect(image != nil, "之前失败的图片可以重新生成")
-            expect(store.failedCount == 0, "成功后不再记失败")
             expect(store.version == clearVersion, "单张结果不会广播刷新其他单元格")
             expect(!invalidated.withLock { $0 }, "Observation 不会用一张缩略图刷新其他键")
-            expect(store.cached(forKey: key) != nil, "重建的单元格可以从共享缓存取回渲染结果")
-            expect(store.cached(forKey: key + "-other") == nil, "结果仅写入本条目当前键")
+            expect(store.cached(forKey: newKey) === image, "重建的单元格可以从共享缓存取回渲染结果")
+            expect(store.cached(forKey: key) == nil, "结果仅写入本条目当前键")
 
             // 清空之后再清一次：不能因为缓存空就崩或卡住
             store.clear()
             expect(invalidated.withLock { $0 }, "清理会使观察了版本的缩略图失效")
-            expect(store.failedCount == 0, "空缓存重复清理也不出错")
+            expect(store.cached(forKey: newKey) == nil, "清理移除已渲染的位图")
         } catch {
             expect(false, "缩略图清理 抛出异常", "\(error)")
         }

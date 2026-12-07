@@ -26,7 +26,7 @@ final class HoverCoordinator {
         }
         lastPoint = current
 
-        guard !entry.isDirectory else {
+        guard entry.isRegularFile else {
             HoverPreviewPanel.shared.hide()
             return
         }
@@ -148,16 +148,12 @@ struct HoverCard: View {
     }
 
     private func load() async {
-        if ThumbnailStore.shared.supports(entry) {
-            let loaded: CGImage? = await withCheckedContinuation { continuation in
-                ThumbnailStore.shared.thumbnail(for: entry, model: model, maxPixel: 560) { image in
-                    continuation.resume(returning: image)
-                }
-            }
-            await MainActor.run {
-                image = loaded
-                failed = loaded == nil
-            }
+        let store = ThumbnailStore.shared
+        if let request = store.key(for: entry, model: model, maxPixel: 560) {
+            let loaded = await store.loadMedia(for: entry, model: model, request: request)
+            guard !Task.isCancelled, store.key(for: entry, model: model, maxPixel: 560) == request else { return }
+            image = loaded
+            failed = loaded == nil
             return
         }
 
