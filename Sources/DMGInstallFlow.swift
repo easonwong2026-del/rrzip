@@ -14,15 +14,27 @@ extension DMGSession {
         return url
     }
 
-    static func validateDirectoryExport(_ directory: String, entries: [ArchiveEntry], in mounted: MountedDMG) throws {
-        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+    /// 拖动导出目录前检查其中所有软链。不能依赖浏览列表：列表默认隐藏 `.` 开头的条目，
+    /// 直接枚举卷上的真实内容才不会漏掉隐藏目录里的逃逸软链。
+    static func validateDirectoryExport(_ directory: String, in mounted: MountedDMG) throws {
         let root = try entryURL(directory, in: mounted)
-        for entry in entries where entry.path.hasPrefix(prefix) {
-            guard let target = entry.symlinkTarget else { continue }
-            let relative = String(entry.path.dropFirst(prefix.count))
-            try ArchivePathGuard.validateSymlink(target, at: relative)
-            try ArchivePathGuard.validateContained(entryURL(entry.path, in: mounted), within: root)
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        var readError: Error?
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey],
+                                                         errorHandler: { _, error in
+                                                             readError = error
+                                                             return false
+                                                         }) else {
+            throw ArchiveError.unsafePath(directory)
         }
+        for case let file as URL in files {
+            guard try file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true else { continue }
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: file.path)
+            let relative = file.path.hasPrefix(prefix) ? String(file.path.dropFirst(prefix.count)) : file.lastPathComponent
+            try ArchivePathGuard.validateSymlink(target, at: relative)
+            try ArchivePathGuard.validateContained(file.resolvingSymlinksInPath(), within: root)
+        }
+        if let readError { throw readError }
     }
 
     private struct SelectionTrieNode {

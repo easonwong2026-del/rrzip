@@ -64,6 +64,11 @@ private func testNativeDiskImageBrowsing() {
         let unsafe = source.appendingPathComponent("Unsafe", isDirectory: true)
         try fixture.fm.createDirectory(at: unsafe, withIntermediateDirectories: true)
         try fixture.fm.createSymbolicLink(at: unsafe.appendingPathComponent("External"), withDestinationURL: external)
+        let hiddenOnly = source.appendingPathComponent("HiddenOnly", isDirectory: true)
+        let hidden = hiddenOnly.appendingPathComponent(".hidden", isDirectory: true)
+        try fixture.fm.createDirectory(at: hidden, withIntermediateDirectories: true)
+        try fixture.fm.createSymbolicLink(at: hidden.appendingPathComponent("Escape"),
+                                          withDestinationURL: URL(fileURLWithPath: "/Applications"))
         let image = try fixture.image("single-apfs", from: source, fs: "APFS")
         let listings = OSAllocatedUnfairLock(initialState: 0)
         model.listDMGEntries = { root in
@@ -94,6 +99,14 @@ private func testNativeDiskImageBrowsing() {
                 exportRejected = payload.failure == .extractionFailed
             }
             expect(waitUntil { exportRejected }, "列表尚未加载时，目录导出仍检查指向卷外的软链")
+            let hiddenEntry = ArchiveEntry(path: "HiddenOnly/", size: 0, modified: "", mode: "d")
+            var hiddenRejected = false
+            Task {
+                let payload = await model.heldPayloadURL(for: hiddenEntry, source: payloadSource)
+                if let url = payload.url { model.releaseHeldPayload(url, source: payloadSource) }
+                hiddenRejected = payload.failure == .extractionFailed
+            }
+            expect(waitUntil { hiddenRejected }, "隐藏目录里的逃逸软链仍被目录导出拦截")
         } else {
             expect(false, "安装卡片保留镜像的导出来源")
         }
