@@ -226,6 +226,15 @@ enum DMGSession {
         return resources.keys.allSatisfy { $0 == "blkx" || $0 == "plst" }
     }
 
+    /// 加密映像单独确认口令：imageinfo 能读出来就说明密码正确，失败统一 needsPassword。
+    static func validatePassword(_ url: URL, password: String) throws {
+        guard !password.isEmpty, !password.utf8.contains(0) else { throw ArchiveError.needsPassword }
+        let result = try InstallerProcess.run(hdiutil, ["imageinfo", "-plist", "-stdinpass",
+                                                        url.standardizedFileURL.path],
+                                              stdin: passwordData(password))
+        guard result.status == 0 else { throw ArchiveError.needsPassword }
+    }
+
     static func verify(_ url: URL, password: String?, jobID: UUID) throws {
         try TaskRegistry.checkCancellation(jobID)
         // hdiutil 以 NUL 结束密码，拒绝会被截断的输入。

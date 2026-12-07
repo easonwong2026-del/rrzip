@@ -200,6 +200,16 @@ private func testVerifyContract() {
             }
         }
         do {
+            try ContainerOperations.verify(encrypted, password: "incorrect")
+            expect(false, "加密 DMG 错误密码明确报 needsPassword")
+        } catch {
+            if case ArchiveError.needsPassword = error {
+                expect(true, "加密 DMG 错误密码明确报 needsPassword")
+            } else {
+                expect(false, "加密 DMG 错误密码明确报 needsPassword", error.localizedDescription)
+            }
+        }
+        do {
             try ContainerOperations.verify(encrypted, password: password)
             expect(true, "加密 DMG 正确密码可校验")
         } catch {

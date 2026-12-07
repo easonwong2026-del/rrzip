@@ -108,7 +108,11 @@ enum ContainerOperations {
         // 先用不连接设备的探测判定加密与许可协议，再走原生 hdiutil verify。
         let info = try DMGSession.probe(url)
         if info.hasLicenseAgreement { throw DMGError.hasLicenseAgreement }
-        if info.isEncrypted, password?.isEmpty != false { throw ArchiveError.needsPassword }
+        if info.isEncrypted {
+            guard let password, !password.isEmpty else { throw ArchiveError.needsPassword }
+            // 错密码与「没有校验和」是两回事，先单独确认口令。
+            try DMGSession.validatePassword(url, password: password)
+        }
         guard let jobID else {
             let scratch = UUID()
             try TaskRegistry.claim(scratch)
