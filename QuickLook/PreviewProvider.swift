@@ -189,7 +189,7 @@ extension PreviewProvider: NSTableViewDataSource, NSTableViewDelegate {
             created.lineBreakMode = .byTruncatingMiddle
             label = created
         }
-        label.stringValue = item.isDirectory ? "—" : item.displaySize
+        label.stringValue = item.sizeColumnText
         label.textColor = .secondaryLabelColor
         return label
     }

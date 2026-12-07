@@ -98,14 +98,18 @@ func runSaveAsTests() {
 
     print("另存为：多选不隐式导出")
     // 单个文件的窗口才允许「另存为」；多选交给「解压选中项」/ 暂存区
-    expect(!SaveAsFlow.allowsSingleFileExport(selectionCount: 0, isDirectory: false),
+    let file = ArchiveEntry(path: "file.txt", size: 1, modified: "", mode: "-")
+    expect(!SaveAsFlow.allowsSingleFileExport(selectionCount: 0, entry: file),
            "未选中时不可另存为")
-    expect(SaveAsFlow.allowsSingleFileExport(selectionCount: 1, isDirectory: false),
+    expect(SaveAsFlow.allowsSingleFileExport(selectionCount: 1, entry: file),
            "单选文件时可另存为")
-    expect(!SaveAsFlow.allowsSingleFileExport(selectionCount: 2, isDirectory: false),
+    expect(!SaveAsFlow.allowsSingleFileExport(selectionCount: 2, entry: file),
            "多选时不提供单文件另存为")
-    expect(!SaveAsFlow.allowsSingleFileExport(selectionCount: 1, isDirectory: true),
-           "文件夹不可另存为")
+    for kind: EntryKind in [.directory, .package(.app), .symlink(target: "file.txt"), .alias(target: nil)] {
+        let item = ArchiveEntry(path: "item", size: 1, modified: "", mode: "-", kind: kind)
+        expect(!SaveAsFlow.allowsSingleFileExport(selectionCount: 1, entry: item),
+               "\(item.kindDisplayName) 不可另存为")
+    }
 }
 
 /// 后台保存：复制不在主线程，期间要挡住缓存清理，结束后登记必须归零。

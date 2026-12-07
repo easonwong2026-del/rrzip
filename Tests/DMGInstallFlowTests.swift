@@ -55,7 +55,9 @@ private func openInstallArchive(_ url: URL, in model: ArchiveModel) -> Bool {
 private func testNativeDiskImageBrowsing() {
     installFlowScenario("APFS 单应用与浏览") { fixture, model in
         let source = try fixture.directory("source")
-        _ = try fixture.app("Example.app", in: source, version: "2.3")
+        let icon = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Assets/AppIcon.icns")
+        _ = try fixture.app("Example.app", in: source, version: "2.3", icon: icon)
         let folder = source.appendingPathComponent("Docs", isDirectory: true)
         try fixture.fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let data = Data("镜像文件".utf8)
@@ -147,6 +149,7 @@ private func testNativeDiskImageBrowsing() {
                "刷新目录索引并保持原卷挂载")
         expect(!model.isLoadingDMGEntries && model.status == "\(model.visibleEntries.count) 个项目 · single-apfs.dmg",
                "列表完成后状态栏显示当前层的项目数")
+        testDMGAppIconState(model: model)
         let browsedID = model.current?.id
         let work = PausedDMGWork()
         defer { work.release() }
@@ -284,8 +287,17 @@ private func testImagePresentationPlans() {
         try Data("secret".utf8).write(to: plain.appendingPathComponent(".hidden.txt"))
         let plainBackground = try fixture.directory("plain/.background")
         try Data("bg".utf8).write(to: plainBackground.appendingPathComponent("bg.png"))
+        let repo = try fixture.directory("plain/repo")
+        let workflows = try fixture.directory("plain/repo/.github/workflows")
+        try Data("cache/".utf8).write(to: repo.appendingPathComponent(".gitignore"))
+        try Data("LOCAL=1".utf8).write(to: repo.appendingPathComponent(".env"))
+        try Data("name: CI".utf8).write(to: workflows.appendingPathComponent("ci.yml"))
         try fixture.fm.createSymbolicLink(atPath: plain.appendingPathComponent("Applications").path,
                                           withDestinationPath: "/Applications")
+        let apps = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        try fixture.alias(at: plain.appendingPathComponent("安装目标"), to: apps)
+        try fixture.alias(at: repo.appendingPathComponent("Nested Shortcut"), to: apps)
+        try fixture.alias(at: plain.appendingPathComponent("Other Alias"), to: fixture.root)
         let disk = try fixture.image("plain", from: plain)
         guard openInstallArchive(disk, in: model) else { return }
         expect(model.canBrowseArchive && !model.showsDMGInstallCard && model.installation?.canReturnToCard == false,
@@ -293,26 +305,94 @@ private func testImagePresentationPlans() {
         expect(model.current?.entriesLoaded == true && listings.withLock { $0 } == 1,
                "纯数据 DMG 提交帧之前完成扫描")
         expect(model.visibleEntries.contains { $0.path == "File.txt" }, "纯数据镜像内容可见")
-        expect(model.visibleEntries.contains { $0.path == ".hidden.txt" }
-               && model.visibleEntries.contains { $0.path == ".background/" },
-               "数据镜像浏览保留用户点文件", "\(model.visibleEntries.map(\.path))")
+        expect(!model.showHiddenFiles && model.visibleEntries.allSatisfy { !$0.path.hasPrefix(".") },
+               "DMG 浏览默认隐藏点文件和点目录")
+        expect(model.entries.contains { $0.path == ".background/bg.png" }
+               && model.entries.contains { $0.path == "repo/.github/workflows/ci.yml" },
+               "数据列表保留所有用户点文件")
+        let alias = model.entries.first { $0.path == "安装目标" }
+        expect(alias?.kind == .alias(target: "/Applications") && alias?.isSymlink == false,
+               "挂载卷识别真实 Finder 替身并只读解析目标", alias?.helpText ?? "")
+        expect(alias?.sizeColumnText == "—" && alias?.previewSizeText == "—"
+               && alias?.kindDisplayName == "替身" && alias.map { FileKind($0).symbol } == "arrowshape.turn.up.right",
+               "真实替身使用链接图标、替身类型和空大小")
+        expect(model.entries.contains { $0.path == "Other Alias" && $0.isAlias && $0.linkTarget != "/Applications" },
+               "其他目标的真实 Finder 替身也可识别")
+        model.searchText = "ci.yml"
+        expect(model.displayEntries.isEmpty, "搜索隐藏祖先下的普通文件时也过滤")
+        expect(!model.entries(at: "repo/").contains { $0.name.hasPrefix(".") }
+               && !model.folderTree.contains { $0.name == ".background" }, "分栏与侧栏沿用隐藏过滤")
+        model.toggleHiddenFiles()
+        expect(model.showHiddenFiles && model.displayEntries.map(\.path) == ["repo/.github/workflows/ci.yml"],
+               "切换显示后同一搜索立即命中")
+        expect(model.entries(at: "repo/").contains { $0.name == ".env" }
+               && model.folderTree.contains { $0.name == ".background" }, "分栏与侧栏也显示点文件")
+        model.selectAll()
+        model.toggleHiddenFiles()
+        expect(model.selection.isEmpty && model.displayEntries.isEmpty, "切回隐藏时清理不可见选中项")
+        model.searchText = ""
+        model.toggleHiddenFiles()
+        model.jump(to: "repo/.github/workflows/")
+        expect(model.current?.prefix == "repo/.github/workflows/", "可进入已显示的隐藏目录")
+        model.toggleHiddenFiles()
+        expect(model.current?.prefix == "repo/" && model.visibleEntries.allSatisfy { !$0.name.hasPrefix(".") },
+               "在隐藏目录内关闭显示时回到最近的可见祖先")
         if let frame = model.current {
             let destination = try fixture.directory("extract-all")
             let defaults = UserDefaults.standard
             let revealKey = "rrzip.revealAfterExtract"
             let previous = defaults.object(forKey: revealKey)
+            let destinationKey = ExtractDestinationSetting.defaultsKey
+            let previousDestination = defaults.object(forKey: destinationKey)
             defaults.set(false, forKey: revealKey)
-            defer { defaults.set(previous, forKey: revealKey) }
-            model.extract(entries: [], from: frame, to: destination)
+            defaults.set(destination.path, forKey: destinationKey)
+            defer {
+                defaults.set(previous, forKey: revealKey)
+                defaults.set(previousDestination, forKey: destinationKey)
+            }
+            model.extractAll()
             expect(waitUntil { model.pendingJobCount == 0 }, "全部提取任务结束")
             expect(Set((try? fixture.fm.contentsOfDirectory(atPath: destination.path)) ?? [])
-                   == ["File.txt", ".hidden.txt", ".background"],
-                   "全部提取保留点文件，跳过指向系统的安装快捷方式")
+                   == ["File.txt", ".hidden.txt", ".background", "Other Alias", "repo"],
+                   "全部提取只跳过卷根指向 /Applications 的软链和 Finder 替身")
+            for path in ["repo/.gitignore", "repo/.env", "repo/.github/workflows/ci.yml", ".background/bg.png"] {
+                let original = try Data(contentsOf: plain.appendingPathComponent(path))
+                expect((try? Data(contentsOf: destination.appendingPathComponent(path))) == original,
+                       "隐藏状态下全量提取保留 \(path)")
+            }
+            for path in ["Other Alias", "repo/Nested Shortcut"] {
+                let copied = destination.appendingPathComponent(path)
+                expect((try? copied.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile) == true,
+                       "全量提取保留替身 \(path)")
+            }
+            let explicit = try fixture.directory("extract-explicit")
+            model.extract(entries: ["安装目标"], from: frame, to: explicit)
+            expect(waitUntil { model.pendingJobCount == 0 }, "显式提取任务结束")
+            expect(model.errorMessage?.contains("安装目标") == true
+                   && !fixture.fm.fileExists(atPath: explicit.appendingPathComponent("安装目标").path),
+                   "显式选择指向 /Applications 的替身时报告路径错误")
+            model.errorMessage = nil
         }
         let zip = fixtures.appendingPathComponent("basic.zip")
         guard openInstallArchive(zip, in: model) else { return }
         expect(model.installation == nil && model.canBrowseArchive, "普通多文件 ZIP 只有文件浏览")
         expect(waitUntil { DMGMountRegistry.shared.count == 0 }, "换成普通归档卸载镜像")
+        let staticAlias = repo.appendingPathComponent("Other Alias")
+        try fixture.fm.copyItem(at: plain.appendingPathComponent("Other Alias"), to: staticAlias)
+        for format in ["zip", "tar"] {
+            let window = ArchiveModel()
+            defer { window.closeWindow() }
+            let archive = fixture.root.appendingPathComponent("dotfiles.\(format)")
+            try Tar.create(at: archive, from: [repo.appendingPathComponent(".env"), staticAlias], format: format)
+            guard openInstallArchive(archive, in: window) else { return }
+            expect(window.showHiddenFiles && window.displayEntries.contains { $0.path == ".env" },
+                   "\(format) 窗口默认显示用户点文件")
+            expect(window.entries.contains { $0.path == "Other Alias" && $0.kind == .regularFile },
+                   "\(format) 静态列表不猜测替身")
+            window.toggleHiddenFiles()
+            expect(!window.showHiddenFiles && !window.displayEntries.contains { $0.path == ".env" },
+                   "\(format) 窗口也支持切换隐藏")
+        }
 
         model.mountDMG = { _, _ in throw DMGError.hasLicenseAgreement }
         guard openInstallArchive(disk, in: model) else { return }
@@ -1062,6 +1142,9 @@ private func testDMGSelectEntriesTrieEdgeCases() {
         ArchiveEntry(path: "Applications", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
         ArchiveEntry(path: "应用程序", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
         ArchiveEntry(path: " ", size: 14, modified: "", mode: "l", symlinkTarget: "/Applications/"),
+        ArchiveEntry(path: "Alias", size: 128, modified: "", mode: "-", kind: .alias(target: "/Applications/")),
+        ArchiveEntry(path: "Unresolved", size: 128, modified: "", mode: "-", kind: .alias(target: nil)),
+        ArchiveEntry(path: "Different Target", size: 128, modified: "", mode: "-", kind: .alias(target: "/Applications-old")),
         ArchiveEntry(path: "Other Link", size: 13, modified: "", mode: "l", symlinkTarget: "/Users/Shared"),
         ArchiveEntry(path: "Sub/Link", size: 13, modified: "", mode: "l", symlinkTarget: "/Applications"),
         ArchiveEntry(path: "App/", size: 0, modified: "", mode: "d"),
@@ -1071,8 +1154,8 @@ private func testDMGSelectEntriesTrieEdgeCases() {
     ]
     expect(
         DMGSession.selectEntries(dmgEntries, matching: []).map(\.path)
-            == ["Other Link", "Sub/Link", "App/", "App/a.txt", "App/sub/c.txt", "Apple/b.txt"],
-        "全部解压跳过卷根任意名称的 /Applications 快捷方式"
+            == ["Unresolved", "Different Target", "Other Link", "Sub/Link", "App/", "App/a.txt", "App/sub/c.txt", "Apple/b.txt"],
+        "全部解压只跳过卷根明确指向 /Applications 的快捷方式，保留解析失败的替身"
     )
     expect(
         DMGSession.selectEntries(dmgEntries, matching: ["应用程序"]).map(\.path) == ["应用程序"],
@@ -1100,38 +1183,93 @@ private func testDMGSelectEntriesTrieEdgeCases() {
 }
 
 @MainActor
-private func testDMGAppIconState() {
-    print("DMG · 应用包图标缓存与切包失效")
-    let space = CGColorSpaceCreateDeviceRGB()
-    guard let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-          let image = context.makeImage() else {
-        return expect(false, "创建测试图标")
+private func testDMGAppIconState(model: ArchiveModel) {
+    let store = ThumbnailStore()
+    let pixel = EntryThumbnail.pixelSize(side: 64, scale: 2, isPackage: true)
+    expect(pixel == 128, "64pt Retina 应用图标请求 128 像素")
+    guard let entry = model.entries.first(where: \.isAppBundle),
+          let key = store.key(for: entry, model: model, maxPixel: pixel) else {
+        return expect(false, "真实挂载卷提供应用图标请求")
     }
-    let keyA = ThumbnailStore.cacheKey(archivePath: "/tmp/AppA.dmg", size: 10, modified: nil,
-                                       entry: "App.app/", maxPixel: 20)
-    let keyB = ThumbnailStore.cacheKey(archivePath: "/tmp/AppB.dmg", size: 10, modified: nil,
-                                       entry: "App.app/", maxPixel: 20)
-    expect(keyA != keyB, "不同镜像中的同名应用使用不同图标键")
-    let state = AppIconState(request: keyA, image: image)
-    expect(state.image(matching: keyB) == nil, "切包后旧图标立即失效")
-    expect(state.image(matching: keyA) === image, "同一请求复用已加载图标")
+    var realIcon: CGImage?
+    var loaded = false
+    Task {
+        realIcon = await store.loadMedia(for: entry, model: model, request: key)
+        loaded = true
+    }
+    expect(waitUntil { loaded }, "挂载卷应用图标异步读取完成")
+    guard let realIcon else { return expect(false, "系统能读取测试应用的图标") }
+    expect(realIcon.width >= 128 && realIcon.height >= 128, "真实 .icns 选择了 Retina 位图",
+           "\(realIcon.width) × \(realIcon.height)")
+    expect(store.cached(forKey: key) === realIcon, "包图标进入共享的缩略图缓存")
+    store.clear()
+    expect(store.cached(forKey: key) == nil, "清理媒体缓存也移除应用图标")
+    guard let request = store.key(for: entry, model: model, maxPixel: pixel) else {
+        return expect(false, "清理后可发起应用图标的新请求")
+    }
 
-    let cache = AppBundleIconCache()
-    cache.store(image, forKey: keyA)
-    expect(cache.icon(forKey: keyA) === image, "应用图标缓存可命中")
-    expect(cache.icon(forKey: keyB) == nil, "应用图标缓存不会跨镜像命中")
-    AppBundleIconCache.shared.store(image, forKey: keyA)
-    ThumbnailStore.shared.clear()
-    expect(AppBundleIconCache.shared.icon(forKey: keyA) == nil, "清理缩略图缓存同时清空应用图标")
-    expect(AppBundleIconCache.countLimit == 128, "应用图标缓存设置条数上限")
+    let pause = PausedDMGWork()
+    defer { pause.release() }
+    var renderCount = 0
+    var sharedImage: CGImage?
+    let renderer = Task {
+        sharedImage = await store.load(request) {
+            renderCount += 1
+            await pause.pause("图标")
+            return realIcon
+        }
+    }
+    expect(waitUntil { pause.started.contains("图标") }, "共享渲染已开始但图标尚未就绪")
+    var readyRequest: MediaKey?
+    var completed = false
+    var started = false
+    let first = Task {
+        started = true
+        readyRequest = await EntryThumbnail.completedRequest(request, entry: entry, model: model, store: store)
+        completed = true
+    }
+    expect(waitUntil { started } && !completed && readyRequest == nil, "渲染挂起期间单元格不会提前置为就绪")
+    first.cancel()
+    expect(waitUntil { completed } && readyRequest == nil, "取消的单元格及时返回且请求仍未就绪")
+    completed = false
+    started = false
+    Task {
+        started = true
+        readyRequest = await EntryThumbnail.completedRequest(request, entry: entry, model: model, store: store)
+        completed = true
+    }
+    expect(waitUntil { started } && !completed, "重入等待同一在途图标")
+    pause.release()
+    expect(waitUntil { completed && sharedImage != nil }, "重入和原有订阅者都完成")
+    expect(readyRequest == request && renderCount == 1 && sharedImage === realIcon,
+           "只渲染一次且在图标完成后标记请求就绪")
+    renderer.cancel()
+
+    store.clear()
+    guard let obsolete = store.key(for: entry, model: model, maxPixel: pixel) else {
+        return expect(false, "清理前有可取消的图标请求")
+    }
+    let obsoletePause = PausedDMGWork()
+    defer { obsoletePause.release() }
+    var discarded = false
+    Task {
+        discarded = await store.load(obsolete) {
+            await obsoletePause.pause("旧图标")
+            return realIcon
+        } == nil
+    }
+    expect(waitUntil { obsoletePause.started.contains("旧图标") }, "旧请求正在处理")
+    store.clear()
+    expect(waitUntil { discarded }, "清理立即释放旧请求的等待方")
+    obsoletePause.release()
+    expect(waitUntil { obsoletePause.cancelled.contains("旧图标") }, "清理取消在途渲染")
+    expect(store.cached(forKey: obsolete) == nil, "过期结果不能填回缓存")
 }
 
 func runDMGInstallFlowTests() {
     print("DMG 安装卡、ZIP 横幅与窗口生命周期")
     testDMGSelectEntriesTrieEdgeCases()
     MainActor.assumeIsolated {
-        testDMGAppIconState()
         testNativeDiskImageBrowsing()
         testImagePresentationPlans()
         testLateMountAfterClose()

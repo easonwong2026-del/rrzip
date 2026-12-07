@@ -4,14 +4,17 @@
 import Foundation
 
 enum FileKind {
-    case folder, appBundle, symlink, archive, image, pdf, video, audio, code, text, disk, other
+    case folder, appBundle, package, symlink, alias, archive, image, pdf, video, audio, code, text, disk, other
 
     init(_ entry: ArchiveEntry) {
-        // 软链必须优先判断：mode 为 l 的条目既不是普通文件，也不是可进入的文件夹。
-        if entry.isSymlink { self = .symlink; return }
-        if entry.isDirectory { self = entry.ext == "app" ? .appBundle : .folder; return }
-        if entry.isArchive { self = .archive; return }
-        self.init(ext: entry.ext)
+        switch entry.kind {
+        case .directory: self = .folder
+        case .package(.app): self = .appBundle
+        case .package: self = .package
+        case .symlink: self = .symlink
+        case .alias: self = .alias
+        case .regularFile: self.init(ext: entry.ext)
+        }
     }
 
     init(ext: String) {
@@ -43,7 +46,9 @@ enum FileKind {
         switch self {
         case .folder: return "folder.fill"
         case .appBundle: return "app.fill"
+        case .package: return "shippingbox.fill"
         case .symlink: return "link"
+        case .alias: return "arrowshape.turn.up.right"
         case .archive: return "shippingbox.fill"
         case .image: return "photo.fill"
         case .pdf: return "doc.text.fill"

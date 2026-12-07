@@ -34,6 +34,8 @@ final class ArchiveIndex {
 
     private struct FrameCache {
         let frameID: UUID
+        let showHiddenFiles: Bool
+        let entries: [ArchiveEntry]
         /// 父目录前缀 → 该层的直接子项（已排序，目录在前）
         let childIndex: [String: [ArchiveEntry]]
         let tree: [FolderNode]
@@ -45,11 +47,14 @@ final class ArchiveIndex {
     private var listCache: (key: String, result: [ArchiveEntry])?
     private var revealIndexCache: (key: String, index: Int?)?
 
-    private func cachedFrame(_ frame: ArchiveModel.Frame) -> FrameCache {
-        if let cache = frameCache, cache.frameID == frame.id { return cache }
-        let index = Self.buildChildIndex(frame.entries)
+    private func cachedFrame(_ frame: ArchiveModel.Frame, showHiddenFiles: Bool) -> FrameCache {
+        if let cache = frameCache, cache.frameID == frame.id, cache.showHiddenFiles == showHiddenFiles { return cache }
+        let entries = showHiddenFiles ? frame.entries : frame.entries.filter { !ArchiveEntry.isHiddenPath($0.path) }
+        let index = Self.buildChildIndex(entries)
         let cache = FrameCache(
             frameID: frame.id,
+            showHiddenFiles: showHiddenFiles,
+            entries: entries,
             childIndex: index,
             tree: Self.buildTree(from: index)
         )
@@ -60,12 +65,12 @@ final class ArchiveIndex {
     func invalidateOrder() { listCache = nil }
     func invalidateSelection() { revealIndexCache = nil }
 
-    func entries(in frame: ArchiveModel.Frame, at prefix: String) -> [ArchiveEntry] {
-        cachedFrame(frame).childIndex[prefix] ?? []
+    func entries(in frame: ArchiveModel.Frame, at prefix: String, showHiddenFiles: Bool) -> [ArchiveEntry] {
+        cachedFrame(frame, showHiddenFiles: showHiddenFiles).childIndex[prefix] ?? []
     }
 
-    func folderTree(in frame: ArchiveModel.Frame) -> [FolderNode] {
-        cachedFrame(frame).tree
+    func folderTree(in frame: ArchiveModel.Frame, showHiddenFiles: Bool) -> [FolderNode] {
+        cachedFrame(frame, showHiddenFiles: showHiddenFiles).tree
     }
 
     func firstSelectedIndex(in frame: ArchiveModel.Frame, columns: Bool, entries: [ArchiveEntry],
@@ -78,14 +83,18 @@ final class ArchiveIndex {
     }
 
     func displayEntries(for frame: ArchiveModel.Frame, searchText: String,
-                        sortKey: SortKey, sortAscending: Bool) -> [ArchiveEntry] {
+                        sortKey: SortKey, sortAscending: Bool, showHiddenFiles: Bool = true) -> [ArchiveEntry] {
         let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = "\(frame.id)|\(frame.prefix)|\(sortKey.rawValue)|\(sortAscending)|\(keyword)"
+        let key = "\(frame.id)|\(frame.prefix)|\(sortKey.rawValue)|\(sortAscending)|\(showHiddenFiles)|\(keyword)"
         if let cached = listCache, cached.key == key { return cached.result }
 
-        let base = keyword.isEmpty
-            ? (cachedFrame(frame).childIndex[frame.prefix] ?? [])
-            : Self.filterEntries(frame.entries, matching: keyword)
+        let base: [ArchiveEntry]
+        if keyword.isEmpty {
+            base = entries(in: frame, at: frame.prefix, showHiddenFiles: showHiddenFiles)
+        } else {
+            let searchable = showHiddenFiles ? frame.entries : cachedFrame(frame, showHiddenFiles: false).entries
+            base = Self.filterEntries(searchable, matching: keyword)
+        }
         let result = Self.sortEntries(base, by: sortKey, ascending: sortAscending)
         listCache = (key, result)
         return result
@@ -398,7 +407,7 @@ final class ArchiveIndex {
                 let id = ensureDirectory(dirPath[...], modified: entry.modified, modifiedDate: entry.modifiedDate)
                 buckets[id].dirEntry = ArchiveEntry(
                     path: buckets[id].path, size: 0, modified: entry.modified, mode: entry.mode,
-                    modifiedDate: entry.modifiedDate, symlinkTarget: entry.symlinkTarget
+                    modifiedDate: entry.modifiedDate, kind: entry.kind
                 )
             } else {
                 let utf8 = entry.path.utf8
@@ -618,18 +627,18 @@ extension ArchiveModel {
 
     var folderTree: [FolderNode] {
         guard let frame = current else { return [] }
-        return archiveIndex.folderTree(in: frame)
+        return archiveIndex.folderTree(in: frame, showHiddenFiles: showHiddenFiles)
     }
 
     func entries(at prefix: String) -> [ArchiveEntry] {
         guard let frame = current else { return [] }
-        return archiveIndex.entries(in: frame, at: prefix)
+        return archiveIndex.entries(in: frame, at: prefix, showHiddenFiles: showHiddenFiles)
     }
 
     var displayEntries: [ArchiveEntry] {
         guard let frame = current else { return [] }
         return archiveIndex.displayEntries(for: frame, searchText: searchText,
-                                           sortKey: sortKey, sortAscending: sortAscending)
+                                           sortKey: sortKey, sortAscending: sortAscending, showHiddenFiles: showHiddenFiles)
     }
 
     func sortEntries(_ entries: [ArchiveEntry]) -> [ArchiveEntry] {

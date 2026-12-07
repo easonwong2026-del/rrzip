@@ -185,6 +185,16 @@ private func testMalformedPlistAndTerminalLinks() {
         let throughAlias = alias.appendingPathComponent(nested.lastPathComponent)
         expect(AppBundleRecognizer.candidate(at: throughAlias, within: parent) == nil,
                "祖先目录是软链时拒绝识别")
+
+        let actualRoot = try fixture.directory("ancestor/hidden/Downloads")
+        let trustedApp = try fixture.app("Trusted.app", in: actualRoot)
+        let trustedRoot = alias.appendingPathComponent("Downloads", isDirectory: true)
+        let logicalApp = trustedRoot.appendingPathComponent(trustedApp.lastPathComponent, isDirectory: true)
+        expect(AppBundleRecognizer.noSymlinkAncestors(logicalApp, within: trustedRoot)
+               && AppBundleRecognizer.candidate(at: logicalApp, within: trustedRoot) != nil,
+               "受信根上方的软链允许读取本地应用")
+        expect(!AppBundleRecognizer.noSymlinkAncestors(throughAlias, within: trustedRoot),
+               "目标在受信根之外仍拒绝")
     }
 }
 

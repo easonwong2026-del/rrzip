@@ -18,7 +18,7 @@ struct InstallerFixture {
     func app(_ name: String, in directory: URL, version: String = "1.9",
              build: String = "1", packageType: String = "APPL", executableMode: Int = 0o755,
              declaresExecutable: Bool = true, executableName: String = "demo",
-             bundleName: String? = nil, displayName: String? = nil) throws -> URL {
+             bundleName: String? = nil, displayName: String? = nil, icon: URL? = nil) throws -> URL {
         let app = directory.appendingPathComponent(name, isDirectory: true)
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
@@ -31,6 +31,12 @@ struct InstallerFixture {
         ]
         if let bundleName { info["CFBundleName"] = bundleName }
         if declaresExecutable { info["CFBundleExecutable"] = executableName }
+        if let icon {
+            let resources = contents.appendingPathComponent("Resources", isDirectory: true)
+            try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+            try fm.copyItem(at: icon, to: resources.appendingPathComponent(icon.lastPathComponent))
+            info["CFBundleIconFile"] = icon.lastPathComponent
+        }
         try plist(info).write(to: contents.appendingPathComponent("Info.plist"))
         let executable = macOS.appendingPathComponent(executableName)
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
@@ -99,6 +105,11 @@ struct InstallerFixture {
         let locale = Locale.preferredLanguages.first ?? "en"
         try plist([locale: ["CFBundleDisplayName": name]])
             .write(to: resources.appendingPathComponent("InfoPlist.loctable"))
+    }
+
+    func alias(at file: URL, to target: URL) throws {
+        let data = try target.bookmarkData(options: .suitableForBookmarkFile)
+        try URL.writeBookmarkData(data, to: file)
     }
 }
 
@@ -375,6 +386,12 @@ private func testPrivateMountOwnership() {
             try DMGSession.withMounted(image) { mounted in
                 ownedRoot = mounted.mountPoint.deletingLastPathComponent()
                 expect(mounted.mountPoints.allSatisfy(DMGSession.isReadOnly), "每个私有卷均通过只读检查")
+                expectInstallerFailure("本进程打开的镜像提示关闭对应窗口", {
+                    ($0 as? DMGError) == .alreadyOpen
+                        && $0.localizedDescription == "此映像已在 rrzip 窗口中打开，请先关闭对应窗口后再试"
+                }) {
+                    try DMGSession.withMounted(image) { _ in }
+                }
                 throw DMGError.noChecksum
             }
         }
@@ -530,6 +547,22 @@ private func testDMGMultiPartitionFallback() {
         let contents = try fixture.fm.contentsOfDirectory(atPath: root.path)
         expect(Set(contents) == Set(names), "hdiutil 将两个卷均挂入私有目录")
         expect(mounted.mountPoints.count == 2, "挂载对象保留两个可浏览卷", "\(mounted.mountPoints)")
+        MainActor.assumeIsolated {
+            let entry = ArchiveEntry(path: "Second.app/", size: 0, modified: "—", mode: "d")
+            let first = ArchiveModel()
+            let other = ArchiveModel()
+            let identity = PayloadCache.SourceIdentity.capture(image)
+            for (model, point) in zip([first, other], mounted.mountPoints) {
+                let flow = ArchiveInstallFlow(source: image, content: .dmg(DMGVolume(mounted.mounting(point)), .plainFiles))
+                model.trail = [.init(archive: image, entries: [entry], engine: .libarchive,
+                                     expectedIdentity: identity, installation: flow)]
+            }
+            let store = ThumbnailStore()
+            let keyA = store.key(for: entry, model: first, maxPixel: 128)
+            let keyB = store.key(for: entry, model: other, maxPixel: 128)
+            expect(keyA != nil && keyB != nil && keyA != keyB && keyA?.identity == keyB?.identity
+                   && keyA?.mountPoint != keyB?.mountPoint, "同一真实多分区镜像的同名包按卷隔离媒体缓存")
+        }
         let secondPoint = mounted.mountPoints.first { $0.lastPathComponent == names[1] }
         let (contentVolume, plan) = AppInstaller.inspectMountedDMG(in: mounted)
         if case .singleApp(let candidate) = plan {
@@ -888,17 +921,31 @@ private func testDMGHiddenEntriesAndKinds() {
         try Data("icon".utf8).write(to: volume.appendingPathComponent(".VolumeIcon.icns"))
         let app = try fixture.app("Muse.app", in: volume, version: "15.1",
                                   declaresExecutable: false, executableName: "Muse")
+        _ = try fixture.directory("volume/Install.pkg")
+        _ = try fixture.directory("volume/Support.bundle")
+        try Data("flat".utf8).write(to: volume.appendingPathComponent("Flat.pkg"))
         try Data().write(to: app.appendingPathComponent("Contents/.DS_Store"))
         try fixture.fm.createSymbolicLink(atPath: volume.appendingPathComponent("Applications").path,
                                           withDestinationPath: "/Applications")
         try Data("hello".utf8).write(to: volume.appendingPathComponent("说明.txt"))
 
         let entries = try DMGSession.listEntries(in: volume)
-        expect(entries.contains { $0.path == "Muse.app/" && FileKind($0).symbol == "app.fill" },
+        expect(entries.contains {
+            $0.path == "Muse.app/" && $0.kind == .package(.app) && FileKind($0).symbol == "app.fill"
+                && $0.previewSizeText == "应用程序" && $0.sizeColumnText == "—"
+        },
                "列表把 .app 识别为应用包")
+        expect(entries.contains { $0.path == "Install.pkg/" && $0.kind == .package(.installer)
+            && $0.previewSizeText == "安装包" && $0.isDirectory }, "目录型 pkg 仍可浏览并显示安装包语义")
+        expect(entries.contains { $0.path == "Support.bundle/" && $0.kind == .package(.bundle)
+            && $0.previewSizeText == "软件包" }, "bundle 显示软件包语义")
+        expect(entries.contains { $0.path == "Flat.pkg" && $0.kind == .regularFile && !$0.isDirectory },
+               "扁平 pkg 保持普通文件语义")
         expect(entries.contains { $0.path == "Applications" && FileKind($0).symbol == "link" },
                "列表把符号链接识别为链接")
         let link = entries.first { $0.path == "Applications" }
+        expect(link?.kind == .symlink(target: "/Applications") && link?.sizeColumnText == "—"
+               && link?.previewSizeText == "—", "符号链接的列表与预览都不显示字节数")
         expect(link?.helpText == "Applications → /Applications", "符号链接悬停提示显示目标")
         expect(link.map { $0.accessibilityDescription.contains("/Applications") } == true,
                "符号链接可访问性描述包含目标而不是大小")

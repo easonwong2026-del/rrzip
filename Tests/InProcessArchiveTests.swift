@@ -112,6 +112,42 @@ func runInProcessArchiveTests() {
     testZipAndSevenZipLinkMetadata()
     testStreamingSummary()
     testPreviewProviderCompletion()
+    testPreviewProviderEntryKinds()
+}
+
+private func testPreviewProviderEntryKinds() {
+    let fm = FileManager.default
+    let directory = fixtures.appendingPathComponent("preview-kinds")
+    let archive = fixtures.appendingPathComponent("preview-kinds.tar")
+    do {
+        let app = directory.appendingPathComponent("Example.app", isDirectory: true)
+        try fm.createDirectory(at: app, withIntermediateDirectories: true)
+        let link = directory.appendingPathComponent("Shortcut")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "Example.app")
+        try Tar.create(at: archive, from: [app, link], format: "tar")
+        MainActor.assumeIsolated {
+            let provider = PreviewProvider(nibName: nil, bundle: nil)
+            var finished = false
+            provider.preparePreviewOfFile(at: archive) { _ in finished = true }
+            expect(waitUntil { finished }, "快速查看完成含应用包和软链的真实归档")
+            guard let scroll = provider.view.subviews.compactMap({ $0 as? NSScrollView }).first,
+                  let table = scroll.documentView as? NSTableView else {
+                return expect(false, "快速查看提供实际条目表格")
+            }
+            let styles = (0..<table.numberOfRows).compactMap { row -> (String, Bool, String)? in
+                guard let name = provider.tableView(table, viewFor: table.tableColumns[0], row: row) as? NSTableCellView,
+                      let size = provider.tableView(table, viewFor: table.tableColumns[1], row: row) as? NSTextField,
+                      let text = name.textField?.stringValue else { return nil }
+                return (text, name.imageView?.image != nil, size.stringValue)
+            }
+            for name in ["Example.app", "Shortcut"] {
+                expect(styles.contains { $0.0 == name && $0.1 && $0.2 == "—" },
+                       "快速查看为 \(name) 显示图标和空大小")
+            }
+        }
+    } catch {
+        expect(false, "快速查看条目语义夹具", error.localizedDescription)
+    }
 }
 
 private func testStreamingSummary() {

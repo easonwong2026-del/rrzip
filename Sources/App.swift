@@ -88,6 +88,11 @@ private struct ArchiveCommands: Commands {
                 .disabled(model == nil)
         }
         CommandGroup(after: .toolbar) {
+            Button(model?.showHiddenFiles == true ? "隐藏隐藏文件" : "显示隐藏文件") {
+                model?.toggleHiddenFiles()
+            }
+            .keyboardShortcut(".", modifiers: [.command, .shift])
+            .disabled(model?.canBrowseArchive != true)
             Button("返回上级") { model?.goBack() }
                 .keyboardShortcut(.upArrow, modifiers: .command)
                 .disabled(model?.canGoBack != true)
@@ -95,7 +100,7 @@ private struct ArchiveCommands: Commands {
                 if let model { QuickLookController.shared.toggle(entry: model.selectedEntry, model: model) }
             }
             .keyboardShortcut(.space, modifiers: [])
-            .disabled(model?.selectedEntry == nil)
+            .disabled(model?.selectedEntry?.isRegularFile != true)
             Button("加入暂存区") { model?.addSelectionToStash() }
                 .keyboardShortcut("s", modifiers: [.command, .option])
                 .disabled(model?.selection.isEmpty != false)
@@ -505,6 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if failed.isEmpty {
                 FinderReveal.reveal(urls.map { $0.deletingLastPathComponent() })
             } else {
+                guard FormalWriteLedger.shared.currentGate.acceptsWrites else { return }
                 let alert = NSAlert()
                 alert.messageText = "有 \(failed.count) 个包没能解压"
                 alert.informativeText = failed.map { "\($0.name)：\($0.reason)" }.joined(separator: "\n")

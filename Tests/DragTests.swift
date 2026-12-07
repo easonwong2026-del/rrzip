@@ -1825,10 +1825,8 @@ private func testCollidingSourcesStaySeparate() {
         try? fm.setAttributes([.modificationDate: stampA], ofItemAtPath: pathA.path)
 
         // 回归用例的前提：这对归档在旧的字符串键下确实撞成同一个键
-        let legacyA = ThumbnailStore.cacheKey(archivePath: pathA.path, size: Int64(sizeA),
-                                             modified: stampA, entry: "x.txt", maxPixel: 0)
-        let legacyB = ThumbnailStore.cacheKey(archivePath: pathB.path, size: Int64(sizeB),
-                                             modified: stampB, entry: entryInB, maxPixel: 0)
+        let legacyA = "\(pathA.path)|\(stampAMs)|\(sizeA)|x.txt|0"
+        let legacyB = "\(pathB.path)|\(stampBMs)|\(sizeB)|\(entryInB)|0"
         expect(legacyA == legacyB, "这对归档在旧的字符串键下确实碰撞（用例前提）")
 
         // a) 缓存不跨来源命中：先导出 A，再导出 B

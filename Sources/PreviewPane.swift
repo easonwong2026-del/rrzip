@@ -55,7 +55,7 @@ struct PreviewPane: View {
                 .foregroundStyle(.secondary)
             Spacer(minLength: 6)
             if let entry = selectedEntry {
-                Text(entry.isDirectory ? "文件夹" : entry.displaySize)
+                Text(entry.previewSizeText)
                     .font(TypeScale.data(10))
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 5)
@@ -63,7 +63,7 @@ struct PreviewPane: View {
                     .background(Color.primary.opacity(0.05),
                                 in: RoundedRectangle(cornerRadius: 4, style: .continuous))
 
-                if !entry.isDirectory {
+                if entry.isRegularFile {
                     ToolButton(symbol: "arrow.up.right.square",
                                help: "用默认程序打开（临时副本，修改不会写回）",
                                inactive: payload == nil,
@@ -110,9 +110,20 @@ struct PreviewPane: View {
 
     @ViewBuilder
     private func stage(_ entry: ArchiveEntry) -> some View {
-        if entry.isDirectory {
-            placeholder(symbol: "folder.fill", tint: FileKind.folder.tint,
-                        title: "文件夹", note: "双击进入")
+        if entry.isPackage {
+            VStack(spacing: Space.s) {
+                EntryThumbnail(entry: entry, model: model, side: Metrics.previewPackageIcon, corner: Metrics.radiusThumb)
+                Text(entry.kindDisplayName)
+                    .font(TypeScale.bodySmall.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text("双击进入")
+                    .font(TypeScale.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        } else if !entry.isRegularFile {
+            let kind = FileKind(entry)
+            placeholder(symbol: kind.symbol, tint: kind.tint, title: entry.kindDisplayName,
+                        note: entry.linkTarget.map { "指向 \($0)" } ?? (entry.isDirectory ? "双击进入" : nil))
         } else if let player {
             VideoPlayer(player: player)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -238,7 +249,7 @@ struct PreviewPane: View {
         .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
     }
 
-    private func placeholder(symbol: String, tint: Color, title: String, note: String) -> some View {
+    private func placeholder(symbol: String, tint: Color, title: String, note: String?) -> some View {
         VStack(spacing: 9) {
             ZStack {
                 Circle()
@@ -253,9 +264,11 @@ struct PreviewPane: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
-            Text(note)
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
+            if let note {
+                Text(note)
+                    .font(TypeScale.caption)
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -293,7 +306,7 @@ struct PreviewPane: View {
                 .textSelection(.enabled)
 
             HStack(spacing: 5) {
-                Text(entry.isDirectory ? "文件夹" : entry.displaySize)
+                Text(entry.previewSizeText)
                     .monospacedDigit()
                 Text("·")
                     .foregroundStyle(.quaternary)
@@ -324,7 +337,7 @@ struct PreviewPane: View {
 
     private func load() async {
         // 目录或取消选中：必须把 loading 关掉，否则会一直转菊花
-        guard let entry = selectedEntry, !entry.isDirectory else {
+        guard let entry = selectedEntry, entry.isRegularFile else {
             reset()
             loading = false
             return

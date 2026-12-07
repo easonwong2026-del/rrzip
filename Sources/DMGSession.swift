@@ -8,6 +8,7 @@ import os
 
 enum DMGError: LocalizedError, Equatable {
     case hasLicenseAgreement
+    case alreadyOpen
     case mountedElsewhere
     case noChecksum
     case mountFailed(String)
@@ -16,6 +17,7 @@ enum DMGError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .hasLicenseAgreement: return "此映像包含软件许可协议，请使用系统磁盘映像挂载器打开"
+        case .alreadyOpen: return "此映像已在 rrzip 窗口中打开，请先关闭对应窗口后再试"
         case .mountedElsewhere: return "映像已在其他位置挂载，请先在访达中推出后再试"
         case .noChecksum: return "此映像没有可供校验的校验和"
         case .mountFailed(let reason): return "无法挂载磁盘映像：\(reason)"
@@ -171,8 +173,12 @@ final class DMGMountRegistry: @unchecked Sendable {
     }
 
     func contains(source: URL) -> Bool {
+        lock.withLock { Self.contains(source: source, in: mounts) }
+    }
+
+    fileprivate static func contains(source: URL, in mounts: [MountedDMG: Registration]) -> Bool {
         let path = source.resolvingSymlinksInPath().path
-        return lock.withLock { mounts.keys.contains { $0.source.resolvingSymlinksInPath().path == path } }
+        return mounts.keys.contains { $0.source.resolvingSymlinksInPath().path == path }
     }
 
     func withUnmountedSource(_ source: URL, _ body: () throws -> Void) rethrows -> Bool {
@@ -355,6 +361,7 @@ enum DMGSession {
         return try registry.withMounts { mounts in
             guard !registry.isClosed else { throw ArchiveError.cancelled }
             try TaskRegistry.checkCancellation(jobID)
+            if DMGMountRegistry.contains(source: source, in: mounts) { throw DMGError.alreadyOpen }
             if attachedImages(run: run)?.contains(where: { sameSource(source, image: $0) }) == true {
                 throw DMGError.mountedElsewhere
             }
@@ -587,8 +594,8 @@ enum DMGSession {
 
     static func listEntries(in mountPoint: URL, jobID: UUID? = nil) throws -> [ArchiveEntry] {
         try checkReadCancellation(jobID)
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey,
-                                         .contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isAliasFileKey,
+                                         .isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         let root = mountPoint.resolvingSymlinksInPath()
         let rootPath = root.path
         let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
@@ -618,21 +625,30 @@ enum DMGSession {
                 ? String(decoding: filePath.utf8.dropFirst(prefixLength), as: UTF8.self)
                 : file.pathComponents.suffix(files.level).joined(separator: "/")
             let isLink = values.isSymbolicLink == true
-            let isDirectory = !isLink && values.isDirectory == true
+            let isAlias = !isLink && values.isAliasFile == true
+            let isDirectory = !isLink && !isAlias && values.isDirectory == true
             let target = isLink ? try FileManager.default.destinationOfSymbolicLink(atPath: filePath) : nil
+            let kind: EntryKind? = isAlias ? .alias(target: aliasTarget(at: file)) : nil
             let modified = values.contentModificationDate
             let mode = isDirectory ? "d" : isLink ? "l" : values.isRegularFile == true ? "-" : "?"
             entries.append(ArchiveEntry(path: isDirectory ? path + "/" : path,
                                         size: isDirectory ? 0 : Int64(values.fileSize ?? 0),
                                         modified: modified.map { formatter.string(from: $0) } ?? "—",
                                         mode: mode,
-                                        modifiedDate: modified, symlinkTarget: target))
+                                        modifiedDate: modified, symlinkTarget: target, kind: kind))
         }
         if let readError { throw readError }
         try checkReadCancellation(jobID)
         entries.sort { $0.path < $1.path }
         try checkReadCancellation(jobID)
         return entries
+    }
+
+    private static func aliasTarget(at file: URL) -> String? {
+        guard let data = try? URL.bookmarkData(withContentsOf: file) else { return nil }
+        var stale = false
+        return try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting],
+                        relativeTo: nil, bookmarkDataIsStale: &stale).path
     }
 
     private static let volumeMetadata: Set<String> = [".fseventsd", ".Spotlight-V100", ".Trashes",
