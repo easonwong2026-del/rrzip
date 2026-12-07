@@ -259,6 +259,16 @@ func testFinderExtractDuringQuit() {
             let archive = folder.appendingPathComponent("样例.zip")
             try fm.copyItem(at: fixtures.appendingPathComponent("basic.zip"), to: archive)
 
+            let cancelled = FinderService.extract([archive])
+            FormalWriteLedger.shared.cancelBatches()
+            var cancellation: FinderExtractOutcome?
+            Task { @MainActor in cancellation = await cancelled.value }
+            expect(waitUntil { cancellation != nil }, "系统服务响应已登记的取消")
+            expect(cancellation?.failures.first?.reason == ArchiveError.cancelled.localizedDescription
+                   && cancellation?.failures.first?.needsPassword == false,
+                   "系统服务逐项报告取消")
+            expect(!fm.fileExists(atPath: folder.appendingPathComponent("说明.txt").path), "取消后服务未发布产物")
+
             FinderService.extract([archive])
             expect(FormalWriteLedger.shared.count == 1, "访达解压已登记为正式写入")
 

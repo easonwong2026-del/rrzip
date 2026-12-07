@@ -80,6 +80,15 @@ struct InstallerFixture {
         return result.stdout
     }
 
+    func detach(_ deviceOrMountPoint: String) {
+        do {
+            try run("/usr/bin/hdiutil", ["detach", deviceOrMountPoint])
+        } catch {
+            do { try run("/usr/bin/hdiutil", ["detach", "-force", deviceOrMountPoint]) }
+            catch { expect(false, "清理测试挂载", error.localizedDescription) }
+        }
+    }
+
     func option(_ destination: URL) -> InstallOptions {
         InstallOptions(destinationDirectory: destination, allowAdminAuthorization: false)
     }
@@ -263,9 +272,9 @@ private func testDMGBackendMounts() {
             }
             expect(unmountedButAttached == preferDiskutil, "diskutil unmountDisk 只卸载文件系统")
             DMGSession.detach(mounted, using: trace)
-            let expected = preferDiskutil ? [[diskutil, "image", "info"], [diskutil, "image", "attach"], [diskutil, "eject"]]
-                : [[hdiutil, "isencrypted"], [hdiutil, "imageinfo"], [hdiutil, "attach"], [hdiutil, "info"],
-                   [hdiutil, "detach"]]
+            let expected = [[hdiutil, "info"]] + (preferDiskutil
+                ? [[diskutil, "image", "info"], [diskutil, "image", "attach"], [diskutil, "eject"]]
+                : [[hdiutil, "isencrypted"], [hdiutil, "imageinfo"], [hdiutil, "attach"], [hdiutil, "detach"]])
             expect(commands.count == expected.count && zip(commands, expected).allSatisfy { $0.starts(with: $1) },
                    preferDiskutil ? "现代 APFS 流程调用 diskutil 探测、挂载及弹出" : "关闭能力开关后完整走旧后端",
                    "\(commands)")
@@ -312,21 +321,20 @@ private func testDMGBackendMounts() {
         expect(cancelledRoot.map { !fixture.fm.fileExists(atPath: $0.path) } == true
                && !DMGMountRegistry.shared.contains(source: image), "取消后清理真实设备和私有目录")
 
-        // 支持新命令时先成功挂载，模拟损坏回执。旧系统直接走真实旧后端。
         var damagedRoot: URL?
-        let recovered = try DMGSession.mount(image, preferDiskutil: supportsDiskutil) { tool, args, input in
-            let receipt = try trace(tool, args, input)
-            if Array(args.prefix(2)) == ["image", "attach"], receipt.status == 0 {
-                let mounted = try MountedDMG.parseAttachOutput(receipt.stdout, source: image)
-                damagedRoot = mounted.mountPoint.deletingLastPathComponent()
-                return (Data(), "damaged response", 0)
+        expectInstallerFailure("损坏回执清理私有挂载并报告原错误", { $0 is DMGError }) {
+            _ = try DMGSession.mount(image, preferDiskutil: supportsDiskutil) { tool, args, input in
+                let receipt = try trace(tool, args, input)
+                if (args.first == "attach" || Array(args.prefix(2)) == ["image", "attach"]), receipt.status == 0 {
+                    let mounted = try MountedDMG.parseAttachOutput(receipt.stdout, source: image)
+                    damagedRoot = mounted.mountPoint.deletingLastPathComponent()
+                    return (Data(), "damaged response", 0)
+                }
+                return receipt
             }
-            return receipt
         }
-        defer { DMGSession.detach(recovered) }
-        expect(damagedRoot.map { !fixture.fm.fileExists(atPath: $0.path) } ?? !supportsDiskutil,
-               "损坏回执在回退前清理已经挂载的卷和私有目录")
-        DMGSession.detach(recovered)
+        expect(damagedRoot.map { !fixture.fm.fileExists(atPath: $0.path) } == true,
+               "损坏回执清理已经挂载的卷和私有目录")
 
         let password = "测试 pipe ' $ " + UUID().uuidString
         let encrypted = try fixture.image("encrypted-backend", from: source, password: password)
@@ -354,6 +362,57 @@ private func testDMGBackendMounts() {
         expect(commands.last?.starts(with: [hdiutil, "attach"]) == true
                && fixture.fm.fileExists(atPath: unlocked.mountPoint.appendingPathComponent("payload.txt").path),
                "把含换行的真实加密映像交给 hdiutil，完整保留密码")
+    }
+}
+
+private func testPrivateMountOwnership() {
+    installerScenario("private mount ownership") { fixture in
+        let input = try fixture.directory("input")
+        try Data("private".utf8).write(to: input.appendingPathComponent("file.txt"))
+        let image = try fixture.image("ownership", from: input)
+        var ownedRoot: URL?
+        expectInstallerFailure("操作抛错时仍卸载私有卷", { ($0 as? DMGError) == .noChecksum }) {
+            try DMGSession.withMounted(image) { mounted in
+                ownedRoot = mounted.mountPoint.deletingLastPathComponent()
+                expect(mounted.mountPoints.allSatisfy(DMGSession.isReadOnly), "每个私有卷均通过只读检查")
+                throw DMGError.noChecksum
+            }
+        }
+        expect(ownedRoot.map { !fixture.fm.fileExists(atPath: $0.path) } == true, "操作错误后清理私有目录")
+        let external = try fixture.directory("outside-mount")
+        func checkExternalMount() throws {
+            try fixture.run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", external.path, image.path])
+            defer { fixture.detach(external.path) }
+            expectInstallerFailure("拒绝采用已在外部挂载的卷", { ($0 as? DMGError) == .mountedElsewhere }) {
+                try DMGSession.withMounted(image) { _ in }
+            }
+            var triedToTrash = false
+            let allowed = DMGMountRegistry.shared.withUnmountedSource(image) { triedToTrash = true }
+            expect(!allowed && !triedToTrash && fixture.fm.fileExists(atPath: external.appendingPathComponent("file.txt").path),
+                   "外部挂载保留且不允许回收源文件")
+        }
+        try checkExternalMount()
+
+        var attachCount = 0
+        var cleanupCount = 0
+        expectInstallerFailure("混合回执直接报告外部挂载", { ($0 as? DMGError) == .mountedElsewhere }) {
+            _ = try DMGSession.mount(image, preferDiskutil: true) { tool, args, input in
+                if let index = args.firstIndex(of: "--mountPoint") {
+                    attachCount += 1
+                    return (try plist(["system-entities": [
+                        ["dev-entry": "/dev/disk420", "content-hint": "GUID_partition_scheme"],
+                        ["dev-entry": "/dev/disk420s1", "mount-point": args[index + 1]],
+                        ["dev-entry": "/dev/disk420s2", "mount-point": external.path]
+                    ]]), "", 0)
+                }
+                if args.first == "attach" || args.first == "detach" || args.first == "eject" {
+                    cleanupCount += 1
+                    return (Data(), "unexpected tool call", 1)
+                }
+                return try InstallerProcess.run(tool, args, stdin: input)
+            }
+        }
+        expect(attachCount == 1 && cleanupCount == 0, "外部卷混在回执时不会卸载或换后端")
     }
 }
 
@@ -391,6 +450,19 @@ private func testDMGLicenseFallback() {
             DMGSession.detach(mounted)
         }
         expect(!DMGMountRegistry.shared.contains(source: image), "许可协议预检未登记挂载")
+        expectInstallerFailure("校验拒绝带许可协议的镜像", { ($0 as? DMGError) == .hasLicenseAgreement }) {
+            try ContainerOperations.verify(image)
+        }
+        let encrypted = fixture.root.appendingPathComponent("licensed-encrypted.dmg")
+        let password = "verify password"
+        try fixture.run("/usr/bin/hdiutil", ["convert", image.path, "-format", "UDZO", "-o", encrypted.path,
+                                             "-encryption", "AES-128", "-stdinpass"], input: Data((password + "\0").utf8))
+        expectInstallerFailure("加密许可协议镜像首先验证密码", needsDMGPassword) {
+            try ContainerOperations.verify(encrypted, password: "incorrect")
+        }
+        expectInstallerFailure("加密许可协议镜像在密码正确后仍拒绝校验", { ($0 as? DMGError) == .hasLicenseAgreement }) {
+            try ContainerOperations.verify(encrypted, password: password)
+        }
     }
 }
 
@@ -403,12 +475,14 @@ private func testDMGMultiPartitionFallback() {
         let names = ["rrzip-A-\(suffix)", "rrzip-B-\(suffix)"]
         try fixture.run(hdiutil, ["create", "-size", "48m", "-layout", "GPTSPUD", "-fs", "HFS+",
                                   "-volname", names[0], image.path])
-        let receipt = try fixture.run(hdiutil, ["attach", "-nomount", "-plist", image.path])
+        let receipt = try fixture.run(hdiutil, ["attach", "-nomount", "-nobrowse", "-plist", image.path])
         let info = try PropertyListSerialization.propertyList(from: receipt, format: nil) as? [String: Any]
         let entities = info?["system-entities"] as? [[String: Any]]
         guard let node = entities?.first(where: { $0["content-hint"] as? String == "GUID_partition_scheme" })?["dev-entry"] as? String else {
             throw DMGError.mountFailed("测试映像未返回整盘设备")
         }
+        var needsDetach = true
+        defer { if needsDetach { fixture.detach(node) } }
         let attachedInfo = try fixture.run(hdiutil, ["info", "-plist"])
         let attachedImages = (try PropertyListSerialization.propertyList(from: attachedInfo, format: nil)
                               as? [String: Any])?["images"] as? [[String: Any]]
@@ -420,28 +494,23 @@ private func testDMGMultiPartitionFallback() {
         }) == true else {
             throw DMGError.mountFailed("测试映像与整盘设备归属不符")
         }
-        do {
-            try fixture.run(diskutil, ["partitionDisk", node, "GPT", "HFS+", names[0], "20m", "HFS+", names[1], "0b"])
-        } catch {
-            _ = try? fixture.run(diskutil, ["eject", node])
-            throw error
+        let hfsType = "%48465300-0000-11AA-AA11-00306543ECAC%"
+        try fixture.run(diskutil, ["partitionDisk", "-noEFI", node, "GPT",
+                                  hfsType, "%noformat%", "20m", hfsType, "%noformat%", "0b"])
+        for (index, name) in names.enumerated() {
+            let slice = "\(node)s\(index + 1)"
+            let raw = "/dev/r" + String(slice.dropFirst("/dev/".count))
+            try fixture.run("/sbin/newfs_hfs", ["-v", name, raw])
+            let point = try fixture.directory("private-volume-\(index)")
+            try fixture.run(diskutil, ["mount", "nobrowse", "-mountPoint", point.path, slice])
+            try Data(name.utf8).write(to: point.appendingPathComponent("payload.txt"))
+            if index == 1 { _ = try fixture.app("Second.app", in: point) }
         }
-        // 第二分区写入应用：首卷只有普通数据，安装卡片应切换到第二卷。
-        let secondPartition = "\(node)s2"
-        var secondVolume: URL?
-        if let infoData = try? fixture.run(diskutil, ["info", "-plist", secondPartition]),
-           let info = (try? PropertyListSerialization.propertyList(from: infoData, format: nil)) as? [String: Any],
-           let path = info["MountPoint"] as? String, !path.isEmpty {
-            secondVolume = URL(fileURLWithPath: path, isDirectory: true)
+        try fixture.run(hdiutil, ["detach", node])
+        needsDetach = false
+        expectInstallerFailure("可写 DMG 没有校验和时给出明确提示", { ($0 as? DMGError) == .noChecksum }) {
+            try ContainerOperations.verify(image)
         }
-        if secondVolume == nil {
-            try fixture.run(diskutil, ["mount", secondPartition])
-            secondVolume = URL(fileURLWithPath: "/Volumes/\(names[1])", isDirectory: true)
-        }
-        guard let secondVolume else { throw DMGError.mountFailed("无法挂载测试映像的第二分区") }
-        _ = try fixture.app("Second.app", in: secondVolume)
-        try fixture.run(diskutil, ["unmount", secondPartition])
-        try fixture.run(diskutil, ["eject", node])
         var failedRoot: URL?
         var failure: String?
         let supportsDiskutil = DMGSession.supportsDiskutilImage
@@ -475,6 +544,34 @@ private func testDMGMultiPartitionFallback() {
         let attached = try fixture.run(hdiutil, ["info", "-plist"])
         expect(!fixture.fm.fileExists(atPath: root.path) && attached.range(of: Data(image.lastPathComponent.utf8)) == nil,
                "多分区回退结束后两个卷、设备和私有目录均已清理")
+        let listed = try ContainerOperations.list(image, password: nil)
+        expect(Set(listed.filter { $0.name == "payload.txt" }.map(\.path)) == Set(names.map { $0 + "/payload.txt" }),
+               "按真实卷名区分两卷的同名文件", "\(listed.map(\.path))")
+        expect(ContainerOperations.volumeIDs(["Data", "data", "cafe\u{301}", "CAFÉ", "CON.txt", "", "a/b:c\\d"])
+               == ["Data", "data-2", "café", "CAFÉ-2", "_CON.txt", "卷6", "a_b_c_d"],
+               "卷前缀处理折叠重名、规范化、保留名、空卷名和路径分隔符")
+        let target = try fixture.directory("export")
+        let existing = target.appendingPathComponent(names[0] + "/payload.txt")
+        try fixture.fm.createDirectory(at: existing.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let old = Data("old".utf8)
+        try old.write(to: existing)
+        try ContainerOperations.extract(image, entries: [], to: target, password: nil, onConflict: .skip)
+        expect(try Data(contentsOf: existing) == old
+               && Data(contentsOf: target.appendingPathComponent(names[1] + "/payload.txt")) == Data(names[1].utf8),
+               "多卷解压覆盖全部数据并按要求跳过冲突")
+        try ContainerOperations.extract(image, entries: [names[0] + "/payload.txt"], to: target,
+                                        password: nil, onConflict: .overwrite)
+        expect(try Data(contentsOf: existing) == Data(names[0].utf8), "多卷显式覆盖")
+        let invalid = fixture.root.appendingPathComponent("invalid-selection")
+        expectInstallerFailure("目标卷全部列出并校验后才开始复制", { $0 is ArchiveError }) {
+            try ContainerOperations.extract(image, entries: [names[0] + "/payload.txt", names[1] + "/missing"],
+                                            to: invalid, password: nil)
+        }
+        expect(!fixture.fm.fileExists(atPath: invalid.path), "第二卷选择失败时首卷也未复制")
+        expectInstallerFailure("无卷信息的暂存项无法在多卷镜像中定位", { $0.localizedDescription.contains("卷信息") }) {
+            _ = try ArchiveStash.exportStashItem(StashItem(archive: image, path: "payload.txt", size: 1),
+                                                to: target, layout: .original, password: nil)
+        }
     }
 }
 
@@ -805,9 +902,10 @@ private func testDMGHiddenEntriesAndKinds() {
         expect(link?.helpText == "Applications → /Applications", "符号链接悬停提示显示目标")
         expect(link.map { $0.accessibilityDescription.contains("/Applications") } == true,
                "符号链接可访问性描述包含目标而不是大小")
-        expect(entries.allSatisfy { entry in
-            !entry.path.split(separator: "/").contains { $0.hasPrefix(".") }
-        }, "隐藏项及其子文件都不进入列表", "\(entries.map(\.path))")
+        expect(entries.contains { $0.path == ".background/background.png" }
+               && entries.contains { $0.path == ".bg/bg.png" }
+               && entries.allSatisfy { !$0.path.hasSuffix(".DS_Store") && $0.path != ".VolumeIcon.icns" },
+               "保留用户点文件并排除系统元数据", "\(entries.map(\.path))")
         expect(entries.contains { $0.path == "说明.txt" }, "普通文件仍可见")
     }
 }
@@ -908,8 +1006,8 @@ private func testDMGContentPlans() {
             expect(false, "真实多应用 DMG 分类")
         }
         let multipleEntries = try DMGSession.listEntries(in: multipleImage.mountPoint)
-        expect(!multipleEntries.contains { $0.path.hasPrefix(".background") },
-               "真实镜像列表默认隐藏 .background", "\(multipleEntries.map(\.path))")
+        expect(multipleEntries.contains { $0.path == ".background/background.png" },
+               "真实镜像列表保留 .background 内容", "\(multipleEntries.map(\.path))")
 
         let plain = try fixture.directory("plain")
         try Data().write(to: plain.appendingPathComponent("Data.txt"))
@@ -945,9 +1043,9 @@ private func testDMGRelativePathsAndSize() {
         let alias = fixture.root.appendingPathComponent("alias")
         try fixture.fm.createSymbolicLink(atPath: alias.path, withDestinationPath: root.path)
         let entries = try DMGSession.listEntries(in: URL(fileURLWithPath: alias.path + "/./", isDirectory: true))
-        let paths = ["目录/", unicodeName, "链接"].sorted()
+        let paths = ["目录/", "目录/.Trashes/", "目录/.Trashes/内容.txt", unicodeName, "链接"].sorted()
         expect(entries.map { Data($0.path.utf8) } == paths.map { Data($0.utf8) },
-               "规范化卷路径后逐字节保留相对路径、跳过隐藏目录并过滤 .DS_Store",
+               "规范化卷路径后逐字节保留相对路径，保留嵌套同名目录并过滤 .DS_Store",
                "\(entries.map(\.path))")
         expect(entries.first { $0.path == "链接" }?.symlinkTarget == "目录/.Trashes", "目录软链保留原目标")
         let size = try DMGSession.directorySize(at: root)
@@ -1303,13 +1401,42 @@ private func testAuthorizedInstall() {
             expect(try fixture.fm.contentsOfDirectory(atPath: directory.path) == [name],
                    "复检拦截清理提权暂存")
         }
-        let failingScript = script.replacingOccurrences(of: #"/bin/mv -fh -- "$new" "$dir/""#, with: "/usr/bin/false")
+        let failingScript = script.replacingOccurrences(of: #"/bin/mv -fhn -- "$new" "$dir/""#, with: "/usr/bin/false")
         expectInstallerFailure("提权脚本发布动作失败时回滚", { $0 is ArchiveError }) {
             try fixture.run("/bin/sh", ["-c", failingScript])
         }
         expect(AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "1.9",
                "提权脚本回滚保留原应用")
-        try fixture.run("/bin/sh", ["-c", script])
+        let rollbackFailure = failingScript.replacingOccurrences(of: #"/bin/mv -fhn -- "$old" "$dir/""#,
+                                                                  with: "/usr/bin/false")
+        expectInstallerFailure("提权脚本报告回滚失败", { $0.localizedDescription.contains("备份保留") }) {
+            try fixture.run("/bin/sh", ["-c", rollbackFailure])
+        }
+        let staged = try fixture.fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        if let work = staged.first(where: { $0.lastPathComponent.hasPrefix(".rrzip-install-") }) {
+            let backup = work.appendingPathComponent("backup", isDirectory: true)
+            expect(AppInstaller.inspectExistingApp(named: name, in: backup)?.shortVersion == "1.9",
+                   "回滚失败时保留完整旧版")
+            try fixture.fm.moveItem(at: backup.appendingPathComponent(name), to: target)
+            try fixture.fm.removeItem(at: work)
+        } else {
+            expect(false, "回滚失败时保留完整旧版")
+        }
+
+        let lock = directory.appendingPathComponent(".rrzip-install.lock")
+        try fixture.fm.createDirectory(at: lock, withIntermediateDirectories: false)
+        defer { try? fixture.fm.removeItem(at: lock) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        try process.run()
+        defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+        Thread.sleep(forTimeInterval: 0.15)
+        expect(process.isRunning && AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "1.9",
+               "授权发布等待另一进程持有的安装锁")
+        try fixture.fm.removeItem(at: lock)
+        process.waitUntilExit()
+        expect(process.terminationStatus == 0, "跨进程安装锁释放后继续发布")
         expect(AppInstaller.inspectExistingApp(named: name, in: directory)?.shortVersion == "2.0",
                "提权脚本按字面路径完成替换")
         let remaining = try fixture.fm.contentsOfDirectory(atPath: directory.path)
@@ -1333,7 +1460,6 @@ private func testAuthorizedInstall() {
                 }, checkRunning: { _, _ in [] })
             }
         }
-        let escapedSource = try AppInstaller.shellQuote(app.path)
         expectInstallerFailure("系统取消管理员授权的错误映射", {
             ($0 as? InstallError) == .authorizationCancelled
         }) {
@@ -1345,7 +1471,7 @@ private func testAuthorizedInstall() {
                                do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges
                            end run
                            """, "执行器接收固定 AppleScript 源码")
-                    expect(arguments == [script, prompt] && script.contains(escapedSource),
+                    expect(arguments == [script, prompt] && script.contains("rrzip-install-source-"),
                            "shell 脚本和提示通过 AppleScript 参数按原样传入")
                     expect(prompt == "rrzip 需要管理员权限以安装「\(displayName)」到应用程序。",
                            "首次安装的提权提示包含应用的本地化名称")
@@ -1389,6 +1515,7 @@ func runDMGInstallerTests() {
     testDiskutilDMGPlists()
     testDMGBackendSelection()
     testDMGBackendMounts()
+    testPrivateMountOwnership()
     testDMGLicenseFallback()
     testDMGMultiPartitionFallback()
     testAppBundleVariants()
@@ -1408,5 +1535,6 @@ func runDMGInstallerTests() {
     testAppleScriptExecution()
     testAuthorizedInstall()
     // 模拟进程退出后，注册表永久关闭。
+    runAppBundleAuditTests()
     testNativeDMGInstall()
 }

@@ -53,6 +53,8 @@ APP_ONLY=(
     Sources/WindowSessions.swift
     # 正式写入账本：原地编辑与访达服务靠它被退出协调看见
     Sources/FormalWriteLedger.swift
+    Sources/ContainerSession.swift
+    Sources/AppBundleAudit.swift
     Sources/DMGSession.swift
     Sources/AppInstaller.swift
     Sources/DMGInstallFlow.swift

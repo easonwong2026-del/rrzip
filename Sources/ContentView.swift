@@ -428,7 +428,7 @@ struct ContentView: View {
         let archives = CommandLine.arguments.dropFirst()
             .filter { !$0.hasPrefix("-") }
             .map { URL(fileURLWithPath: $0) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) && ArchiveService.canOpen($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) && ContainerGate.canOpen($0) }
         AppDelegate.open(archives, preferred: model.sessionID)
         // 调试用：跳进某个包内目录（也支持 defaults write com.rrzip.mac rrzip.goto）
 #if DEBUG

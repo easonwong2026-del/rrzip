@@ -65,11 +65,7 @@ extension ArchiveModel {
             self.status = "正在校验 \(name)…"
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    if frame.detection?.format.id == "dmg" {
-                        try DMGSession.verify(frame.archive, password: password, jobID: jobID)
-                    } else {
-                        try ArchiveService.verify(frame.archive, password: password, jobID: jobID)
-                    }
+                    try ContainerOperations.verify(frame.archive, password: password, jobID: jobID)
                 }.value
                 try TaskRegistry.checkCancellation(jobID)
                 self.status = "校验通过 · \(name)"

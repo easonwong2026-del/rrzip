@@ -371,9 +371,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.ask = { [weak self] in
             self?.askTerminationChoice() ?? .keepUsing
         }
+        coordinator.needsMountDrain = DMGSession.beginShutdown
         coordinator.onTerminate = {
-            // 走 reply 而不是 exit(0)：让 AppKit 正常走完终止流程
-            NSApp.reply(toApplicationShouldTerminate: true)
+            Task { @MainActor in
+                await Task.detached(priority: .utility) { DMGSession.detachAll() }.value
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
         }
         coordinator.onAbort = {
             NSApp.reply(toApplicationShouldTerminate: false)
@@ -430,7 +433,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         Self.finderTaskWorker.stopWatching()
-        DMGSession.detachAll()
     }
 
     /// 激活时补扫队列，也取旧版扩展可能留下的通知。
@@ -492,21 +494,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 后者的默认策略是覆盖，服务入口没有确认界面，不能替用户覆盖同名文件。
     @objc func extractHereWithRrzip(_ pboard: NSPasteboard, userData: String,
                                     error: AutoreleasingUnsafeMutablePointer<NSString>) {
-        let urls = readURLs(from: pboard).filter { ArchiveService.canOpen($0) }
+        let urls = readURLs(from: pboard).filter { ContainerGate.canOpen($0) }
         guard !urls.isEmpty else { return }
         let task = FinderService.extract(urls)
         Task { @MainActor in
             let outcome = await task.value
             // 退出流程已接管：这次请求根本没执行，不弹窗、不报错
             guard !outcome.rejected else { return }
-            let failed = outcome.failed
+            let failed = outcome.failures
             if failed.isEmpty {
                 FinderReveal.reveal(urls.map { $0.deletingLastPathComponent() })
             } else {
                 let alert = NSAlert()
                 alert.messageText = "有 \(failed.count) 个包没能解压"
-                alert.informativeText = failed.joined(separator: "\n")
-                    + "\n\n加密包需要密码，请用 rrzip 打开后解压。"
+                alert.informativeText = failed.map { "\($0.name)：\($0.reason)" }.joined(separator: "\n")
+                if failed.contains(where: \.needsPassword) {
+                    alert.informativeText += "\n\n请用 rrzip 打开加密包并输入密码后解压。"
+                }
                 alert.runModal()
             }
         }

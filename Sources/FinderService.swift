@@ -27,7 +27,13 @@ struct FinderCompressOutcome: Sendable {
 
 /// 访达「解压」的结果：失败的包名
 struct FinderExtractOutcome: Sendable {
-    var failed: [String] = []
+    struct Failure: Sendable {
+        let name: String
+        let reason: String
+        let needsPassword: Bool
+    }
+    var failures: [Failure] = []
+    var failed: [String] { failures.map(\.name) }
     /// 退出流程已接管，这次请求没有执行
     var rejected = false
 }
@@ -102,21 +108,29 @@ enum FinderService {
     /// 解压到各自所在的目录（同名文件跳过）。返回失败的包名。
     @discardableResult
     static func extract(_ urls: [URL]) -> Task<FinderExtractOutcome, Never> {
+        let jobID = UUID()
+        try? TaskRegistry.claim(jobID)
         guard let token = FormalWriteLedger.shared.begin(
-            .finderService, label: "访达服务 · 解压 \(urls.count) 项"
+            .finderService, label: "访达服务 · 解压 \(urls.count) 项", onCancel: { TaskRegistry.cancel(jobID) }
         ) else {
+            TaskRegistry.release(jobID)
             return Task { FinderExtractOutcome(rejected: true) }
         }
         return Task {
             defer { FormalWriteLedger.shared.end(token) }
+            defer { TaskRegistry.release(jobID) }
             var outcome = FinderExtractOutcome()
             for url in urls {
                 do {
                     try await Task.detached(priority: .userInitiated) {
-                        try ServiceExtraction.extract(url)
+                        try TaskRegistry.checkCancellation(jobID)
+                        try ServiceExtraction.extract(url, jobID: jobID)
                     }.value
                 } catch {
-                    outcome.failed.append(url.lastPathComponent)
+                    let needsPassword: Bool
+                    if case ArchiveError.needsPassword = error { needsPassword = true } else { needsPassword = false }
+                    outcome.failures.append(.init(name: url.lastPathComponent, reason: error.localizedDescription,
+                                                  needsPassword: needsPassword))
                 }
             }
             return outcome

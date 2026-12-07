@@ -28,7 +28,7 @@ if [ "$status" -ne 0 ]; then
 fi
 
 # CI 与发版共用完整套件的断言基线（含 7zz）。
-minimum=2940
+minimum=3009
 count=$(sed -n 's/^全部通过（\([0-9][0-9]*\) 项）$/\1/p' "$log")
 case "$count" in
     ''|*[!0-9]*)

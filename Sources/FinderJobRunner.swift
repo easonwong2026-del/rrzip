@@ -133,10 +133,12 @@ enum FinderJobRunner {
         for plan in FinderJobPlanner.planExtraction(of: archives, mode: mode) {
             let name = plan.archive.lastPathComponent
             do {
-                outcome.skippedFiles += try extract(plan, password: nil)
+                let result = try extract(plan, password: nil, intoNewFolder: mode == .newFolder,
+                                         jobID: nil, onProgress: nil, createDestination: true)
+                outcome.skippedFiles += result.skipped
                 outcome.succeeded.append(name)
-                outcome.destination = plan.destination
-                if mode == .newFolder { outcome.outputs.append(plan.destination) }
+                outcome.destination = result.destination
+                if mode == .newFolder { outcome.outputs.append(result.destination) }
             } catch ArchiveError.needsPassword {
                 outcome.needsPassword.append(name)
             } catch {
@@ -147,18 +149,8 @@ enum FinderJobRunner {
     }
 
     static func extract(_ plan: PlannedExtraction, password: String?) throws -> Int {
-        let existed = FileManager.default.fileExists(atPath: plan.destination.path)
-        let entries = try ArchiveService.list(plan.archive, password: password)
-        let clashes = (existed && plan.onConflict == .skip)
-            ? conflictCount(entries: entries, destination: plan.destination) : 0
-        do {
-            try ArchiveService.extract(plan.archive, entries: [], to: plan.destination,
-                                       password: password, onConflict: plan.onConflict)
-            return clashes
-        } catch {
-            removeIfNewlyCreated(plan.destination, existedBefore: existed)
-            throw error
-        }
+        try extract(plan, password: password, intoNewFolder: false, jobID: nil,
+                    onProgress: nil, createDestination: true).skipped
     }
 
     /// 先在同卷临时目录解压，完成前不写入目标。取消时只删除本次的暂存区。
@@ -180,15 +172,23 @@ enum FinderJobRunner {
             }
         }
         let staged = parent.appendingPathComponent(".rrzip-\(UUID().uuidString)", isDirectory: true)
-        guard mkdir(staged.path, intoNewFolder ? 0o777 : 0o700) == 0 else { throw fileError(errno) }
+        let parentFD = try openDestination(parent)
+        defer { close(parentFD) }
+        guard mkdirat(parentFD, staged.lastPathComponent, 0o700) == 0 else { throw fileError(errno) }
         defer { removeExtractionStage(staged) }
-        try ArchiveService.extract(plan.archive, entries: entries, to: staged, password: password,
+        try ContainerOperations.extract(plan.archive, entries: entries, to: staged, password: password,
                                    onConflict: .overwrite, jobID: jobID, onProgress: onProgress,
                                    validateSelection: true)
         try TaskRegistry.checkCancellation(jobID)
 
         if intoNewFolder {
-            return (try publish(staged, as: destination, directory: true), 0)
+            for _ in 0..<10 {
+                let output = UniquePath.directory(destination)
+                if renameatx_np(parentFD, staged.lastPathComponent, parentFD, output.lastPathComponent,
+                                UInt32(RENAME_EXCL)) == 0 { return (output, 0) }
+                guard errno == EEXIST else { throw fileError(errno) }
+            }
+            throw ArchiveError.tool("无法选定未占用的解压目录")
         }
         if missing {
             try fm.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -382,26 +382,5 @@ enum FinderJobRunner {
             }
         }
         return skipped
-    }
-
-    /// 目标目录里已存在多少个包内同名文件（只数文件，不数目录，且过滤越界路径）
-    private static func conflictCount(entries: [ArchiveEntry]?, destination: URL) -> Int {
-        guard let entries else { return 0 }
-        return entries.filter { entry in
-            guard !entry.isDirectory else { return false }
-            guard (try? ArchivePathGuard.validateRelative(entry.path)) != nil else { return false }
-            let target = destination.appendingPathComponent(entry.path)
-            guard (try? ArchivePathGuard.validateContained(target, within: destination)) != nil else { return false }
-            return FileManager.default.fileExists(atPath: target.path)
-        }.count
-    }
-
-    /// 失败时别留空目录：本次新建的删掉，本来就存在的别碰
-    private static func removeIfNewlyCreated(_ url: URL, existedBefore: Bool) {
-        guard !existedBefore else { return }
-        let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(atPath: url.path),
-              contents.isEmpty else { return }
-        try? fm.removeItem(at: url)
     }
 }

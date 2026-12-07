@@ -14,8 +14,8 @@ extension DMGSession {
         return url
     }
 
-    /// 拖动导出目录前检查其中所有软链。不能依赖浏览列表：列表默认隐藏 `.` 开头的条目，
-    /// 直接在卷上枚举真实内容才不会漏掉隐藏目录里的逃逸软链。软链必须收集后统一校验，
+    /// 拖动导出目录前直接枚举卷上的真实内容，检查其中所有软链。
+    /// 软链必须收集后统一校验，
     /// 逐条校验看不出 2 跳循环与多跳组合。
     static func validateDirectoryExport(_ directory: String, in mounted: MountedDMG) throws {
         let root = try entryURL(directory, in: mounted)
@@ -58,7 +58,8 @@ extension DMGSession {
             return entries.filter { entry in
                 // 卷根顶层指向 /Applications 的拖放快捷方式（名字可能是 Applications、
                 // 应用程序或空格）在全部解压时一律跳过。显式单选仍交给路径守卫拦截。
-                !(entry.isSymlink && entry.symlinkTarget == "/Applications" && isVolumeRootItem(entry.path))
+                !(entry.isSymlink && ["/Applications", "/Applications/"].contains(entry.symlinkTarget ?? "")
+                  && isVolumeRootItem(entry.path))
             }
         }
         var nodes: [SelectionTrieNode] = [SelectionTrieNode()]
@@ -158,22 +159,38 @@ extension DMGSession {
     }
 
     static func copyEntries(_ entries: [ArchiveEntry], selecting paths: [String], in mounted: MountedDMG,
-                            to destination: URL, jobID: UUID, progress: (Double) -> Void) throws {
+                            to destination: URL, onConflict: ArchiveConflictPolicy = .overwrite,
+                            jobID: UUID?, progress: (Double) -> Void) throws {
         try paths.forEach { try ArchivePathGuard.validateRelative($0) }
         let items = selectEntries(entries, matching: paths)
         if !paths.isEmpty, items.isEmpty { throw ArchiveError.tool("镜像中未找到选中的项目") }
+        try validateCopyEntries(items)
+        try copySelectedEntries(items, in: mounted, to: destination, onConflict: onConflict,
+                                jobID: jobID, progress: progress)
+    }
+
+    static func validateCopyEntries(_ items: [ArchiveEntry]) throws {
+        for entry in items {
+            try ArchivePathGuard.validateRelative(entry.path)
+            guard entry.mode != "?" else { throw ArchiveError.unsafePath(entry.path) }
+        }
         try ArchivePathGuard.validateSymlinks(items.compactMap { entry in
             entry.symlinkTarget.map { (entry.path, $0) }
         }, entryPaths: items.map(\.path))
+    }
 
+    static func copySelectedEntries(_ items: [ArchiveEntry], in mounted: MountedDMG, to destination: URL,
+                                    onConflict: ArchiveConflictPolicy, jobID: UUID?,
+                                    progress: (Double) -> Void) throws {
         let manager = FileManager.default
         try manager.createDirectory(at: destination, withIntermediateDirectories: true)
         let root = destination.resolvingSymlinksInPath().standardizedFileURL
         for (index, entry) in items.enumerated() {
             try TaskRegistry.checkCancellation(jobID)
+            defer { progress(Double(index + 1) / Double(items.count)) }
             let source = try entryURL(entry.path, in: mounted)
             let target = root.appendingPathComponent(entry.path).standardizedFileURL
-            try ArchivePathGuard.validateContained(target.resolvingSymlinksInPath(), within: root)
+            try ArchivePathGuard.validateContained(target, within: root)
             let parent = target.deletingLastPathComponent()
             guard parent.resolvingSymlinksInPath().path == parent.path else {
                 throw ArchiveError.unsafePath(entry.path)
@@ -185,23 +202,25 @@ extension DMGSession {
                 try manager.createDirectory(at: target, withIntermediateDirectories: true)
             } else {
                 try manager.createDirectory(at: parent, withIntermediateDirectories: true)
-                if let link = entry.symlinkTarget {
-                    // Keep safe relative links as links and leave existing destinations intact.
-                    if (try? manager.attributesOfItem(atPath: target.path)) == nil {
-                        try manager.createSymbolicLink(atPath: target.path, withDestinationPath: link)
-                    }
-                } else {
-                    guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                        throw ArchiveError.unsafePath(entry.path)
-                    }
-                    if (try? manager.attributesOfItem(atPath: target.path)) != nil {
-                        try SafeSave.commit(source, to: target)
+                var info = stat()
+                let exists = lstat(target.path, &info) == 0
+                if exists, onConflict == .skip { continue }
+                if entry.symlinkTarget != nil || onConflict == .skip {
+                    let staged = parent.appendingPathComponent(".rrzip-copy-\(UUID().uuidString)")
+                    defer { try? manager.removeItem(at: staged) }
+                    if let link = entry.symlinkTarget {
+                        try manager.createSymbolicLink(atPath: staged.path, withDestinationPath: link)
                     } else {
-                        try manager.copyItem(at: source, to: target)
+                        try manager.copyItem(at: source, to: staged)
                     }
+                    try TaskRegistry.checkCancellation(jobID)
+                    let flags = onConflict == .skip ? UInt32(RENAME_EXCL) : 0
+                    if renamex_np(staged.path, target.path, flags) != 0,
+                       onConflict != .skip || errno != EEXIST { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                } else {
+                    try SafeSave.commit(source, to: target)
                 }
             }
-            progress(Double(index + 1) / Double(items.count))
         }
     }
 }
@@ -637,7 +656,7 @@ final class ArchiveInstallFlow {
                     }
                     try trash(source)
                 }
-                guard trashed else { return (false, "应用已安装。磁盘映像仍在使用，原文件已保留。") }
+                guard trashed else { return (false, "应用已安装。无法确认磁盘映像已经推出，原文件已保留。") }
                 return (true, nil)
             } catch {
                 return (false, "应用已安装。未能将源归档移至废纸篓：\(error.localizedDescription)")
