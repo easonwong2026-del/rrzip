@@ -81,3 +81,32 @@ png += png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
 png += png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x80\xff"))
 png += png_chunk(b"IEND", b"")
 write_zip("indexed-thumb.zip", [entry("虚构图片.png".encode("gbk"), png, method=8)])
+
+
+def conflict_fixture(label, root, folder, encoding):
+    child = f"{root}{folder}/item.txt".encode(encoding)
+    write_zip(f"indexed-publish-{label}.zip", [entry(child, b"item\n"), entry("sibling.txt", b"sibling\n")])
+
+
+conflict_fixture("utf8-top", "", "标准目录", "utf-8")
+conflict_fixture("utf8-nested", "parent/", "标准目录", "utf-8")
+conflict_fixture("gbk-top", "", "虚构账册", "gbk")
+conflict_fixture("gbk-nested", "parent/", "虚构账册", "gbk")
+
+sample_rows = [entry(f"虚构账册/条目{index:03}.txt".encode("gbk"), b"x") for index in range(302)]
+write_zip("indexed-summary.zip", sample_rows, reverse=True)
+write_zip("indexed-summary-duplicate.zip", [*sample_rows, sample_rows[-1]], reverse=True)
+
+app_entries = [
+    (b"Example.app/Contents/Info.plist",
+     b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+     b'<key>CFBundlePackageType</key><string>APPL</string>'
+     b'<key>CFBundleExecutable</key><string>demo</string>'
+     b'<key>CFBundleIdentifier</key><string>com.example.rrzip.zip-fixture</string>'
+     b'</dict></plist>', 0o100644),
+    (b"Example.app/Contents/MacOS/demo", b"#!/bin/sh\nexit 0\n", 0o100755),
+]
+write_zip("indexed-app.zip", [
+    entry(raw, body, mode=mode, central=unicode_path(raw, raw.decode().replace("Example.app", "示例应用.app")))
+    for raw, body, mode in app_entries
+])

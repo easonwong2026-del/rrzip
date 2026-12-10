@@ -1396,6 +1396,7 @@ func runDMGInstallFlowTests() {
         testReopenFinishedDMG()
         testWindowLeavesDuringCopy()
         testZipInstallBanner()
+        testCompatibleZipInstallAdmission()
         testCancelZipInstall()
         testQuitAfterZipPublish()
         testQuitWhileWaitingForInstallLock()
@@ -1448,5 +1449,29 @@ private func testBatchAndStashDMG() {
         expect(try fixture.fm.contentsOfDirectory(atPath: lockedDestination.path).isEmpty
                && model.stash.count == 1 && model.errorMessage?.contains("已锁定") == true,
                "锁定后排队的导出和打包不复用旧密码")
+    }
+}
+
+@MainActor
+private func testCompatibleZipInstallAdmission() {
+    installFlowScenario("兼容名称 ZIP 安装准入") { fixture, model in
+        let archive = fixtures.appendingPathComponent("indexed-app.zip")
+        let listing = try ArchiveService.listWithEngine(archive, password: nil)
+        guard let candidate = AppInstaller.inspectZipEntries(listing.entries) else {
+            return expect(false, "合成 ZIP 的目录结构符合单应用候选")
+        }
+        expect(listing.engine == .indexedZIP && candidate.name == "示例应用.app",
+               "应用 ZIP 夹具仅中央目录的名称触发兼容路径")
+        guard openInstallArchive(archive, in: model) else { return }
+        expect(model.installation == nil && model.canBrowseArchive, "兼容名称 ZIP 保持浏览且不显示安装横幅")
+        let target = try fixture.directory("applications")
+        do {
+            _ = try AppInstaller.installAppFromZip(archive: archive, candidate: candidate,
+                                                    options: fixture.option(target))
+            expect(false, "安装器应拒绝兼容名称 ZIP")
+        } catch InstallError.incompatibleZipNames {
+            expect(try fixture.fm.contentsOfDirectory(atPath: target.path).isEmpty,
+                   "安装器在提取与发布前拒绝兼容名称 ZIP")
+        }
     }
 }

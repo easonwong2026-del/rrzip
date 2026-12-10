@@ -54,6 +54,7 @@ struct InstallOptions: Sendable {
 
 enum InstallError: LocalizedError, Equatable {
     case invalidAppBundle(String)
+    case incompatibleZipNames
     case appIsRunning(name: String, bundleID: String?)
     case destinationNotWritable(String)
     case authorizationCancelled
@@ -63,6 +64,7 @@ enum InstallError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidAppBundle(let path): return "无效的应用程序包：\(path)"
+        case .incompatibleZipNames: return "暂不支持直接安装使用兼容文件名的 ZIP，请先解压应用"
         case .appIsRunning(let name, _): return "\(name) 正在运行，请先退出该应用"
         case .destinationNotWritable(let path): return "无法写入应用安装位置：\(path)"
         case .authorizationCancelled: return "已取消管理员授权"
@@ -335,7 +337,8 @@ enum AppInstaller {
         guard (try? fm.attributesOfItem(atPath: snapshot.path)[.type]) as? FileAttributeType == .typeRegular else {
             throw InstallError.invalidAppBundle(archive.path)
         }
-        let entries = try ArchiveService.list(snapshot, password: password, jobID: jobID)
+        let (entries, engine) = try ArchiveService.listWithEngine(snapshot, password: password, jobID: jobID)
+        guard engine != .indexedZIP else { throw InstallError.incompatibleZipNames }
         let compressedSize = (try? snapshot.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
         try ArchiveService.validateExtraction(entries: entries, compressedSize: compressedSize)
         guard let inspected = inspectZipEntries(entries), inspected.name == candidate.name,

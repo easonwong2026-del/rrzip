@@ -309,7 +309,8 @@ extension ArchiveModel {
             // 重新拿到密钥，之前因锁定被作废的请求可以再解压了
             payloads.unlock(url)
         }
-        if detection?.format.id == "zip", detection?.split == nil, url.pathExtension.lowercased() == "zip",
+        if engine != .indexedZIP, detection?.format.id == "zip", detection?.split == nil,
+           url.pathExtension.lowercased() == "zip",
            let candidate = AppInstaller.inspectZipEntries(entries) {
             installation = ArchiveInstallFlow(source: url, content: .zip(candidate))
         }

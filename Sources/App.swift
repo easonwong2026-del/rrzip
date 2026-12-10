@@ -509,11 +509,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let failed = outcome.failures
             if failed.isEmpty {
                 FinderReveal.reveal(urls.map { $0.deletingLastPathComponent() })
-            } else {
+            }
+            if !failed.isEmpty || outcome.skipped > 0 {
                 guard FormalWriteLedger.shared.currentGate.acceptsWrites else { return }
                 let alert = NSAlert()
-                alert.messageText = "有 \(failed.count) 个包没能解压"
-                alert.informativeText = failed.map { "\($0.name)：\($0.reason)" }.joined(separator: "\n")
+                alert.messageText = failed.isEmpty ? "解压完成，跳过了同名项目" : "有 \(failed.count) 个包没能解压"
+                var details = failed.map { "\($0.name)：\($0.reason)" }
+                if outcome.skipped > 0 { details.append("跳过 \(outcome.skipped) 项，已保留目标中的同名项目。") }
+                alert.informativeText = details.joined(separator: "\n")
                 if failed.contains(where: \.needsPassword) {
                     alert.informativeText += "\n\n请用 rrzip 打开加密包并输入密码后解压。"
                 }

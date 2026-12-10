@@ -13,6 +13,7 @@ private func callCLI(_ arguments: [String]) -> (code: Int32?, out: String, error
 
 func runCLITests() {
     testIndexedZIPCLI()
+    testZipPublishTypeConflict()
     print("命令行 · 参数、真实归档与安全预检")
     let fm = FileManager.default
     let root = fixtures.appendingPathComponent("cli", isDirectory: true)
@@ -201,5 +202,48 @@ private func testIndexedZIPCLI() {
         expect(thumb.code == 0 && NSImage(contentsOf: thumbnail) != nil, "CLI 缩略图按 GBK 路径提取并渲染", thumb.error)
     } catch {
         expect(false, "CLI ZIP 兼容验收", "\(error)")
+    }
+}
+
+private func testZipPublishTypeConflict() {
+    let fm = FileManager.default
+    let existing = Data("existing".utf8)
+    for (kind, folder) in [("utf8", "标准目录"), ("gbk", "虚构账册")] {
+        for (depth, prefix) in [("top", ""), ("nested", "parent/")] {
+            let label = "\(kind)-\(depth)"
+            let archive = fixtures.appendingPathComponent("indexed-publish-\(label).zip")
+            let target = fixtures.appendingPathComponent("publish-\(label)")
+            let conflict = target.appendingPathComponent(prefix + folder)
+            let sibling = target.appendingPathComponent("sibling.txt")
+            do {
+                try fm.createDirectory(at: conflict.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try existing.write(to: conflict)
+                let overwrite = callCLI(["--extract", archive.path, "-o", target.path, "--overwrite"])
+                expect(overwrite.code == 1 && overwrite.error.contains(prefix + folder)
+                       && overwrite.out.isEmpty, "\(label) CLI 覆盖明确报告类型冲突", overwrite.error)
+                expect(try Data(contentsOf: conflict) == existing && !fm.fileExists(atPath: sibling.path),
+                       "\(label) 预检在发布任何文件前拦截，保留已有文件")
+
+                do {
+                    try ArchiveService.extract(archive, entries: [], to: target, password: nil)
+                    expect(false, "\(label) 归档服务应当报告类型冲突")
+                } catch ArchiveError.extractionTypeConflict(let path) {
+                    expect(path == prefix + folder && !fm.fileExists(atPath: sibling.path),
+                           "\(label) 归档服务覆盖也在发布前明确失败")
+                }
+
+                let skip = callCLI(["--extract", archive.path, "-o", target.path])
+                expect(skip.code == 0 && skip.out.contains("跳过 1 项"), "\(label) CLI 跳过报告被挡的提取项", skip.error)
+                expect(try Data(contentsOf: conflict) == existing && Data(contentsOf: sibling) == Data("sibling\n".utf8),
+                       "\(label) 跳过保留同名文件并照常发布其他文件")
+
+                try fm.removeItem(at: sibling)
+                let skipped = try ArchiveService.extract(archive, entries: [], to: target, password: nil, onConflict: .skip)
+                expect(skipped == 1 && fm.fileExists(atPath: sibling.path),
+                       "\(label) 归档服务返回被挡的提取项数")
+            } catch {
+                expect(false, "\(label) ZIP 发布类型冲突", error.localizedDescription)
+            }
+        }
     }
 }

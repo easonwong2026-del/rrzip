@@ -114,6 +114,7 @@ func runInProcessArchiveTests() {
     testPreviewProviderCompletion()
     testPreviewProviderEntryKinds()
     testIndexedZIP()
+    testIndexedZIPSummaryLimit()
     MainActor.assumeIsolated { testIndexedZIPModelAndJobs() }
 }
 
@@ -467,5 +468,30 @@ private func testIndexedZIPModelAndJobs() {
                && !fm.fileExists(atPath: staleOutput.path), "旧窗口条目不从同路径换版的 ZIP 提取")
     } catch {
         expect(false, "窗口、批量和访达 ZIP 兼容入口", "\(error)")
+    }
+}
+
+private func testIndexedZIPSummaryLimit() {
+    do {
+        let archive = fixtures.appendingPathComponent("indexed-summary.zip")
+        let listing = try ArchiveService.list(archive, password: nil)
+        let summary = try InProcessArchive.listSummary(archive)
+        expect(summary.totalCount == 302 && summary.totalBytes == 302 && summary.entries.count == 300,
+               "兼容 ZIP 摘要最多 300 行，统计保留未展示的条目")
+        expect(summary.entries == Array(listing.prefix(300))
+               && summary.entries.first?.path == "虚构账册/条目000.txt",
+               "摘要和全量列表共用反排中央目录的名称与顺序")
+        let zero = try InProcessArchive.listSummary(archive, limit: 0)
+        expect(zero.entries.isEmpty && zero.totalCount == 302 && zero.totalBytes == 302,
+               "兼容 ZIP 零行摘要也保留总数和大小")
+        let duplicate = fixtures.appendingPathComponent("indexed-summary-duplicate.zip")
+        do {
+            _ = try InProcessArchive.listSummary(duplicate)
+            expect(false, "兼容 ZIP 摘要应检查展示上限之后的重复条目")
+        } catch {
+            expect(error.localizedDescription.contains("路径冲突"), "兼容 ZIP 摘要校验展示上限之后的重复条目")
+        }
+    } catch {
+        expect(false, "兼容 ZIP 限额摘要", error.localizedDescription)
     }
 }

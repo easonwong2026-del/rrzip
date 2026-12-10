@@ -93,10 +93,9 @@ enum InProcessArchive {
         limit: Int = 300,
         isCancelled: (() -> Bool)? = nil
     ) throws -> Summary {
-        if let summary = try IndexedZIP.withPlan(url, isCancelled: { isCancelled?() == true }, { plan in
-            Summary(entries: plan.members.prefix(max(0, limit)).map(\.entry),
-                    totalCount: plan.members.count, totalBytes: plan.members.reduce(0) { $0 + Int64($1.size) })
-        }) { return summary }
+        if let summary = try IndexedZIP.summary(url, limit: limit, isCancelled: { isCancelled?() == true }) {
+            return summary
+        }
         let reader = Reader()
         return try reader.listSummary(url, passphrase: passphrase, limit: limit, isCancelled: isCancelled)
     }

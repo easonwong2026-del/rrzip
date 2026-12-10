@@ -121,6 +121,7 @@ enum ArchiveService {
     /// `onConflict` 决定目标已存在同名文件时怎么办：
     /// 主程序默认覆盖（用户主动解压，行为不变），访达右键传 `.skip`——
     /// 右键动作没有进度与确认，静默覆盖等于让用户丢文件。
+    @discardableResult
     static func extract(_ url: URL, entries: [String], to destination: URL,
                         password: String?,
                         onConflict: ArchiveConflictPolicy = .overwrite,
@@ -129,12 +130,12 @@ enum ArchiveService {
                         onProgress: (@Sendable (Double) -> Void)? = nil,
                         validateSelection: Bool = false,
                         allowEngineFallback: Bool = true,
-                        validateZIPSource: ((IndexedZIP.Plan) -> Bool)? = nil) throws {
+                        validateZIPSource: ((IndexedZIP.Plan) -> Bool)? = nil) throws -> Int {
         for entry in entries {
             try ArchivePathGuard.validateRelative(entry)
         }
         try TaskRegistry.checkCancellation(jobID)
-        if let _: Void = try IndexedZIP.withPlan(url, isCancelled: {
+        if let skipped = try IndexedZIP.withPlan(url, isCancelled: {
             jobID.map { TaskRegistry.wasCancelled($0) } ?? false
         }, { plan in
             guard preferredEngine == nil || preferredEngine == .indexedZIP else {
@@ -143,9 +144,9 @@ enum ArchiveService {
             guard validateZIPSource?(plan) != false else {
                 throw ArchiveError.tool("ZIP 归档已更换，请重新打开归档")
             }
-            try IndexedZIP.extract(plan, from: url, selecting: entries, to: destination,
-                                   onConflict: onConflict, jobID: jobID, onProgress: onProgress)
-        }) { return }
+            return try IndexedZIP.extract(plan, from: url, selecting: entries, to: destination,
+                                          onConflict: onConflict, jobID: jobID, onProgress: onProgress)
+        }) { return skipped }
         guard preferredEngine != .indexedZIP else {
             throw ArchiveError.tool("ZIP 条目计划已失效，请重新打开归档")
         }
@@ -165,7 +166,7 @@ enum ArchiveService {
         var lastError: Error?
         let order = engine.map { allowEngineFallback ? [$0, $0 == .libarchive ? .sevenZip : .libarchive] : [$0] }
             ?? engineOrder(for: url)
-        let stageAttempts = order.count > 1 && SevenZip.isAvailable
+        let stageAttempts = (allowEngineFallback || onConflict == .skip)
             && (FormatDetector.detect(url)?.format.id == "zip" || FormatDetector.detectByMagic(url)?.format.id == "zip")
         for candidate in order where candidate.isAvailable {
             try TaskRegistry.checkCancellation(jobID)
@@ -192,7 +193,7 @@ enum ArchiveService {
                     // 捕获区间只包含引擎失败；发布开始后不允许另一个引擎再写。
                     var engineFailed = false
                     do {
-                        try ExtractionStage.extract(into: destination, jobID: jobID, onConflict: onConflict) { stage in
+                        return try ExtractionStage.extract(into: destination, jobID: jobID, onConflict: onConflict) { stage in
                             do { try run(at: stage, skip: false) }
                             catch { engineFailed = true; throw error }
                         }
@@ -203,7 +204,7 @@ enum ArchiveService {
                 } else {
                     try run(at: destination, skip: onConflict == .skip)
                 }
-                return
+                return 0
             } catch let error as StagePublishError {
                 throw error.underlying
             } catch ArchiveError.cancelled {
