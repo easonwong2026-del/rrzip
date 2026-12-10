@@ -111,10 +111,16 @@ final class ArchiveModel {
 
     var trail: [Frame] = [] {
         didSet {
-            if oldValue.last?.id != current?.id { oldValue.last?.installation?.cancelEntriesLoad() }
+            if oldValue.last?.id != current?.id {
+                oldValue.last?.installation?.cancelEntriesLoad()
+                switchTask?.cancel()
+                switchTask = nil
+                switchRequest = nil
+            }
             let retained = Set(trail.compactMap { $0.installation.map(ObjectIdentifier.init) })
             for flow in oldValue.compactMap(\.installation) where !retained.contains(ObjectIdentifier(flow)) {
-                flow.retire()
+                let lease = flow.volume?.lease
+                flow.retire(releaseLease: !trail.contains { lease != nil && $0.installation?.volume?.lease === lease })
             }
         }
     }
@@ -250,6 +256,17 @@ final class ArchiveModel {
 
     var current: Frame? { trail.last }
 
+    var listedApplication: ListedApplication?
+    @ObservationIgnored var switchTask: Task<Void, Never>?
+    var switchRequest: UUID?
+    var switchingFrame: UUID?
+    func resetVolumeSelection() {
+        selection = []
+        selectionAnchor = nil
+        focusedID = nil
+        searchText = ""
+        previewToken &+= 1
+    }
     var activeInstallation: ArchiveInstallFlow?
 
     /// 当前层是不是嵌套包里的临时副本
@@ -392,6 +409,7 @@ final class ArchiveModel {
 
     /// 双击：目录进入下一层，嵌套包展开，普通文件交给默认程序打开
     func activate(_ entry: ArchiveEntry) {
+        guard !isSwitchingVolume else { return }
         if entry.isDirectory {
             pushFolder(entry)
         } else if entry.isArchive {
@@ -412,15 +430,16 @@ final class ArchiveModel {
 
     /// 侧栏跳转：从根重建目录栈
     func jump(to path: String) {
-        guard let root = trail.first else { return }
-        var stack = [root]
+        guard let current, let rootIndex = trail.lastIndex(where: { $0.archive == current.archive && $0.prefix.isEmpty }) else { return }
+        let root = trail[rootIndex]
+        var stack = Array(trail[...rootIndex])
         var accumulated = ""
         for part in path.split(separator: "/").map(String.init) {
             accumulated += part + "/"
             // 归档大小与修改时间要一起带下去：缩略图缓存键靠它们区分同名包，
             // 子目录帧丢了这两个值，换包后缩略图就会串图
             stack.append(Frame(archive: root.archive, entries: root.entries,
-                               engine: root.engine, detection: root.detection,
+                               engine: root.engine, detection: root.detection, isNested: root.isNested,
                                archiveSize: root.archiveSize,
                                archiveModified: root.archiveModified,
                                expectedIdentity: root.expectedIdentity,

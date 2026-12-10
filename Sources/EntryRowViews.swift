@@ -96,7 +96,10 @@ struct EntryRow: View {
             // 右键已选中的条目保留整组选择；右键未选中的条目才切单选（跟访达一致）
             let group = model.selection.contains(entry.id) ? model.selection.count : 1
 
-            Button(entry.isDirectory ? "进入文件夹" : (entry.isArchive ? "进入压缩包" : "打开")) {
+            if group == 1, entry.isAppBundle, model.installation?.volume != nil {
+                ListedAppActions(model: model, entry: entry, contextMenu: true)
+            }
+            Button(entry.isAppBundle ? "显示包内容" : entry.isDirectory ? "进入文件夹" : (entry.isArchive ? "进入压缩包" : "打开")) {
                 model.prepareContextSelection(entry)
                 model.activate(entry)
             }

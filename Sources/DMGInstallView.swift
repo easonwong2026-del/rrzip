@@ -213,3 +213,52 @@ struct InstalledAppActions: View {
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
     }
 }
+
+/// SwiftUI 可跨卷复用同路径的行，识别结果必须同时匹配帧和条目。
+struct ListedAppActions: View {
+    let model: ArchiveModel
+    let entry: ArchiveEntry
+    var details = false
+    var contextMenu = false
+
+    private var recognition: ArchiveModel.ListedApplication? {
+        if let cached = model.listedApplication, cached.frameID == model.current?.id,
+           cached.entryID == entry.id { return cached }
+        guard contextMenu, let frame = model.current, let volume = frame.installation?.volume,
+              volume.isAvailable else { return nil }
+        return .init(frameID: frame.id, entry: entry, mounted: volume.mounted)
+    }
+
+    var body: some View {
+        let frame = model.current
+        Group {
+            if let frame, let item = recognition, item.frameID == frame.id, item.entryID == entry.id {
+                if let app = item.candidate, let relation = item.relation {
+                    if details {
+                        Text(app.displayName).font(TypeScale.title)
+                        if let version = app.shortVersion ?? app.bundleVersion { Text(version).font(TypeScale.label) }
+                        if let id = app.bundleIdentifier { Text(id).font(TypeScale.label) }
+                        if let comparison = relation.installDetail { Text(comparison).font(TypeScale.label) }
+                    }
+                    if details, let flow = model.activeInstallation,
+                       case .dmg(_, .singleApp(let installing)) = flow.content, installing.id == app.id {
+                        ProgressView().controlSize(.small)
+                        Text(flow.installProgressMessage ?? "正在安装…").font(TypeScale.label)
+                        Button("取消安装") { flow.cancelInstall() }.disabled(!flow.canCancelInstall)
+                    } else {
+                        Button(relation.installTitle) {
+                            if contextMenu { model.prepareContextSelection(entry) }
+                            model.installCurrentApp(trashSource: false, listedApp: app, frameID: item.frameID)
+                        }
+                        .disabled(model.activeInstallation != nil || model.isTerminating || model.isSwitchingVolume)
+                    }
+                    if details, let installed = frame.installation?.listedInstallResults[entry.id] {
+                        InstalledAppActions(applications: installed, prominent: false)
+                    }
+                } else if details {
+                    Text("无效的应用程序包").font(TypeScale.label)
+                }
+            }
+        }
+    }
+}

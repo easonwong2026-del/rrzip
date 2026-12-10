@@ -12,6 +12,7 @@ struct MediaKey: Hashable {
     let archive: URL
     let identity: PayloadCache.SourceIdentity?
     let fallbackFrame: UUID?
+    let volumeGeneration: UUID?
     let mountPoint: URL?
     let path: String
     let pixel: Int
@@ -95,7 +96,7 @@ final class ThumbnailStore {
         guard (entry.isPackage && mountPoint != nil) || supports(entry) else { return nil }
         return MediaKey(archive: frame.archive, identity: frame.expectedIdentity,
                         fallbackFrame: frame.expectedIdentity == nil ? frame.id : nil,
-                        mountPoint: mountPoint, path: entry.path, pixel: Int(maxPixel.rounded()),
+                        volumeGeneration: frame.installation?.volume?.generation, mountPoint: mountPoint, path: entry.path, pixel: Int(maxPixel.rounded()),
                         generation: model.payloads.generation(for: frame.archive), version: version)
     }
 

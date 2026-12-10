@@ -226,16 +226,23 @@ extension DMGSession {
     }
 }
 
-/// One read-only volume shared by all directory frames for this image.
+/// 同一文档的各卷共享读者计数，最后一个读者离场后方可卸载整盘。
 @MainActor
-final class DMGVolume {
+final class DMGDocumentLease {
+    var cardPreferences: [URL: Bool] = [:]
+    let labels: [URL: String]
     let mounted: MountedDMG
     private(set) var isAvailable = true
     private var readers = 0
     private var readersDrained: CheckedContinuation<Void, Never>?
     private var detachTask: Task<Void, Never>?
 
-    init(_ mounted: MountedDMG) { self.mounted = mounted }
+    init(_ mounted: MountedDMG) {
+        self.mounted = mounted
+        let points = mounted.partitionOrder
+        let names = points.map { (try? $0.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? $0.lastPathComponent }
+        labels = Dictionary(uniqueKeysWithValues: zip(points, ContainerOperations.volumeIDs(names)))
+    }
 
     func markExternalInstallerOpened() {
         guard isAvailable else { return }
@@ -256,19 +263,6 @@ final class DMGVolume {
         }
     }
 
-    func readInBackground<Value: Sendable>(
-        _ read: @escaping @Sendable (MountedDMG) async throws -> Value
-    ) async throws -> Value {
-        guard !Task.isCancelled, beginReading() else { throw ArchiveError.cancelled }
-        defer { endReading() }
-        let task = Task.detached(priority: Task.currentPriority) { [mounted] in try await read(mounted) }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
     @discardableResult
     func detachWhenIdle() -> Task<Void, Never> {
         if let detachTask { return detachTask }
@@ -282,6 +276,41 @@ final class DMGVolume {
         detachTask = task
         return task
     }
+}
+
+/// 帧及由它创建的异步操作始终持有同一个卷和代次。
+@MainActor
+final class DMGVolume {
+    let mounted: MountedDMG
+    let lease: DMGDocumentLease
+    let generation = UUID()
+    var id: String { lease.labels[mounted.mountPoint] ?? mounted.mountPoint.lastPathComponent }
+    var isAvailable: Bool { lease.isAvailable }
+
+    init(_ mounted: MountedDMG, lease: DMGDocumentLease? = nil) {
+        self.mounted = mounted
+        self.lease = lease ?? DMGDocumentLease(mounted)
+    }
+
+    func beginReading() -> Bool { lease.beginReading() }
+    func endReading() { lease.endReading() }
+    func markExternalInstallerOpened() { lease.markExternalInstallerOpened() }
+    @discardableResult
+    func detachWhenIdle() -> Task<Void, Never> { lease.detachWhenIdle() }
+
+    func readInBackground<Value: Sendable>(
+        _ read: @escaping @Sendable (MountedDMG) async throws -> Value
+    ) async throws -> Value {
+        guard !Task.isCancelled, beginReading() else { throw ArchiveError.cancelled }
+        defer { endReading() }
+        let task = Task.detached(priority: Task.currentPriority) { [mounted] in try await read(mounted) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
 }
 
 extension VersionRelation {
@@ -388,6 +417,7 @@ final class ArchiveInstallFlow {
     private var installJobID: UUID?
     private var isCancellingInstall = false
     private var isAwaitingInstallAuthorization = false
+    var listedInstallResults: [String: [URL]] = [:]
     var showsCard = false
     var bannerDismissed = false
     @ObservationIgnored private var exitConfirmation: CheckedContinuation<Bool, Never>?
@@ -504,12 +534,12 @@ final class ArchiveInstallFlow {
         if selected { selectedApps.insert(app.id) } else { selectedApps.remove(app.id) }
     }
 
-    func retire() {
+    func retire(releaseLease: Bool = true) {
         retired = true
         cancelEntriesLoad()
         cancelAppSizeCalculation()
         stopExitConfirmation()
-        volume?.detachWhenIdle()
+        if releaseLease { volume?.detachWhenIdle() }
     }
 
     func stopExitConfirmation() {
@@ -533,8 +563,10 @@ final class ArchiveInstallFlow {
     @discardableResult
     func install(password: String?, expectedIdentity: PayloadCache.SourceIdentity?,
                  options: InstallOptions, admission: AppInstaller.Admission, trashSource: Bool,
-                 hooks: Hooks) async -> String? {
-        guard !retired, phase == .ready else { return nil }
+                 hooks: Hooks, reservedRead: Bool = false, keepVolume: Bool = false) async -> String? {
+        var ownsRead = reservedRead
+        defer { if ownsRead { volume?.endReading() } }
+        guard (!retired || reservedRead), phase == .ready else { return nil }
         let inputs: [Input]
         switch content {
         case .dmg(_, .singleApp(let app)):
@@ -550,7 +582,10 @@ final class ArchiveInstallFlow {
         let jobID = UUID()
         do { try TaskRegistry.claim(jobID) } catch { return "已取消安装" }
         defer { TaskRegistry.release(jobID) }
-        guard volume?.beginReading() != false else { return nil }
+        if !reservedRead {
+            guard volume?.beginReading() != false else { return nil }
+            ownsRead = volume != nil
+        }
         cancelEntriesLoad()
         cancelAppSizeCalculation()
         var copyOptions = options
@@ -561,10 +596,10 @@ final class ArchiveInstallFlow {
         installJobID = nil
         let problem = TaskRegistry.wasCancelled(jobID) ? "已取消安装" : failure
         isCancellingInstall = false
-        volume?.endReading()
+        if ownsRead { volume?.endReading(); ownsRead = false }
         guard let problem else {
             // Do not let a reader or a second window lose its backing image when trashing the source.
-            if let volume { await volume.detachWhenIdle().value }
+            if !keepVolume, let volume { await volume.detachWhenIdle().value }
             let cleanup = trashSource ? await trashAfterInstall(expectedIdentity, using: hooks.trash) : (false, nil)
             phase = .finished(Result(applications: installed, sourceTrashed: cleanup.0, notice: cleanup.1))
             return cleanup.1

@@ -60,20 +60,22 @@ struct MountedDMG: Equatable, Hashable, Sendable {
     /// 映像可能带有多个可浏览卷；第一个是默认浏览目标。
     let mountPoints: [URL]
 
+    let partitionOrder: [URL]
     var mountPoint: URL { mountPoints[0] }
 
-    init(source: URL, deviceNode: String, mountPoints: [URL]) {
+    init(source: URL, deviceNode: String, mountPoints: [URL], partitionOrder: [URL]? = nil) {
         precondition(!mountPoints.isEmpty, "挂载卷列表不能为空")
         self.source = source
         self.deviceNode = deviceNode
         self.mountPoints = mountPoints
+        self.partitionOrder = partitionOrder ?? mountPoints
     }
 
     /// 把指定卷提到首位。设备与来源不变，注册表仍按同一个挂载对象登记与卸载。
     func mounting(_ point: URL) -> MountedDMG {
         guard mountPoints.first != point, mountPoints.contains(point) else { return self }
         return MountedDMG(source: source, deviceNode: deviceNode,
-                          mountPoints: [point] + mountPoints.filter { $0 != point })
+                          mountPoints: [point] + mountPoints.filter { $0 != point }, partitionOrder: partitionOrder)
     }
 
     // 同一设备的所有卷属于同一次挂载：卷顺序变化不应让注册表找不到登记。
@@ -611,12 +613,19 @@ enum DMGSession {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        var packageDepth: Int?
         var entries: [ArchiveEntry] = []
         for case let file as URL in files {
             try checkReadCancellation(jobID)
             let name = file.lastPathComponent
             let values = try file.resourceValues(forKeys: keys)
-            if name == ".DS_Store" || (files.level == 1 && volumeMetadata.contains(name)) {
+            if let depth = packageDepth, files.level <= depth { packageDepth = nil }
+            if packageDepth == nil, values.isDirectory == true,
+               AppInstaller.isPackageDirectory(file) { packageDepth = files.level }
+            let layout = files.level == 1 && name == ".background" && values.isDirectory == true
+                && AppInstaller.inspectMountedDMG(at: root) != .plainFiles
+            if (packageDepth == nil && name == ".DS_Store" && values.isRegularFile == true)
+                || (files.level == 1 && (volumeMetadata.contains(name) || layout)) {
                 if values.isDirectory == true { files.skipDescendants() }
                 continue
             }

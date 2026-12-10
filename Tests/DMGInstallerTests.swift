@@ -521,7 +521,21 @@ private func testDMGMultiPartitionFallback() {
             let point = try fixture.directory("private-volume-\(index)")
             try fixture.run(diskutil, ["mount", "nobrowse", "-mountPoint", point.path, slice])
             try Data(name.utf8).write(to: point.appendingPathComponent("payload.txt"))
-            if index == 1 { _ = try fixture.app("Second.app", in: point) }
+            let layout = point.appendingPathComponent(".background", isDirectory: true)
+            try fixture.fm.createDirectory(at: layout, withIntermediateDirectories: false)
+            try Data(name.utf8).write(to: layout.appendingPathComponent("user.txt"))
+            try fixture.fm.createSymbolicLink(atPath: point.appendingPathComponent("Applications").path,
+                                              withDestinationPath: "/Applications")
+            try fixture.alias(at: point.appendingPathComponent("安装目标"), to: URL(fileURLWithPath: "/Applications"))
+            let repo = point.appendingPathComponent("repo", isDirectory: true)
+            try fixture.fm.createDirectory(at: repo, withIntermediateDirectories: false)
+            try Data(name.utf8).write(to: repo.appendingPathComponent(".env"))
+            if index == 1 {
+                _ = try fixture.app("Second.app", in: point)
+                let deep = point.appendingPathComponent("Utilities/Editors", isDirectory: true)
+                try fixture.fm.createDirectory(at: deep, withIntermediateDirectories: true)
+                _ = try fixture.app("RRZipFixture.app", in: deep)
+            }
         }
         try fixture.run(hdiutil, ["detach", node])
         needsDetach = false
@@ -577,6 +591,31 @@ private func testDMGMultiPartitionFallback() {
         let attached = try fixture.run(hdiutil, ["info", "-plist"])
         expect(!fixture.fm.fileExists(atPath: root.path) && attached.range(of: Data(image.lastPathComponent.utf8)) == nil,
                "多分区回退结束后两个卷、设备和私有目录均已清理")
+        let fixtureRoot = fixture.root
+        try MainActor.assumeIsolated {
+            try verifyVolumeSwitching(image: image, names: names, fixture: InstallerFixture(root: fixtureRoot))
+        }
+        let cli = try fixture.directory("cli")
+        let finder = try fixture.directory("finder")
+        let batchRoot = try fixture.directory("batch")
+        expect(CLI.run(["--extract", image.path, "-o", cli.path]) == 0, "CLI 全卷提取")
+        _ = try FinderJobRunner.extract(.init(archive: image, destination: finder, onConflict: .skip), password: nil)
+        MainActor.assumeIsolated {
+            let batch = BatchRunner(urls: [image], mode: .extract)
+            batch.destination = batchRoot
+            batch.start()
+            expect(waitUntil { !batch.running && batch.jobs.first?.state == .done }, "批量全卷提取")
+        }
+        for output in [cli, finder, batchRoot.appendingPathComponent("two-partitions")] {
+            expect(fixture.fm.fileExists(atPath: output.appendingPathComponent(names[0] + "/.background/user.txt").path)
+                   && !fixture.fm.fileExists(atPath: output.appendingPathComponent(names[1] + "/.background").path)
+                   && names.allSatisfy { name in
+                       fixture.fm.fileExists(atPath: output.appendingPathComponent(name + "/repo/.env").path)
+                       && !fixture.fm.fileExists(atPath: output.appendingPathComponent(name + "/安装目标").path)
+                       && (try? fixture.fm.destinationOfSymbolicLink(atPath: output.appendingPathComponent(name + "/Applications").path)) == nil
+                   },
+                   "全卷提取保留数据卷用户内容，跳过安装装饰和两卷快捷方式")
+        }
         let listed = try ContainerOperations.list(image, password: nil)
         expect(Set(listed.filter { $0.name == "payload.txt" }.map(\.path)) == Set(names.map { $0 + "/payload.txt" }),
                "按真实卷名区分两卷的同名文件", "\(listed.map(\.path))")
@@ -949,9 +988,10 @@ private func testDMGHiddenEntriesAndKinds() {
         expect(link?.helpText == "Applications → /Applications", "符号链接悬停提示显示目标")
         expect(link.map { $0.accessibilityDescription.contains("/Applications") } == true,
                "符号链接可访问性描述包含目标而不是大小")
-        expect(entries.contains { $0.path == ".background/background.png" }
+        expect(!entries.contains { $0.path == ".background/background.png" }
                && entries.contains { $0.path == ".bg/bg.png" }
-               && entries.allSatisfy { !$0.path.hasSuffix(".DS_Store") && $0.path != ".VolumeIcon.icns" },
+               && entries.contains { $0.path == "Muse.app/Contents/.DS_Store" }
+               && entries.allSatisfy { $0.path != ".DS_Store" && $0.path != ".VolumeIcon.icns" },
                "保留用户点文件并排除系统元数据", "\(entries.map(\.path))")
         expect(entries.contains { $0.path == "说明.txt" }, "普通文件仍可见")
     }
@@ -1118,8 +1158,8 @@ private func testDMGContentPlans() {
             expect(false, "真实多应用 DMG 分类")
         }
         let multipleEntries = try DMGSession.listEntries(in: multipleImage.mountPoint)
-        expect(multipleEntries.contains { $0.path == ".background/background.png" },
-               "真实镜像列表保留 .background 内容", "\(multipleEntries.map(\.path))")
+        expect(!multipleEntries.contains { $0.path == ".background/background.png" },
+               "安装卷过滤根 .background 装饰", "\(multipleEntries.map(\.path))")
 
         let plain = try fixture.directory("plain")
         try Data().write(to: plain.appendingPathComponent("Data.txt"))

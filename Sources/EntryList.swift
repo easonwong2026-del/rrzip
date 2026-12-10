@@ -398,6 +398,9 @@ extension ContentView {
 
             Spacer(minLength: 8)
 
+            if let entry = model.selectedEntry, model.selection.count == 1, entry.isAppBundle, model.installation?.volume != nil {
+                ListedAppActions(model: model, entry: entry).buttonStyle(.bordered).controlSize(.small)
+            }
             Button(compact ? "解压…" : "解压到文件夹…") { model.extractSelection() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

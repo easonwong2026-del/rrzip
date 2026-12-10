@@ -1308,6 +1308,77 @@ private func testDMGAppIconState(model: ArchiveModel) {
     expect(store.cached(forKey: obsolete) == nil, "过期结果不能填回缓存")
 }
 
+@MainActor
+func verifyVolumeSwitching(image: URL, names: [String], fixture: InstallerFixture) throws {
+    let model = ArchiveModel()
+    defer { model.closeWindow() }
+    let wrapper = fixture.root.appendingPathComponent("outer.tar")
+    try Tar.create(at: wrapper, from: [image], format: "tar")
+    guard openInstallArchive(wrapper, in: model), let outer = model.current,
+          let nested = model.visibleEntries.first(where: { $0.name == image.lastPathComponent }) else {
+        return expect(false, "外层归档包含真实双分区镜像")
+    }
+    model.enter(nested)
+    guard waitUntil(15, { model.showsDMGInstallCard }), let flow = model.installation,
+          let original = flow.volume, let data = original.mounted.mountPoints.last else {
+        return expect(false, "真实两卷镜像打开安装卡")
+    }
+    let appPoint = original.mounted.mountPoint
+    model.browseDiskImage()
+    expect(waitUntil { model.canBrowseArchive }, "安装卷可主动浏览")
+    let source = model.makePayloadSource()
+    model.searchText = "payload"
+    if let entry = model.displayEntries.first { model.select(entry) }
+    let gate = PausedDMGWork()
+    defer { gate.release() }
+    model.listDMGEntries = { point in
+        await gate.pause("迟到的卷列表")
+        return try DMGSession.listEntries(in: point)
+    }
+    model.switchVolume(to: data)
+    expect(waitUntil { gate.started.contains("迟到的卷列表") }, "后台读取已开始")
+    model.switchVolume(to: appPoint)
+    gate.release()
+    expect(waitUntil { gate.cancelled.contains("迟到的卷列表") }, "迟到的读取收到取消")
+    model.listDMGEntries = { try DMGSession.listEntries(in: $0) }
+    expect(model.installation === flow && !model.isSwitchingVolume, "快速切回当前卷撤销前一个请求")
+    model.switchVolume(to: data)
+    expect(waitUntil { model.installation?.volume?.mounted.mountPoint == data }, "数据卷完成切换")
+    expect(model.trail.first?.id == outer.id && model.searchText.isEmpty && model.selection.isEmpty
+           && model.canBrowseArchive && model.installation?.canReturnToCard == false, "切卷保留外层栈并重置浏览状态")
+    if let source, let entry = source.frame.entries.first(where: { $0.path == "payload.txt" }) {
+        var bytes: Data?
+        model.payloadURL(for: entry, source: source) { url, _ in bytes = url.flatMap { try? Data(contentsOf: $0) } }
+        expect(bytes == Data(names[1].utf8), "切卷后旧拖拽来源仍读取安装卷")
+    } else { expect(false, "已绑定安装卷拖拽来源") }
+    let guiDestination = try fixture.directory("gui-current-volume")
+    if let frame = model.current {
+        model.extract(entries: [], from: frame, to: guiDestination)
+        expect(waitUntil { model.job == nil && model.queuedCount == 0 }
+               && fixture.fm.fileExists(atPath: guiDestination.appendingPathComponent(".background/user.txt").path),
+               "GUI 全部解压保留当前数据卷的用户布局目录")
+    }
+    model.switchVolume(to: appPoint)
+    expect(waitUntil { model.installation?.volume?.mounted.mountPoint == appPoint && model.canBrowseArchive },
+           "切回安装卷恢复用户选择的列表")
+    model.jump(to: "Utilities/Editors")
+    guard let entry = model.visibleEntries.first(where: { $0.isAppBundle }), let frame = model.current,
+          let candidate = ArchiveModel.listedCandidate(entry, mounted: original.mounted) else {
+        return expect(false, "真实两层目录中识别应用")
+    }
+    model.select(entry)
+    let destination = try fixture.directory("private-applications")
+    model.installCurrentApp(trashSource: true, options: fixture.option(destination), listedApp: candidate, frameID: frame.id)
+    expect(model.activeInstallation != nil, "列表安装在返回前完成准入")
+    model.switchVolume(to: data)
+    expect(!model.isSwitchingVolume, "安装期间拒绝切卷")
+    expect(waitUntil { model.activeInstallation == nil } && fixture.fm.fileExists(atPath: destination.appendingPathComponent(candidate.name).path)
+           && model.current?.id == frame.id && model.canBrowseArchive && fixture.fm.fileExists(atPath: frame.archive.path),
+           "列表安装完成且保持浏览与源映像")
+    model.closeWindow()
+    expect(waitUntil { !original.isAvailable && !fixture.fm.fileExists(atPath: appPoint.path) }, "关窗释放所有卷")
+}
+
 func runDMGInstallFlowTests() {
     print("DMG 安装卡、ZIP 横幅与窗口生命周期")
     testDMGSelectEntriesTrieEdgeCases()

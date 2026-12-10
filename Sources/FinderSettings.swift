@@ -19,10 +19,15 @@ import Foundation
 /// 再靠扩展 entitlements 里的 temporary-exception 获得该目录的读写权。
 enum SharedPaths {
     static var home: URL {
+        #if RRZIP_TEST
+        return URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]
+                   ?? NSTemporaryDirectory(), isDirectory: true)
+        #else
         if let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir {
             return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
         }
         return FileManager.default.homeDirectoryForCurrentUser
+        #endif
     }
 
     /// ~/Library/Application Support/rrzip

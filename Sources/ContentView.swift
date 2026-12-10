@@ -126,7 +126,9 @@ struct ContentView: View {
             topChrome
             archiveInstallAccessory
 
-            if let flow = model.installation, model.showsDMGInstallCard {
+            if model.isSwitchingVolume {
+                ProgressView("正在读取卷…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let flow = model.installation, model.showsDMGInstallCard {
                 DMGInstallView(model: model, flow: flow)
             } else if model.current == nil {
                 if let opening = model.openingArchive, let message = model.openingArchiveMessage, model.isLoading {
@@ -169,6 +171,9 @@ struct ContentView: View {
             Hairline()
             statusBar
         }
+        .task(id: "\(model.current?.id.uuidString ?? "")|\(model.selection.count == 1 ? model.selection.first ?? "" : "")") {
+            await model.recognizeSelectedApplication()
+        }
     }
 
     private func openingCard(_ archive: URL, message: String) -> some View {
@@ -189,7 +194,7 @@ struct ContentView: View {
         if let flow = model.installation {
             if case .zip(let candidate) = flow.content, !flow.bannerDismissed {
                 ZipInstallBanner(model: model, flow: flow, candidate: candidate)
-            } else if flow.canReturnToCard {
+            } else if flow.canReturnToCard, !model.isSwitchingVolume {
                 Button("返回安装卡片") { model.returnToInstallCard() }
                     .buttonStyle(.borderless)
                     .font(TypeScale.bodySmall)

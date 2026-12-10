@@ -157,7 +157,7 @@ enum AppInstaller {
     }
 
     /// `.app` 或系统认定的 package 目录不能当作单层包裹继续向下探测。
-    private static func isPackageDirectory(_ url: URL) -> Bool {
+    static func isPackageDirectory(_ url: URL) -> Bool {
         if url.pathExtension.lowercased() == "app" { return true }
         return (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true
     }
