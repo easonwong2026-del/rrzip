@@ -68,8 +68,24 @@ jobs:
           git switch --detach "$GITHUB_SHA"
           if [[ "$CHANGED" == true && "$NON_DOCS" == false ]]; then
             echo 'CI_DOCS_ONLY=true' >> "$GITHUB_ENV"
-            echo 'PR 只改文档，跳过 Swift 与 DMG 门禁。'
+            echo 'PR 只改文档，跳过 Swift 与 DMG 门禁，仅校验当前版本发布说明。'
           fi
+
+      - name: 校验当前版本发布说明（纯文档 PR）
+        if: env.CI_DOCS_ONLY == 'true'
+        run: |
+          if [[ ! -f build.sh || -L build.sh ]]; then
+            echo '::error::build.sh 缺失或不是普通文件'
+            exit 1
+          fi
+          lines=$(grep -c '^APP_VERSION=' build.sh || true)
+          version=$(sed -n 's/^APP_VERSION="\([0-9.]*\)"$/\1/p' build.sh)
+          if [[ "$lines" != 1 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::无法从 build.sh 读取唯一的有效 APP_VERSION'
+            exit 1
+          fi
+          ./scripts/release-notes.sh "v${version}" >/dev/null
+          echo "发布说明校验通过：v${version}"
 
       - name: 工具链信息
         if: env.CI_DOCS_ONLY != 'true'
@@ -118,6 +134,7 @@ jobs:
             exit 1
           fi
           if ! printf '%s  Assets/7zz\n' "$EXPECTED_SHA256" | shasum -a 256 -c -; then
+            rm -f Assets/7zz
             echo "::error::Assets/7zz 的 SHA256 校验失败（预期 ${EXPECTED_SHA256}）"
             exit 1
           fi
@@ -131,6 +148,7 @@ jobs:
         if: env.CI_DOCS_ONLY != 'true'
         run: |
           ./build.sh > /tmp/build.log 2>&1 || {
+            tail -60 /tmp/build.log
             echo "::error::build.sh 失败，以下为最后 25 行"
             tail -25 /tmp/build.log | while IFS= read -r line; do
               echo "::error::$line"
