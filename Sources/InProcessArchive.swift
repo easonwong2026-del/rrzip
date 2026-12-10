@@ -55,6 +55,14 @@ enum InProcessArchive {
         static func isEncrypted(_ e: OpaquePointer) -> Int32
         @_silgen_name("archive_read_data")
         static func readData(_ a: OpaquePointer, _ buffer: UnsafeMutableRawPointer, _ size: Int) -> Int
+        typealias ReadCallback = @convention(c) (
+            OpaquePointer?, UnsafeMutableRawPointer?, UnsafeMutablePointer<UnsafeRawPointer?>?
+        ) -> Int
+        @_silgen_name("archive_read_support_format_zip_streamable")
+        static func supportZIPStream(_ a: OpaquePointer) -> Int32
+        @_silgen_name("archive_read_open")
+        static func openStream(_ a: OpaquePointer, _ client: UnsafeMutableRawPointer,
+                               _ open: OpaquePointer?, _ read: ReadCallback, _ close: OpaquePointer?) -> Int32
     }
 
     // MARK: - 列目录
@@ -62,6 +70,12 @@ enum InProcessArchive {
     /// 与 `Tar.list` 同语义同结构：失败抛 `ArchiveError`，加密抛 `.needsPassword`。
     static func list(_ url: URL, passphrase: String? = nil,
                      isCancelled: (() -> Bool)? = nil) throws -> [ArchiveEntry] {
+        if let entries = try IndexedZIP.withPlan(url, isCancelled: { isCancelled?() == true },
+                                                 { $0.members.map(\.entry) }) { return entries }
+        return try listWithLibarchive(url, passphrase: passphrase, isCancelled: isCancelled)
+    }
+
+    static func listWithLibarchive(_ url: URL, passphrase: String?, isCancelled: (() -> Bool)?) throws -> [ArchiveEntry] {
         try Reader().listSummary(url, passphrase: passphrase, limit: nil, isCancelled: isCancelled).entries
     }
 
@@ -79,8 +93,110 @@ enum InProcessArchive {
         limit: Int = 300,
         isCancelled: (() -> Bool)? = nil
     ) throws -> Summary {
+        if let summary = try IndexedZIP.withPlan(url, isCancelled: { isCancelled?() == true }, { plan in
+            Summary(entries: plan.members.prefix(max(0, limit)).map(\.entry),
+                    totalCount: plan.members.count, totalBytes: plan.members.reduce(0) { $0 + Int64($1.size) })
+        }) { return summary }
         let reader = Reader()
         return try reader.listSummary(url, passphrase: passphrase, limit: limit, isCancelled: isCancelled)
+    }
+
+    /// Give libarchive a single ZIP member with a neutral header and no ZIP metadata
+    /// to interpret. Only the validated member's compressed data enters this stream.
+    private final class ZIPStream {
+        let source: FileHandle
+        let buffer: UnsafeMutableRawPointer
+        let capacity = 64 * 1024
+        let header: Data
+        var remaining: Int
+        var sentHeader = false
+        var sentEnd = false
+
+        init(_ member: IndexedZIP.Member, source: FileHandle) {
+            self.source = source
+            buffer = .allocate(byteCount: capacity, alignment: MemoryLayout<UInt64>.alignment)
+            remaining = Int(member.packed)
+            var header = Data()
+            func append<T: FixedWidthInteger>(_ value: T) {
+                var value = value.littleEndian
+                withUnsafeBytes(of: &value) { header.append(contentsOf: $0) }
+            }
+            append(UInt32(0x04034b50))
+            append(UInt16(20))
+            append(UInt16(0))
+            append(member.method)
+            append(UInt32(0))
+            append(member.crc)
+            append(member.packed)
+            append(member.size)
+            append(UInt16(1))
+            append(UInt16(0))
+            header.append(120)
+            self.header = header
+        }
+
+        deinit { buffer.deallocate() }
+
+        func next() throws -> Int {
+            let block: Data
+            if !sentHeader {
+                sentHeader = true
+                block = header
+            } else if remaining > 0 {
+                let count = min(remaining, capacity)
+                guard let data = try source.read(upToCount: count), data.count == count else {
+                    throw ArchiveError.tool("ZIP 条目数据不完整")
+                }
+                remaining -= count
+                block = data
+            } else if !sentEnd {
+                sentEnd = true
+                block = Data([0x50, 0x4b, 0x05, 0x06] + Array(repeating: 0, count: 18))
+            } else {
+                return 0
+            }
+            block.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: block.count)
+            return block.count
+        }
+    }
+
+    static func readZIPMember(_ member: IndexedZIP.Member, source: FileHandle, to file: FileHandle?,
+                              jobID: UUID?, progress: (Int64) -> Void) throws {
+        try source.seek(toOffset: member.offset)
+        let stream = ZIPStream(member, source: source)
+        try withExtendedLifetime(stream) {
+            guard let handle = C.readNew() else { throw ArchiveError.tool("无法初始化 libarchive") }
+            defer { _ = C.readFree(handle) }
+            func failure() -> ArchiveError {
+                let reason = C.errorString(handle).map { String(cString: $0) } ?? "无法读取 ZIP 条目"
+                return .tool("\(member.path)：\(reason)")
+            }
+            guard C.supportZIPStream(handle) == 0,
+                  C.openStream(handle, Unmanaged.passUnretained(stream).toOpaque(), nil, { _, client, buffer in
+                      guard let client, let buffer else { return -1 }
+                      let stream = Unmanaged<ZIPStream>.fromOpaque(client).takeUnretainedValue()
+                      buffer.pointee = UnsafeRawPointer(stream.buffer)
+                      return (try? stream.next()) ?? -1
+                  }, nil) == 0 else { throw failure() }
+            var entry: OpaquePointer?
+            guard C.nextHeader(handle, &entry) == 0 else { throw failure() }
+            var buffer = Data(count: 64 * 1024)
+            var total: Int64 = 0
+            while true {
+                try TaskRegistry.checkCancellation(jobID)
+                let count = buffer.withUnsafeMutableBytes { raw in
+                    C.readData(handle, raw.baseAddress!, raw.count)
+                }
+                guard count >= 0 else { throw failure() }
+                if count == 0 { break }
+                total += Int64(count)
+                guard total <= Int64(member.size) else { throw failure() }
+                try file?.write(contentsOf: buffer.prefix(count))
+                progress(total)
+            }
+            guard total == Int64(member.size), stream.remaining == 0,
+                  C.nextHeader(handle, &entry) == 1 else { throw failure() }
+        }
     }
 
     private struct Reader {

@@ -14,6 +14,8 @@ ARCHIVE_CORE=(
     Sources/TarEngine.swift
     Sources/SevenZipEngine.swift
     Sources/InProcessArchive.swift
+    Sources/ExtractionStage.swift
+    Sources/IndexedZIP.swift
     Sources/FormatCatalog.swift
     Sources/FormatDetector.swift
     Sources/FileKind.swift

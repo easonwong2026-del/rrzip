@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 rrzip contributors
+
+import CoreFoundation
+import Darwin
+import Foundation
+
+/// The central directory supplies identity and names. A verified local header supplies
+/// the exact byte range passed to the decompressor. Neither depends on engine iteration.
+enum IndexedZIP {
+    struct Member {
+        let offset: UInt64
+        let packed: UInt32
+        let size: UInt32
+        let crc: UInt32
+        let method: UInt16
+        let path: String
+        let isDirectory: Bool
+        let permissions: mode_t
+        let date: Date?
+
+        var entry: ArchiveEntry {
+            let chars = (0..<9).reversed().map { shift in
+                permissions & (1 << shift) == 0 ? "-" : ["x", "w", "r"][shift % 3]
+            }.joined()
+            let style = Date.ISO8601FormatStyle(timeZone: .current).year().month().day().dateSeparator(.dash)
+                .time(includingFractionalSeconds: false).timeSeparator(.colon).dateTimeSeparator(.space)
+            let text = date.map { String($0.formatted(style).prefix(16)) } ?? "—"
+            return ArchiveEntry(path: path, size: Int64(size), modified: text,
+                                mode: (isDirectory ? "d" : "-") + chars, modifiedDate: date)
+        }
+    }
+
+    struct Plan {
+        fileprivate let source: FileHandle
+        fileprivate let version: stat
+        let members: [Member]
+
+        func matches(device: UInt64, inode: UInt64, size: Int64, modified: Date, changed: Date) -> Bool {
+            let mtime = version.st_mtimespec
+            let ctime = version.st_ctimespec
+            return UInt64(bitPattern: Int64(version.st_dev)) == device && version.st_ino == inode
+                && version.st_size == size
+                && Date(timeIntervalSince1970: Double(mtime.tv_sec) + Double(mtime.tv_nsec) / 1e9) == modified
+                && Date(timeIntervalSince1970: Double(ctime.tv_sec) + Double(ctime.tv_nsec) / 1e9) == changed
+        }
+
+        func checkVersion(_ url: URL) throws {
+            var fdInfo = stat()
+            var pathInfo = stat()
+            guard fstat(source.fileDescriptor, &fdInfo) == 0, stat(url.path, &pathInfo) == 0,
+                  Self.sameVersion(version, fdInfo), Self.sameVersion(version, pathInfo) else {
+                throw ArchiveError.tool("解压期间归档已更换或修改")
+            }
+        }
+
+        private static func sameVersion(_ lhs: stat, _ rhs: stat) -> Bool {
+            lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino && lhs.st_size == rhs.st_size
+                && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec
+                && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+                && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec
+                && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct Central {
+        let record: Data
+        let raw: Data
+        let extra: Data
+        let local: UInt64
+        let flags: UInt16
+        let method: UInt16
+        let packed: UInt32
+        let size: UInt32
+        let crc: UInt32
+        let isDirectory: Bool
+        let permissions: mode_t
+    }
+
+    static func withPlan<T>(_ url: URL, isCancelled: () -> Bool = { false },
+                            _ use: (Plan) throws -> T) throws -> T? {
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        let source = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? source.close() }
+        var version = stat()
+        guard fstat(source.fileDescriptor, &version) == 0, version.st_mode & S_IFMT == S_IFREG,
+              version.st_size >= 22,
+              try read(source, at: 0, count: 4).zip32(0) == 0x04034b50 else { return nil }
+        guard let members = try parse(source, size: UInt64(version.st_size), isCancelled: isCancelled)
+        else { return nil }
+        let plan = Plan(source: source, version: version, members: members)
+        try plan.checkVersion(url)
+        return try use(plan)
+    }
+
+    private static func parse(_ source: FileHandle, size: UInt64, isCancelled: () -> Bool) throws -> [Member]? {
+        let tailSize = Int(min(size, 22 + 65_535))
+        let tail = try read(source, at: size - UInt64(tailSize), count: tailSize)
+        guard let end = (0...(tailSize - 22)).reversed().first(where: {
+            tail.zip32($0) == 0x06054b50 && $0 + 22 + Int(tail.zip16($0 + 20)) == tailSize
+        }) else { return nil }
+        let count = Int(tail.zip16(end + 10))
+        let length = Int(tail.zip32(end + 12))
+        let start = UInt64(tail.zip32(end + 16))
+        // ZIP64、分卷、自解压前缀和异常大的目录使用原有引擎。
+        guard tail.zip32(end + 4) == 0, Int(tail.zip16(end + 8)) == count, count < 65_535,
+              length <= 8 * 1024 * 1024, start + UInt64(length) == size - UInt64(tailSize - end)
+        else { return nil }
+        let directory = try read(source, at: start, count: length)
+        var central: [Central] = []
+        var cursor = 0
+        for _ in 0..<count {
+            if isCancelled() { throw ArchiveError.cancelled }
+            guard cursor + 46 <= length, directory.zip32(cursor) == 0x02014b50 else { return nil }
+            let header = directory.subdata(in: cursor..<(cursor + 46))
+            let nameStart = cursor + 46
+            let nameEnd = nameStart + Int(header.zip16(28))
+            let extraEnd = nameEnd + Int(header.zip16(30))
+            cursor = extraEnd + Int(header.zip16(32))
+            let flags = header.zip16(8)
+            let method = header.zip16(10)
+            let packed = header.zip32(20)
+            let size = header.zip32(24)
+            let offset = header.zip32(42)
+            let attributes = header.zip32(38)
+            let system = header[5]
+            let mode = mode_t(attributes >> 16)
+            let type = mode & S_IFMT
+            // 解压只处理 Store/Deflate、常规文件和目录，不解释 AppleDouble 或其他文件类型。
+            guard nameStart < nameEnd, cursor <= length, header.zip16(34) == 0,
+                  flags & ~0x080e == 0, method == 0 || method == 8,
+                  packed != .max, size != .max, offset != .max,
+                  method != 0 || packed == size, system == 0 || system == 3 || system == 19,
+                  type == 0 || type == S_IFREG || type == S_IFDIR else { return nil }
+            let raw = directory.subdata(in: nameStart..<nameEnd)
+            let extra = directory.subdata(in: nameEnd..<extraEnd)
+            guard !raw.starts(with: "__MACOSX/".utf8), try supportedExtra(extra) else { return nil }
+            let isDirectory = raw.last == 47 || type == S_IFDIR || attributes & 0x10 != 0
+            guard !isDirectory || size == 0 else { return nil }
+            let permissions = mode == 0 ? mode_t(isDirectory ? 0o755 : 0o644) : mode & 0o777
+            central.append(.init(record: header, raw: raw, extra: extra, local: UInt64(offset),
+                                 flags: flags, method: method, packed: packed, size: size,
+                                 crc: header.zip32(16), isDirectory: isDirectory, permissions: permissions))
+        }
+        guard cursor == length else { return nil }
+
+        // 物理偏移只用来界定数据范围，列表顺序与解压引擎迭代次序都不参与绑定。
+        central.sort { $0.local < $1.local }
+        guard central.first?.local == 0 else { return nil }
+        var localRecords: [(offset: UInt64, extra: Data)] = []
+        localRecords.reserveCapacity(central.count)
+        for (index, item) in central.enumerated() {
+            if isCancelled() { throw ArchiveError.cancelled }
+            let next = index + 1 < central.count ? central[index + 1].local : start
+            guard item.local + 30 <= next, next <= start else { throw invalidMetadata() }
+            let header = try read(source, at: item.local, count: 30)
+            let nameSize = Int(header.zip16(26))
+            let extraSize = Int(header.zip16(28))
+            let dataOffset = item.local + 30 + UInt64(nameSize + extraSize)
+            let dataEnd = dataOffset + UInt64(item.packed)
+            guard header.zip32(0) == 0x04034b50, header.zip16(6) == item.flags,
+                  header.zip16(8) == item.method, nameSize == item.raw.count,
+                  dataEnd <= next else { throw invalidMetadata() }
+            guard try read(source, at: item.local + 30, count: nameSize) == item.raw
+            else { throw invalidMetadata() }
+            let extra = try read(source, at: dataOffset - UInt64(extraSize), count: extraSize)
+            guard try supportedExtra(extra) else { return nil }
+            if item.flags & 8 == 0, dataEnd < next { return nil }
+            try validateSizes(item, header: header, source: source, dataEnd: dataEnd, next: next)
+            localRecords.append((dataOffset, extra))
+        }
+        var members: [Member] = []
+        members.reserveCapacity(central.count)
+        var needsCompatibility = false
+        for (item, local) in zip(central, localRecords) {
+            if isCancelled() { throw ArchiveError.cancelled }
+            let rawUTF8 = String(data: item.raw, encoding: .utf8)
+            let name = try resolveName(item, local: local.extra, utf8: rawUTF8)
+            if rawUTF8.map({ sameName($0, name) }) != true {
+                needsCompatibility = true
+            }
+            let path = item.isDirectory && name.utf8.last != 47 ? name + "/" : name
+            let date = dosDate(item.record.zip16(14), time: item.record.zip16(12))
+            members.append(.init(offset: local.offset, packed: item.packed, size: item.size,
+                                 crc: item.crc, method: item.method, path: path,
+                                 isDirectory: item.isDirectory, permissions: item.permissions, date: date))
+        }
+        // 无须兼容处理时保留既有引擎和普通 ZIP 的元数据行为。
+        guard needsCompatibility else { return nil }
+        try validatePaths(members, isCancelled: isCancelled)
+        return members
+    }
+
+    private static func validateSizes(_ item: Central, header: Data, source: FileHandle,
+                                      dataEnd: UInt64, next: UInt64) throws {
+        let expected = [item.crc, item.packed, item.size]
+        let local = [header.zip32(14), header.zip32(18), header.zip32(22)]
+        guard item.size != 0 || item.crc == 0 else { throw invalidMetadata() }
+        if item.flags & 8 == 0 {
+            guard dataEnd == next, local == expected else { throw invalidMetadata() }
+            return
+        }
+        let length = next - dataEnd
+        guard (length == 12 || length == 16),
+              zip(local, expected).allSatisfy({ $0 == 0 || $0 == $1 }) else { throw invalidMetadata() }
+        let descriptor = try read(source, at: dataEnd, count: Int(length))
+        let offset = length == 16 ? 4 : 0
+        guard (offset == 0 || descriptor.zip32(0) == 0x08074b50),
+              [descriptor.zip32(offset), descriptor.zip32(offset + 4), descriptor.zip32(offset + 8)] == expected
+        else { throw invalidMetadata() }
+    }
+
+    private static func supportedExtra(_ data: Data) throws -> Bool {
+        var fields = ExtraFields(data)
+        while let field = try fields.next() {
+            switch field.id {
+            case 0x7075, 0x6375, 0x5455, 0x7875, 0x7855, 0x000a: continue
+            default: return false
+            }
+        }
+        return true
+    }
+
+    private struct ExtraFields {
+        let data: Data
+        var cursor = 0
+        init(_ data: Data) { self.data = data }
+
+        mutating func next() throws -> (id: UInt16, content: Data)? {
+            guard cursor < data.count else { return nil }
+            guard cursor + 4 <= data.count else { throw invalidMetadata() }
+            let id = data.zip16(cursor)
+            let start = cursor + 4
+            cursor = start + Int(data.zip16(cursor + 2))
+            guard cursor <= data.count else { throw invalidMetadata() }
+            return (id, data.subdata(in: start..<cursor))
+        }
+    }
+
+    private static func resolveName(_ item: Central, local: Data, utf8: String?) throws -> String {
+        guard !item.raw.contains(0) else { throw invalidMetadata() }
+        var unicode: String?
+        let nameCRC = crc32(item.raw)
+        for extra in [item.extra, local] {
+            var fields = ExtraFields(extra)
+            while let field = try fields.next() {
+                let data = field.content
+                guard field.id == 0x7075, data.count > 5, data[0] == 1, data.zip32(1) == nameCRC,
+                      let name = String(data: data.dropFirst(5), encoding: .utf8) else { continue }
+                if let previous = unicode, !sameName(previous, name) { throw invalidMetadata() }
+                unicode = name
+            }
+        }
+        let declaresUTF8 = item.flags & 0x0800 != 0
+        if declaresUTF8, let utf8 {
+            guard unicode.map({ sameName($0, utf8) }) != false else { throw invalidMetadata() }
+            return utf8
+        }
+        if let name = unicode ?? utf8 { return name }
+        guard !declaresUTF8 else { throw invalidMetadata() }
+        let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GBK_95.rawValue)))
+        guard let decoded = String(data: item.raw, encoding: encoding),
+              decoded.data(using: encoding) == item.raw else {
+            throw ArchiveError.tool("ZIP 条目名没有可用的 Unicode 或 GBK 编码")
+        }
+        return decoded
+    }
+
+    private static func sameName(_ lhs: String, _ rhs: String) -> Bool { lhs.utf8.elementsEqual(rhs.utf8) }
+
+    private static func validatePaths(_ members: [Member], isCancelled: () -> Bool) throws {
+        var paths: [(key: String, path: String, directory: Bool)] = []
+        paths.reserveCapacity(members.count)
+        let locale = Locale(identifier: "en_US_POSIX")
+        for member in members {
+            if isCancelled() { throw ArchiveError.cancelled }
+            try ArchivePathGuard.validateRelative(member.path)
+            let bytes = member.path.utf8
+            let trailingSlash = bytes.last == 47
+            let clean = trailingSlash ? bytes.dropLast() : bytes[...]
+            guard clean.count < Int(MAXPATHLEN), !clean.contains(92),
+                  member.isDirectory || !trailingSlash,
+                  clean.split(separator: 47, omittingEmptySubsequences: false)
+                    .allSatisfy({ !$0.isEmpty && !$0.elementsEqual([46]) }) else {
+                throw ArchiveError.unsafePath(member.path)
+            }
+            let path = String(decoding: clean, as: UTF8.self)
+            let key = path.folding(options: .caseInsensitive, locale: locale).precomposedStringWithCanonicalMapping
+            paths.append((key + "/", path, member.isDirectory))
+        }
+        // 同一目录的成员在排序后连续。只比较相邻路径的同名父级，避免为所有隐式目录创建索引。
+        paths.sort { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+        for (previous, current) in zip(paths, paths.dropFirst()) {
+            if isCancelled() { throw ArchiveError.cancelled }
+            var shared = 0
+            for (lhs, rhs) in zip(previous.key.utf8, current.key.utf8) {
+                if lhs != rhs { break }
+                if lhs == 47 { shared += 1 }
+            }
+            let duplicate = previous.key == current.key
+            let fileIsParent = !previous.directory && current.key.utf8.starts(with: previous.key.utf8)
+            let parents = zip(previous.path.utf8.split(separator: 47), current.path.utf8.split(separator: 47))
+            guard !duplicate, !fileIsParent, parents.prefix(shared).allSatisfy({ $0.elementsEqual($1) }) else {
+                throw ArchiveError.tool("ZIP 条目路径冲突：\(current.path)")
+            }
+        }
+    }
+
+    private static func selectedMembers(_ paths: [String], in plan: Plan, jobID: UUID?) throws -> IndexSet {
+        if paths.isEmpty { return IndexSet(integersIn: plan.members.indices) }
+        var selected = IndexSet()
+        let requested = Set(paths)
+        var unmatched = requested
+        for (index, member) in plan.members.enumerated() {
+            try TaskRegistry.checkCancellation(jobID)
+            if requested.contains(member.path) {
+                unmatched.remove(member.path)
+                selected.insert(index)
+            }
+            let bytes = member.path.utf8
+            for slash in bytes.indices where bytes[slash] == 47 {
+                let parent = String(decoding: bytes[..<slash], as: UTF8.self)
+                let directory = parent + "/"
+                if requested.contains(parent) || requested.contains(directory) {
+                    unmatched.remove(parent)
+                    unmatched.remove(directory)
+                    selected.insert(index)
+                }
+            }
+        }
+        if let path = paths.first(where: { unmatched.contains($0) }) {
+            throw ArchiveError.tool("ZIP 中未找到「\(path)」")
+        }
+        return selected
+    }
+
+    static func extract(_ plan: Plan, from archive: URL, selecting paths: [String], to destination: URL,
+                        onConflict: ArchiveConflictPolicy, jobID: UUID?,
+                        onProgress: (@Sendable (Double) -> Void)?) throws {
+        let allBytes = plan.members.reduce(Int64(0)) { $0 + Int64($1.size) }
+        try ArchiveService.validateExpansion(total: Double(allBytes), compressedSize: plan.version.st_size)
+        let selected = try selectedMembers(paths, in: plan, jobID: jobID)
+        try ExtractionStage.extract(into: destination, jobID: jobID, onConflict: onConflict) { stage in
+            var directories: [(URL, Member)] = []
+            var written: Int64 = 0
+            var reportedPercent: Int64 = 0
+            let total = paths.isEmpty ? allBytes : selected.reduce(Int64(0)) { $0 + Int64(plan.members[$1].size) }
+            for index in selected {
+                try TaskRegistry.checkCancellation(jobID)
+                let member = plan.members[index]
+                let output = stage.appendingPathComponent(member.path)
+                try ArchivePathGuard.validateContained(output, within: stage)
+                if member.isDirectory {
+                    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                    // 目录通常没有数据，Deflate 空流也经过 CRC 校验。
+                    try InProcessArchive.readZIPMember(member, source: plan.source, to: nil,
+                                                       jobID: jobID, progress: { _ in })
+                    directories.append((output, member))
+                } else {
+                    try FileManager.default.createDirectory(at: output.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
+                    let fd = open(output.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                    guard fd >= 0 else { throw ArchiveError.unsafePath(member.path) }
+                    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                    try InProcessArchive.readZIPMember(member, source: plan.source, to: file,
+                                                       jobID: jobID) { bytes in
+                        guard let onProgress, total > 0 else { return }
+                        let percent = (written + bytes) * 100 / total
+                        if percent > reportedPercent, percent < 100 {
+                            reportedPercent = percent
+                            onProgress(Double(percent) / 100)
+                        }
+                    }
+                    try file.close()
+                    try applyMetadata(member, to: output)
+                }
+                written += Int64(member.size)
+            }
+            for (url, member) in directories.sorted(by: { $0.0.path.count > $1.0.path.count }) {
+                try applyMetadata(member, to: url)
+            }
+            try plan.checkVersion(archive)
+        }
+        onProgress?(1)
+    }
+
+    private static func applyMetadata(_ member: Member, to output: URL) throws {
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: member.permissions]
+        if let date = member.date { attributes[.modificationDate] = date }
+        try FileManager.default.setAttributes(attributes, ofItemAtPath: output.path)
+    }
+
+    private static func dosDate(_ date: UInt16, time: UInt16) -> Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar.date(from: DateComponents(year: Int(date >> 9) + 1980,
+                                                   month: Int(date >> 5 & 15), day: Int(date & 31),
+                                                   hour: Int(time >> 11), minute: Int(time >> 5 & 63),
+                                                   second: Int(time & 31) * 2))
+    }
+
+    private static let crcTable: [UInt32] = (0..<256).map { value in
+        (0..<8).reduce(UInt32(value)) { crc, _ in (crc >> 1) ^ (crc & 1 == 1 ? 0xedb88320 : 0) }
+    }
+
+    private static func crc32(_ bytes: Data) -> UInt32 {
+        ~bytes.reduce(UInt32.max) { crc, byte in
+            crcTable[Int((crc ^ UInt32(byte)) & 0xff)] ^ (crc >> 8)
+        }
+    }
+
+    private static func invalidMetadata() -> ArchiveError {
+        .tool("ZIP 中央目录、本地头或 Unicode 路径元数据不一致")
+    }
+
+    private static func read(_ source: FileHandle, at offset: UInt64, count: Int) throws -> Data {
+        if count == 0 { return Data() }
+        try source.seek(toOffset: offset)
+        guard let data = try source.read(upToCount: count), data.count == count else { throw invalidMetadata() }
+        return data
+    }
+}
+
+private extension Data {
+    func zip16(_ index: Int) -> UInt16 {
+        UInt16(self[index]) | UInt16(self[index + 1]) << 8
+    }
+
+    func zip32(_ index: Int) -> UInt32 {
+        UInt32(zip16(index)) | UInt32(zip16(index + 2)) << 16
+    }
+}

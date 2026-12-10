@@ -12,6 +12,7 @@ private func callCLI(_ arguments: [String]) -> (code: Int32?, out: String, error
 }
 
 func runCLITests() {
+    testIndexedZIPCLI()
     print("命令行 · 参数、真实归档与安全预检")
     let fm = FileManager.default
     let root = fixtures.appendingPathComponent("cli", isDirectory: true)
@@ -161,4 +162,44 @@ func runCLITests() {
                    "删除命令实际更新归档")
         }
     } catch { expect(false, "命令行集成测试", "\(error)") }
+}
+
+private func testIndexedZIPCLI() {
+    let fm = FileManager.default
+    let archive = fixtures.appendingPathComponent("indexed-mixed.bin")
+    let validZIP = fixtures.appendingPathComponent("indexed-legacy.zip")
+    let output = fixtures.appendingPathComponent("indexed-cli")
+    let path = "虚构账册/星河明细.csv"
+    let picked = output.appendingPathComponent(path)
+    do {
+        let expected = try Data(contentsOf: fixtures.appendingPathComponent("indexed-expected.csv"))
+        let listed = callCLI(["--list", archive.path])
+        expect(listed.code == 0 && listed.out.contains(path) && listed.out.contains("中央名称.txt"),
+               "CLI 列表使用 GBK 与仅中央目录 Unicode Path", listed.error)
+        let single = callCLI(["--extract", archive.path, "-o", output.path, path])
+        expect(single.code == 0 && (try? Data(contentsOf: picked)) == expected, "CLI 选中提取检查实际文件", single.error)
+        try Data("existing".utf8).write(to: picked)
+        let all = callCLI(["--extract", archive.path, "-o", output.path])
+        expect(all.code == 0 && all.out.contains("跳过 1 项") && (try? Data(contentsOf: picked)) == Data("existing".utf8)
+               && (try? Data(contentsOf: output.appendingPathComponent("中央名称.txt"))) == Data("central\n".utf8),
+               "CLI 整包跳过冲突并交付其他条目", all.error)
+        let replace = callCLI(["--extract", archive.path, "-o", output.path, "--overwrite", path])
+        expect(replace.code == 0 && (try? Data(contentsOf: picked)) == expected, "CLI 兼容路径覆盖同名文件", replace.error)
+        let missing = callCLI(["--extract", archive.path, "-o", output.path, "fallback.txt"])
+        expect(missing.code == 1 && !fm.fileExists(atPath: output.appendingPathComponent("fallback.txt").path),
+               "CLI 拒绝旧别名且不报告成功", missing.error)
+        let original = try Data(contentsOf: validZIP)
+        let removal = callCLI(["--remove", validZIP.path, path])
+        expect(removal.code == 1 && (try? Data(contentsOf: validZIP)) == original,
+               "CLI 拒绝经由 7zz 删除兼容名称", removal.error)
+        let addition = callCLI(["--add", validZIP.path, picked.path])
+        expect(addition.code == 1 && (try? Data(contentsOf: validZIP)) == original,
+               "CLI 拒绝经由 7zz 修改兼容名称目录", addition.error)
+        let imageZIP = fixtures.appendingPathComponent("indexed-thumb.zip")
+        let thumbnail = output.appendingPathComponent("thumb.png")
+        let thumb = callCLI(["--thumb", imageZIP.path, "虚构图片.png", thumbnail.path])
+        expect(thumb.code == 0 && NSImage(contentsOf: thumbnail) != nil, "CLI 缩略图按 GBK 路径提取并渲染", thumb.error)
+    } catch {
+        expect(false, "CLI ZIP 兼容验收", "\(error)")
+    }
 }

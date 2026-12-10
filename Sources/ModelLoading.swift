@@ -511,12 +511,9 @@ extension ArchiveModel {
                                                             withIntermediateDirectories: true)
                     try FileManager.default.copyItem(at: source, to: inside)
                 } else {
-                    switch engine {
-                    case .libarchive:
-                        try Tar.extract(archive, entries: [path], to: dir, passphrase: passphrase)
-                    case .sevenZip:
-                        try SevenZip.extract(archive, entries: [path], to: dir, password: passphrase)
-                    }
+                    try ArchiveService.extract(archive, entries: [path], to: dir, password: passphrase,
+                                               preferredEngine: engine, allowEngineFallback: false,
+                                               validateZIPSource: { frame.expectedIdentity?.matches($0) == true })
                 }
                 guard FileManager.default.fileExists(atPath: inside.path) else {
                     throw ArchiveError.tool("未能展开 \(path)")

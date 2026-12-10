@@ -234,6 +234,7 @@ enum ArchiveError: LocalizedError {
 
 /// 解析该归档所用的引擎
 enum ArchiveEngine {
+    case indexedZIP
     case libarchive
     case sevenZip
 
@@ -241,7 +242,7 @@ enum ArchiveEngine {
     /// 试它只会把真正的错误盖成 engineUnavailable
     var isAvailable: Bool {
         switch self {
-        case .libarchive: return true
+        case .indexedZIP, .libarchive: return true
         case .sevenZip: return SevenZip.isAvailable
         }
     }
