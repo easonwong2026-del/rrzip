@@ -103,6 +103,15 @@ extension ContentView {
                 }
             }
 
+            if let volume = model.installation?.volume, volume.mounted.mountPoints.count > 1 {
+                Menu(volume.id) {
+                    ForEach(volume.mounted.partitionOrder, id: \.self) { point in
+                        Button(volume.lease.labels[point] ?? point.lastPathComponent) { model.switchVolume(to: point) }
+                    }
+                }
+                .disabled(model.activeInstallation != nil || !volume.isAvailable)
+                .help("切换磁盘映像卷")
+            }
             Spacer(minLength: 8)
 
             if let current = model.current {
@@ -167,6 +176,11 @@ extension ContentView {
 
             Spacer(minLength: 8)
 
+            if let flow = model.activeInstallation, flow !== model.installation {
+                ProgressView().controlSize(.small)
+                if let message = flow.installProgressMessage { Text(message).font(TypeScale.label) }
+                Button("取消安装") { flow.cancelInstall() }.disabled(!flow.canCancelInstall)
+            }
             // 结果数在面包屑、已选数在选中操作条，各自只出现一次；
             // 状态栏只留「这个包有多大」这类没有别处可看的信息
             if !model.archiveSizeText.isEmpty {

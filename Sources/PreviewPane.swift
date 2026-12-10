@@ -14,6 +14,7 @@ private struct LoadedPDF: @unchecked Sendable {
 struct PreviewPane: View {
     var model: ArchiveModel
 
+    @State private var shownVolume: DMGVolume?
     @State private var payload: URL?
     @State private var image: NSImage?
     @State private var text: String?
@@ -27,7 +28,7 @@ struct PreviewPane: View {
 
     /// 选中项 + 刷新令牌，重复点同一行也会重新加载
     private var previewKey: String {
-        "\(selectedEntry?.id ?? "none")|\(model.previewToken)"
+        "\(model.current?.id.uuidString ?? "")|\(selectedEntry?.id ?? "none")|\(model.previewToken)"
     }
 
     /// 用模型里的顺序选中项，别直接取 Set.first（多选时顺序是随机的）
@@ -116,9 +117,14 @@ struct PreviewPane: View {
                 Text(entry.kindDisplayName)
                     .font(TypeScale.bodySmall.weight(.medium))
                     .foregroundStyle(.secondary)
-                Text("双击进入")
-                    .font(TypeScale.caption)
-                    .foregroundStyle(.tertiary)
+                if entry.isAppBundle, model.installation?.volume != nil, model.selection.count == 1 {
+                    ListedAppActions(model: model, entry: entry, details: true).buttonStyle(.bordered)
+                    Button("显示包内容") { model.activate(entry) }.buttonStyle(.borderless)
+                } else {
+                    Text("双击进入")
+                        .font(TypeScale.caption)
+                        .foregroundStyle(.tertiary)
+                }
             }
         } else if !entry.isRegularFile {
             let kind = FileKind(entry)
@@ -328,10 +334,12 @@ struct PreviewPane: View {
         // 内嵌预览会一直读这个临时文件：音视频由 AVPlayer 边播边读，
         // 而解压 worker 早就结束了——不 hold 的话，清缓存会把正在播的文件删掉。
         // 换条目、取消选中、收起面板都走这里，占用跟着释放。
-        if let payload { ScratchUsage.shared.release(payload) }
-        payload = nil; image = nil; text = nil; pdf = nil
         player?.pause()
         player = nil
+        if let shownVolume { shownVolume.endReading() }
+        else if let payload { ScratchUsage.shared.release(payload) }
+        shownVolume = nil
+        payload = nil; image = nil; text = nil; pdf = nil
         note = nil
     }
 
@@ -342,7 +350,7 @@ struct PreviewPane: View {
             loading = false
             return
         }
-        let token = entry.id
+        let token = previewKey
         reset()
 
         // 先按声明大小判断，超过内联上限的条目交给系统快速查看。
@@ -353,10 +361,13 @@ struct PreviewPane: View {
         }
 
         loading = true
+        let volume = model.installation?.volume
+        guard volume?.beginReading() != false else { loading = false; return }
+        defer { volume?.endReading() }
         let url = await model.payloadURL(for: entry)
 
         // 选中项已经换了就丢弃这次结果，避免显示上一个文件
-        guard !Task.isCancelled, selectedEntry?.id == token else { return }
+        guard !Task.isCancelled, previewKey == token else { return }
 
         if let url {
             let onDisk = diskSize(url)
@@ -372,7 +383,10 @@ struct PreviewPane: View {
         guard let url else { return }
         // 登记占用再挂到界面上：此时解压 worker 已结束，
         // 只剩「界面还在用」这一条线索能挡住清缓存
-        ScratchUsage.shared.hold(url)
+        if let volume {
+            guard volume.beginReading() else { return }
+            shownVolume = volume
+        } else { ScratchUsage.shared.hold(url) }
         payload = url
 
         let ext = entry.ext
@@ -388,7 +402,7 @@ struct PreviewPane: View {
                 return ThumbnailStore.downsample(url: url, maxPixel: InlinePreviewLimits.imageMaxPixel,
                                                  maxSourcePixels: InlinePreviewLimits.imageMaxSourcePixels)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, previewKey == token else { return }
             image = decoded.map { NSImage(cgImage: $0, size: .zero) }
             if decoded == nil { note = "无法在面板中预览，按空格快速查看" }
             return
@@ -401,7 +415,7 @@ struct PreviewPane: View {
                 defer { ScratchUsage.shared.endWork(on: url.path) }
                 return LoadedPDF(document: PDFDocument(url: url))
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, previewKey == token else { return }
             pdf = document.document
         case "txt", "md", "json", "swift", "js", "ts", "py", "sh", "html", "css", "xml", "yml", "yaml", "log", "csv":
             let loadedText = await Task.detached(priority: .userInitiated) { () -> String? in
@@ -410,7 +424,7 @@ struct PreviewPane: View {
                 guard let data = try? handle.read(upToCount: 120_000) else { return nil }
                 return String(decoding: data, as: UTF8.self)
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, previewKey == token else { return }
             text = loadedText
         default:
             note = "这种格式没有内联预览"

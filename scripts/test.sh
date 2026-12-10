@@ -79,7 +79,7 @@ fi
 
 echo "==> 编译测试"
 mkdir -p build
-xcrun swiftc "$optimization" -swift-version 5 -strict-concurrency=complete -warnings-as-errors \
+xcrun swiftc -D RRZIP_TEST "$optimization" -swift-version 5 -strict-concurrency=complete -warnings-as-errors \
     -target arm64-apple-macos14.0 \
     -framework UserNotifications -framework QuickLookUI -larchive \
     -o build/rrzip-tests \
@@ -89,4 +89,5 @@ xcrun swiftc "$optimization" -swift-version 5 -strict-concurrency=complete -warn
 if [ -x "$ROOT/Assets/7zz" ]; then cp "$ROOT/Assets/7zz" build/7zz; fi
 
 echo "==> 运行"
-./build/rrzip-tests "$FIX" "${test_args[@]}"
+mkdir -p "$FIX/home/Library/Caches" "$FIX/tmp"
+CFFIXED_USER_HOME="$FIX/home" TMPDIR="$FIX/tmp/" ./build/rrzip-tests "$FIX" "${test_args[@]}"
