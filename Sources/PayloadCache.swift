@@ -77,6 +77,10 @@ final class PayloadCache {
             Self.capture(url) == self
         }
 
+        func matches(_ plan: IndexedZIP.Plan) -> Bool {
+            plan.matches(device: device, inode: inode, size: size, modified: modified, changed: changed)
+        }
+
         func sameImageAfterMount(as current: Self) -> Bool {
             // hdiutil caches the checksum in a source xattr, which advances ctime.
             // The mounted frame uses the full post-mount identity for all later checks.
@@ -540,14 +544,10 @@ final class PayloadCache {
                 if let extractor {
                     try extractor(engine, source, entry.path, destination, password, jobID)
                 } else {
-                    switch engine {
-                    case .libarchive:
-                        try Tar.extract(source, entries: [entry.path], to: destination,
-                                        passphrase: password, jobID: jobID)
-                    case .sevenZip:
-                        try SevenZip.extract(source, entries: [entry.path], to: destination,
-                                             password: password, jobID: jobID)
-                    }
+                    try ArchiveService.extract(source, entries: [entry.path], to: destination,
+                                               password: password, jobID: jobID, preferredEngine: engine,
+                                               allowEngineFallback: false,
+                                               validateZIPSource: { identity?.matches($0) == true })
                 }
                 guard FileManager.default.fileExists(atPath: file.path) else {
                     throw ArchiveError.tool("导出失败")

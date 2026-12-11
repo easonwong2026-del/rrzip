@@ -640,6 +640,7 @@ enum SevenZip {
         }
         let format = formatType ?? FormatDetector.detect(archive)?.format.sevenZipType
         let secret = password.flatMap { $0.isEmpty ? nil : $0 }
+        try requireEditableNames(archive)
         if FileManager.default.fileExists(atPath: archive.path), archive.pathExtension.isEmpty {
             throw ArchiveError.tool("7-Zip 只能原地更新带后缀的归档，\(archive.lastPathComponent) 没有后缀。\n请先改成 .zip 或 .7z 再添加文件。")
         }
@@ -766,6 +767,7 @@ enum SevenZip {
     /// 从归档里删除条目（路径是包内路径，目录要带结尾斜杠）
     static func remove(_ archive: URL, entries: [String], password: String? = nil) throws {
         guard !entries.isEmpty else { return }
+        try requireEditableNames(archive)
         for entry in entries { try ArchivePathGuard.validateRelative(entry) }
         var args = ["d", "-y"]
         if let password, !password.isEmpty { args.append("-p\(password)") }
@@ -773,5 +775,11 @@ enum SevenZip {
         defer { try? FileManager.default.removeItem(at: listFile) }
         args += listTail(archive, listFile: listFile)
         try run(args, captureOutput: false)
+    }
+
+    private static func requireEditableNames(_ archive: URL) throws {
+        if try IndexedZIP.withPlan(archive, { _ in true }) == true {
+            throw ArchiveError.tool("该 ZIP 使用兼容文件名读取，当前写入引擎无法按相同规则编辑条目")
+        }
     }
 }

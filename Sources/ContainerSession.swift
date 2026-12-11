@@ -149,9 +149,11 @@ enum ServiceExtraction {
         .init(destination: archive.deletingLastPathComponent(), onConflict: .skip)
     }
 
-    static func extract(_ archive: URL, password: String? = nil, jobID: UUID? = nil) throws {
+    @discardableResult
+    static func extract(_ archive: URL, password: String? = nil, jobID: UUID? = nil) throws -> Int {
         let plan = plan(for: archive)
-        _ = try FinderJobRunner.extract(.init(archive: archive, destination: plan.destination, onConflict: plan.onConflict),
-                                        password: password, intoNewFolder: false, jobID: jobID, onProgress: nil)
+        return try FinderJobRunner.extract(.init(archive: archive, destination: plan.destination,
+                                                 onConflict: plan.onConflict),
+                                           password: password, intoNewFolder: false, jobID: jobID, onProgress: nil).skipped
     }
 }

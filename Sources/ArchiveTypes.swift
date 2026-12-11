@@ -218,6 +218,7 @@ enum ArchiveError: LocalizedError {
     case engineUnavailable
     case unsafePath(String)
     case excessiveExpansion
+    case extractionTypeConflict(String)
 
     var errorDescription: String? {
         switch self {
@@ -228,12 +229,14 @@ enum ArchiveError: LocalizedError {
         case .engineUnavailable: return "7-Zip 引擎不可用，请重新构建应用"
         case .excessiveExpansion: return "归档声明的解压体积与膨胀比异常，已中止解压"
         case .unsafePath(let path): return "检测到不安全的归档路径，已中止操作：\(path)"
+        case .extractionTypeConflict(let path): return "无法解压：目标已有不同类型的同名项目「\(path)」"
         }
     }
 }
 
 /// 解析该归档所用的引擎
 enum ArchiveEngine {
+    case indexedZIP
     case libarchive
     case sevenZip
 
@@ -241,7 +244,7 @@ enum ArchiveEngine {
     /// 试它只会把真正的错误盖成 engineUnavailable
     var isAvailable: Bool {
         switch self {
-        case .libarchive: return true
+        case .indexedZIP, .libarchive: return true
         case .sevenZip: return SevenZip.isAvailable
         }
     }

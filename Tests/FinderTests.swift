@@ -138,7 +138,7 @@ func testFinderPlanning() {
             expect(FinderNoticeText.body(for: ok) == "位置：out/", "副标题给落点")
 
             ok.skippedFiles = 3
-            expect(FinderNoticeText.title(for: ok, verb: "解压") == "解压完成 2 个，跳过 3 个同名文件",
+            expect(FinderNoticeText.title(for: ok, verb: "解压") == "解压完成 2 个，跳过 3 个同名项目",
                    "跳过项报数量")
 
             var encrypted = JobOutcome()

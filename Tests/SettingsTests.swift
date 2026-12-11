@@ -27,7 +27,8 @@ func testServiceExtraction() {
             let target = work.appendingPathComponent("说明.txt")
             try "ADMIN".write(to: target, atomically: true, encoding: .utf8)
 
-            try ServiceExtraction.extract(localZip)
+            let skipped = try ServiceExtraction.extract(localZip)
+            expect(skipped == 1, "服务解压把跳过数交给界面反馈")
             let content = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
             expect(content == "ADMIN", "已存在的同名文件内容不变", content)
             expect(FileManager.default.fileExists(

@@ -76,7 +76,8 @@ extension ArchiveModel {
                         } else {
                             try ArchiveService.extract(frame.archive, entries: paths, to: destination,
                                                        password: currentPassphrase, jobID: jobID,
-                                                       preferredEngine: frame.engine, onProgress: onProgress)
+                                                       preferredEngine: frame.engine, onProgress: onProgress,
+                                                       validateZIPSource: { frame.expectedIdentity?.matches($0) == true })
                         }
                     }.value
                     if let unverified {
@@ -105,7 +106,7 @@ extension ArchiveModel {
                     }
                     passphrase = typed
                     unverified = typed
-                } catch let ArchiveError.tool(message) where Tar.looksEncrypted(message) {
+                } catch let ArchiveError.tool(message) where frame.engine != .indexedZIP && Tar.looksEncrypted(message) {
                     guard attempt == 0,
                           let typed = await self.askPassword(for: frame.archive,
                                                             wrong: passphrase != nil) else {

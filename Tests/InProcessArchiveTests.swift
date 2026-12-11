@@ -113,6 +113,9 @@ func runInProcessArchiveTests() {
     testStreamingSummary()
     testPreviewProviderCompletion()
     testPreviewProviderEntryKinds()
+    testIndexedZIP()
+    testIndexedZIPSummaryLimit()
+    MainActor.assumeIsolated { testIndexedZIPModelAndJobs() }
 }
 
 private func testPreviewProviderEntryKinds() {
@@ -311,5 +314,184 @@ private func testPreviewProviderCompletion() {
         released = nil
         expect(weakProvider == nil, "后台准备不保留已释放的控制器")
         expect(waitUntil(10, { called }), "控制器释放后仍完成系统回调")
+    }
+}
+
+private func testIndexedZIP() {
+    print("进程内读取 · ZIP 按中央目录定位 Store/Deflate 数据")
+    let fm = FileManager.default
+    let work = fixtures.appendingPathComponent("indexed-output", isDirectory: true)
+    let archive = fixtures.appendingPathComponent("indexed-mixed.bin")
+    let legacyPath = "虚构账册/星河明细.csv"
+    do {
+        let expected = try Data(contentsOf: fixtures.appendingPathComponent("indexed-expected.csv"))
+        let old = try ArchiveService.listWithEngine(fixtures.appendingPathComponent("indexed-legacy.zip"), password: nil)
+        expect(old.engine == .indexedZIP && old.entries.map(\.path) == ["虚构账册/", legacyPath, "ascii.txt"],
+               "旧式 GBK ZIP 使用一致的兼容路径")
+        let listing = try ArchiveService.listWithEngine(archive, password: nil)
+        let paths = ["虚构账册/", legacyPath, "中央名称.txt", "共同名称.txt", "保留原名.csv", "标准标志.csv", "±.txt", "crc.txt"]
+        expect(listing.engine == .indexedZIP && listing.entries.map(\.path) == paths,
+               "反排中央目录仍按本地位置关联，保留显式和无标志 UTF-8")
+        let summary = try InProcessArchive.listSummary(archive, limit: 3)
+        expect(summary.entries.map(\.path) == Array(paths.prefix(3)) && summary.totalCount == paths.count
+               && summary.totalBytes == listing.entries.reduce(0, { $0 + $1.size }),
+               "Quick Look 摘要共用名称规则并保留条目上限")
+        let pick = work.appendingPathComponent("picked")
+        let file = try ContainerOperations.extractSingleFile(archive, entry: "中央名称.txt", to: pick, password: nil)
+        expect(try Data(contentsOf: file) == Data("central\n".utf8), "仅中央 Unicode Path 的选中提取交付对应正文")
+        expect(!fm.fileExists(atPath: pick.appendingPathComponent("fallback.txt").path), "选中提取没有写出备用名")
+        let directory = work.appendingPathComponent("directory")
+        try ArchiveService.extract(archive, entries: ["虚构账册"], to: directory, password: nil)
+        expect(try Data(contentsOf: directory.appendingPathComponent(legacyPath)) == expected,
+               "选中目录保留 Deflate 数据与 GBK CSV 正文")
+        expect(try fm.contentsOfDirectory(atPath: directory.path) == ["虚构账册"], "选中目录只写该目录的条目")
+        let all = work.appendingPathComponent("all")
+        try ArchiveService.extract(archive, entries: [], to: all, password: nil)
+        let bodies = [legacyPath: expected, "中央名称.txt": Data("central\n".utf8),
+                      "共同名称.txt": Data("both\n".utf8), "保留原名.csv": Data("untagged\n".utf8),
+                      "标准标志.csv": Data("flagged\n".utf8), "±.txt": Data("valid UTF-8 wins\n".utf8), "crc.txt": Data()]
+        for (path, body) in bodies.sorted(by: { $0.key < $1.key }) {
+            expect(try Data(contentsOf: all.appendingPathComponent(path)) == body, "整包验证 \(path) 的原始字节")
+        }
+        expect(Set(try fm.contentsOfDirectory(atPath: all.path)) == Set(paths.map { $0.split(separator: "/").first.map(String.init) ?? $0 }),
+               "整包没有备用名或重复副本")
+
+        for bad in ["indexed-conflict.zip", "indexed-duplicate.zip", "indexed-parent-alias.zip", "indexed-file-parent.zip"] {
+            do {
+                _ = try ArchiveService.list(fixtures.appendingPathComponent(bad), password: nil)
+                expect(false, "拒绝名称元数据冲突或重复条目 \(bad)")
+            } catch {
+                expect(true, "拒绝名称元数据冲突或重复条目 \(bad)")
+            }
+        }
+        for (source, selection) in [(archive, ["不存在.txt"]),
+                                    (fixtures.appendingPathComponent("indexed-corrupt.zip"), [String]())] {
+            let output = work.appendingPathComponent(source.lastPathComponent + "-failed")
+            do {
+                try ArchiveService.extract(source, entries: selection, to: output, password: nil)
+                expect(false, "缺失选择或 CRC 错误必须失败")
+            } catch {
+                expect((try? fm.contentsOfDirectory(atPath: output.path))?.isEmpty != false,
+                       "缺失选择或 CRC 错误不发布文件或留下暂存目录")
+            }
+        }
+        for name in ["indexed-unsupported.zip", "indexed-normal.zip"] {
+            let result = try ArchiveService.listWithEngine(fixtures.appendingPathComponent(name), password: nil)
+            expect(result.engine == .libarchive, "\(name) 使用既有 ZIP 引擎")
+        }
+        let cancelled = UUID()
+        try TaskRegistry.claim(cancelled)
+        defer { TaskRegistry.release(cancelled) }
+        TaskRegistry.cancel(cancelled)
+        do {
+            try ArchiveService.extract(archive, entries: [], to: work.appendingPathComponent("cancelled"),
+                                       password: nil, jobID: cancelled)
+            expect(false, "ZIP 兼容路径执行已取消任务")
+        } catch ArchiveError.cancelled {
+            expect(true, "ZIP 兼容路径尊重任务取消")
+        }
+    } catch {
+        expect(false, "ZIP 兼容验收", "\(error)")
+    }
+}
+
+@MainActor
+private func testIndexedZIPModelAndJobs() {
+    let fm = FileManager.default
+    let work = fixtures.appendingPathComponent("indexed-jobs", isDirectory: true)
+    let archive = work.appendingPathComponent("ledger.zip")
+    let path = "虚构账册/星河明细.csv"
+    let model = ArchiveModel()
+    defer { model.closeWindow() }
+    do {
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        try fm.copyItem(at: fixtures.appendingPathComponent("indexed-legacy.zip"), to: archive)
+        let bytes = try Data(contentsOf: fixtures.appendingPathComponent("indexed-expected.csv"))
+        model.loadFrame(url: archive, resetTrail: true)
+        guard (waitUntil { model.current != nil }), let frame = model.current,
+              let entry = frame.entries.first(where: { $0.path == path }), let source = model.makePayloadSource() else {
+            expect(false, "窗口通过实际读取路径打开 GBK ZIP")
+            return
+        }
+        expect(frame.engine == .indexedZIP, "窗口保存兼容读取方案")
+        let provider = PreviewProvider(nibName: nil, bundle: nil)
+        var quickLookDone = false
+        provider.preparePreviewOfFile(at: archive) { _ in quickLookDone = true }
+        let quickLookFinished = waitUntil { quickLookDone }
+        let table = provider.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }.first
+        let names = table.map { table in
+            (0..<table.numberOfRows).compactMap { row in
+                let cell = provider.tableView(table, viewFor: table.tableColumns[0], row: row) as? NSTableCellView
+                return cell?.textField?.stringValue
+            }
+        }
+        expect(quickLookFinished && names?.contains(entry.name) == true, "实际快速查看控制器显示 GBK 文件名")
+        var preview: URL?
+        var previewDone = false
+        model.payloadURL(for: entry) { preview = $0; previewDone = true }
+        expect(waitUntil(15, { previewDone }) && preview.flatMap { try? Data(contentsOf: $0) } == bytes,
+               "双击和预览共用的窗口载荷保留原始 CSV")
+        let drag = EntryDrag.Promise(entry: entry, model: model, source: source)
+        let drop = work.appendingPathComponent(drag.fileName)
+        var dragDone = false
+        var dragError: Error?
+        Task { @MainActor in
+            dragError = await drag.fulfill(to: drop)
+            dragDone = true
+        }
+        expect(waitUntil(15, { dragDone }) && dragError == nil && (try? Data(contentsOf: drop)) == bytes,
+               "真实文件承诺按兼容名称交付 CSV")
+        for (name, paths) in [("window-selection", [path]), ("window-all", [])] {
+            let output = work.appendingPathComponent(name)
+            model.extract(entries: paths, from: frame, to: output)
+            expect(waitUntil(15, { model.pendingJobCount == 0 })
+                   && (try? Data(contentsOf: output.appendingPathComponent(path))) == bytes,
+                   "窗口 \(name) 交付正确名称和正文")
+        }
+        let batch = BatchRunner(urls: [archive], mode: .extract)
+        let batchOutput = work.appendingPathComponent("batch")
+        batch.destination = batchOutput
+        batch.start()
+        expect(waitUntil(15, { !batch.running }) && batch.finishedCount == 1 && batch.failureCount == 0
+               && (try? Data(contentsOf: batchOutput.appendingPathComponent("ledger/" + path))) == bytes,
+               "批量任务复用兼容提取")
+        for mode in [FinderSettings.ExtractStrategy.here, .newFolder] {
+            let finder = FinderJobRunner.extract([archive], mode: mode)
+            expect(finder.succeeded == ["ledger.zip"]
+                   && finder.destination.flatMap { try? Data(contentsOf: $0.appendingPathComponent(path)) } == bytes,
+                   "访达 \(mode) 执行体复用兼容提取")
+        }
+        let staleOutput = work.appendingPathComponent("stale")
+        try Data(contentsOf: archive).write(to: archive, options: .atomic)
+        model.extract(entries: [path], from: frame, to: staleOutput)
+        expect(waitUntil(15, { model.pendingJobCount == 0 }) && model.status == "解压失败"
+               && !fm.fileExists(atPath: staleOutput.path), "旧窗口条目不从同路径换版的 ZIP 提取")
+    } catch {
+        expect(false, "窗口、批量和访达 ZIP 兼容入口", "\(error)")
+    }
+}
+
+private func testIndexedZIPSummaryLimit() {
+    do {
+        let archive = fixtures.appendingPathComponent("indexed-summary.zip")
+        let listing = try ArchiveService.list(archive, password: nil)
+        let summary = try InProcessArchive.listSummary(archive)
+        expect(summary.totalCount == 302 && summary.totalBytes == 302 && summary.entries.count == 300,
+               "兼容 ZIP 摘要最多 300 行，统计保留未展示的条目")
+        expect(summary.entries == Array(listing.prefix(300))
+               && summary.entries.first?.path == "虚构账册/条目000.txt",
+               "摘要和全量列表共用反排中央目录的名称与顺序")
+        let zero = try InProcessArchive.listSummary(archive, limit: 0)
+        expect(zero.entries.isEmpty && zero.totalCount == 302 && zero.totalBytes == 302,
+               "兼容 ZIP 零行摘要也保留总数和大小")
+        let duplicate = fixtures.appendingPathComponent("indexed-summary-duplicate.zip")
+        do {
+            _ = try InProcessArchive.listSummary(duplicate)
+            expect(false, "兼容 ZIP 摘要应检查展示上限之后的重复条目")
+        } catch {
+            expect(error.localizedDescription.contains("路径冲突"), "兼容 ZIP 摘要校验展示上限之后的重复条目")
+        }
+    } catch {
+        expect(false, "兼容 ZIP 限额摘要", error.localizedDescription)
     }
 }

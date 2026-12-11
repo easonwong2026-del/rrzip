@@ -35,6 +35,17 @@ enum ArchiveService {
     static func listWithEngine(_ url: URL, password: String?, jobID: UUID? = nil)
         throws -> (entries: [ArchiveEntry], engine: ArchiveEngine) {
         try TaskRegistry.checkCancellation(jobID)
+        if let entries = try IndexedZIP.withPlan(url, isCancelled: {
+            jobID.map { TaskRegistry.wasCancelled($0) } ?? false
+        }, { $0.members.map(\.entry) }) {
+            try TaskRegistry.checkCancellation(jobID)
+            return (entries, .indexedZIP)
+        }
+        return try listWithLegacyEngine(url, password: password, jobID: jobID)
+    }
+
+    private static func listWithLegacyEngine(_ url: URL, password: String?, jobID: UUID?)
+        throws -> (entries: [ArchiveEntry], engine: ArchiveEngine) {
         var lastError: Error?
         for engine in engineOrder(for: url) where engine.isAvailable {
             do {
@@ -60,8 +71,10 @@ enum ArchiveService {
     private static func list(_ url: URL, using engine: ArchiveEngine, password: String?, jobID: UUID?)
         throws -> [ArchiveEntry] {
         switch engine {
+        case .indexedZIP:
+            throw ArchiveError.tool("ZIP 条目计划已失效，请重新打开归档")
         case .libarchive:
-            return try InProcessArchive.list(url, passphrase: password, isCancelled: {
+            return try InProcessArchive.listWithLibarchive(url, passphrase: password, isCancelled: {
                 jobID.map { TaskRegistry.wasCancelled($0) } ?? false
             })
         case .sevenZip:
@@ -76,8 +89,12 @@ enum ArchiveService {
 
     /// 同时超过 50 GiB 和 200 倍才阻断，为合法的大归档和高压缩率数据各留余量。
     static func validateExpansion(entries: [ArchiveEntry], compressedSize: Int64?) throws {
-        guard let compressedSize, compressedSize > 0 else { return }
         let total = entries.reduce(0.0) { $0 + ($1.isDirectory ? 0 : Double(max(0, $1.size))) }
+        try validateExpansion(total: total, compressedSize: compressedSize)
+    }
+
+    static func validateExpansion(total: Double, compressedSize: Int64?) throws {
+        guard let compressedSize, compressedSize > 0 else { return }
         if total > 50 * 1024 * 1024 * 1024, total / Double(compressedSize) > 200 {
             throw ArchiveError.excessiveExpansion
         }
@@ -104,22 +121,40 @@ enum ArchiveService {
     /// `onConflict` 决定目标已存在同名文件时怎么办：
     /// 主程序默认覆盖（用户主动解压，行为不变），访达右键传 `.skip`——
     /// 右键动作没有进度与确认，静默覆盖等于让用户丢文件。
+    @discardableResult
     static func extract(_ url: URL, entries: [String], to destination: URL,
                         password: String?,
                         onConflict: ArchiveConflictPolicy = .overwrite,
                         jobID: UUID? = nil,
                         preferredEngine: ArchiveEngine? = nil,
                         onProgress: (@Sendable (Double) -> Void)? = nil,
-                        validateSelection: Bool = false) throws {
+                        validateSelection: Bool = false,
+                        allowEngineFallback: Bool = true,
+                        validateZIPSource: ((IndexedZIP.Plan) -> Bool)? = nil) throws -> Int {
         for entry in entries {
             try ArchivePathGuard.validateRelative(entry)
         }
         try TaskRegistry.checkCancellation(jobID)
+        if let skipped = try IndexedZIP.withPlan(url, isCancelled: {
+            jobID.map { TaskRegistry.wasCancelled($0) } ?? false
+        }, { plan in
+            guard preferredEngine == nil || preferredEngine == .indexedZIP else {
+                throw ArchiveError.tool("ZIP 条目计划已更换，请重新打开归档")
+            }
+            guard validateZIPSource?(plan) != false else {
+                throw ArchiveError.tool("ZIP 归档已更换，请重新打开归档")
+            }
+            return try IndexedZIP.extract(plan, from: url, selecting: entries, to: destination,
+                                          onConflict: onConflict, jobID: jobID, onProgress: onProgress)
+        }) { return skipped }
+        guard preferredEngine != .indexedZIP else {
+            throw ArchiveError.tool("ZIP 条目计划已失效，请重新打开归档")
+        }
         var engine = preferredEngine
         var compressedSize: Int64?
         let preflight = entries.isEmpty || validateSelection
         if preflight {
-            let inspected = try listWithEngine(url, password: password, jobID: jobID)
+            let inspected = try listWithLegacyEngine(url, password: password, jobID: jobID)
             // 分卷片段的字节数不能当成整组压缩大小。
             if FormatDetector.detectByExtension(url)?.split == nil {
                 compressedSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
@@ -129,8 +164,10 @@ enum ArchiveService {
         }
 
         var lastError: Error?
-        let order = engine.map { [$0, $0 == .libarchive ? .sevenZip : .libarchive] }
+        let order = engine.map { allowEngineFallback ? [$0, $0 == .libarchive ? .sevenZip : .libarchive] : [$0] }
             ?? engineOrder(for: url)
+        let stageAttempts = (allowEngineFallback || onConflict == .skip)
+            && (FormatDetector.detect(url)?.format.id == "zip" || FormatDetector.detectByMagic(url)?.format.id == "zip")
         for candidate in order where candidate.isAvailable {
             try TaskRegistry.checkCancellation(jobID)
             if preflight, candidate != engine {
@@ -139,17 +176,37 @@ enum ArchiveService {
             }
             try TaskRegistry.checkCancellation(jobID)
             do {
-                switch candidate {
-                case .libarchive:
-                    try Tar.extract(url, entries: entries, to: destination,
-                                     passphrase: password, keepExisting: onConflict == .skip,
-                                     jobID: jobID)
-                case .sevenZip:
-                    try SevenZip.extract(url, entries: entries, to: destination,
-                                         password: password, skipExisting: onConflict == .skip,
-                                         jobID: jobID, onProgress: onProgress)
+                func run(at target: URL, skip: Bool) throws {
+                    switch candidate {
+                    case .indexedZIP:
+                        throw ArchiveError.tool("ZIP 条目计划已失效，请重新打开归档")
+                    case .libarchive:
+                        try Tar.extract(url, entries: entries, to: target,
+                                        passphrase: password, keepExisting: skip, jobID: jobID)
+                    case .sevenZip:
+                        try SevenZip.extract(url, entries: entries, to: target,
+                                             password: password, skipExisting: skip,
+                                             jobID: jobID, onProgress: onProgress)
+                    }
                 }
-                return
+                if stageAttempts {
+                    // 捕获区间只包含引擎失败；发布开始后不允许另一个引擎再写。
+                    var engineFailed = false
+                    do {
+                        return try ExtractionStage.extract(into: destination, jobID: jobID, onConflict: onConflict) { stage in
+                            do { try run(at: stage, skip: false) }
+                            catch { engineFailed = true; throw error }
+                        }
+                    } catch {
+                        if engineFailed { throw error }
+                        throw StagePublishError(underlying: error)
+                    }
+                } else {
+                    try run(at: destination, skip: onConflict == .skip)
+                }
+                return 0
+            } catch let error as StagePublishError {
+                throw error.underlying
             } catch ArchiveError.cancelled {
                 // 用户取消不是「这个引擎不行」。被当成引擎失败去换下一个的话，
                 // 取消会变成「再战一次」——任务卡住，用户还得再按一遍。
@@ -168,6 +225,10 @@ enum ArchiveService {
             }
         }
         throw lastError ?? ArchiveError.tool("解压失败：\(url.lastPathComponent)")
+    }
+
+    private struct StagePublishError: Error {
+        let underlying: Error
     }
 
     /// 完整性校验：只有 7-Zip 能从头到尾 CRC 一遍

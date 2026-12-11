@@ -77,6 +77,8 @@ if [ -x "$ROOT/Assets/7zz" ]; then
     (cd "$SRC" && "$ROOT/Assets/7zz" a -t7z -y -ppw123 -mhe=on "$FIX/secret.7z" 说明.txt >/dev/null)
 fi
 
+python3 Tests/Fixtures/indexed_zip.py "$FIX"
+
 echo "==> 编译测试"
 mkdir -p build
 xcrun swiftc -D RRZIP_TEST "$optimization" -swift-version 5 -strict-concurrency=complete -warnings-as-errors \

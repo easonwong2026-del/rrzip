@@ -33,6 +33,7 @@ struct FinderExtractOutcome: Sendable {
         let needsPassword: Bool
     }
     var failures: [Failure] = []
+    var skipped = 0
     var failed: [String] { failures.map(\.name) }
     /// 退出流程已接管，这次请求没有执行
     var rejected = false
@@ -122,9 +123,9 @@ enum FinderService {
             var outcome = FinderExtractOutcome()
             for url in urls {
                 do {
-                    try await Task.detached(priority: .userInitiated) {
+                    outcome.skipped += try await Task.detached(priority: .userInitiated) {
                         try TaskRegistry.checkCancellation(jobID)
-                        try ServiceExtraction.extract(url, jobID: jobID)
+                        return try ServiceExtraction.extract(url, jobID: jobID)
                     }.value
                 } catch {
                     let needsPassword: Bool

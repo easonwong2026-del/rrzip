@@ -94,7 +94,7 @@ enum FinderNoticeText {
         }
         if outcome.failed.isEmpty, !outcome.succeeded.isEmpty {
             return outcome.skippedFiles > 0
-                ? "\(verb)完成 \(outcome.succeeded.count) 个，跳过 \(outcome.skippedFiles) 个同名文件"
+                ? "\(verb)完成 \(outcome.succeeded.count) 个，跳过 \(outcome.skippedFiles) 个同名项目"
                 : "\(verb)完成 · \(outcome.succeeded.count) 个"
         }
         if !outcome.succeeded.isEmpty {
@@ -124,7 +124,7 @@ enum FinderNoticeText {
     static func detail(for outcome: JobOutcome) -> String {
         var lines: [String] = []
         if !outcome.succeeded.isEmpty { lines.append("完成 \(outcome.succeeded.count)") }
-        if outcome.skippedFiles > 0 { lines.append("跳过 \(outcome.skippedFiles) 个同名文件") }
+        if outcome.skippedFiles > 0 { lines.append("跳过 \(outcome.skippedFiles) 个同名项目") }
         if !outcome.needsPassword.isEmpty { lines.append("需要密码 \(outcome.needsPassword.count)") }
         if !outcome.failed.isEmpty { lines.append("失败 \(outcome.failed.count)") }
         return lines.isEmpty ? "无动作" : lines.joined(separator: " · ")
