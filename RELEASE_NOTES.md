@@ -2,6 +2,65 @@
 
 SwiftUI + 系统 libarchive + 内置 7-Zip 26.05。全部本地运行，不联网。
 
+### 2.31.0 多卷 DMG、列表安装与旧式 GBK ZIP
+
+rrzip 是本地优先的 macOS 归档工作台：压缩包和磁盘映像都在这台 Mac 上打开，目录、文本、图片、PDF、音视频预览以及解压和安装全部在本机完成，不上传文件，也不依赖网络。这一版补齐了多分区 DMG 的切卷浏览与列表内应用安装，并修复旧式 GBK 编码 ZIP 的中文文件名；界面继续保持默认 720×520 单栏小窗、⌃⌘M 展开三栏的两种工作方式。
+
+**界面实机截图**
+
+![rrzip 完全收起的小窗：720×520 单栏文件列表](https://raw.githubusercontent.com/easonwong2026-del/rrzip/v2.31.0/Docs/images/v2.31.0/05-compact-collapsed-window.png)
+
+*完全收起的小窗：720×520 单栏文件列表，没有目录树、详情栏或浮层预览，适合贴边浏览。*
+
+![rrzip 三栏归档工作台](https://raw.githubusercontent.com/easonwong2026-del/rrzip/v2.31.0/Docs/images/v2.31.0/01-main-archive-view.png)
+
+*三栏工作台：左侧目录树、中间文件列表、右侧文本预览，同一归档无需解压即可查看。*
+
+![rrzip 多卷 DMG 与列表内安装](https://raw.githubusercontent.com/easonwong2026-del/rrzip/v2.31.0/Docs/images/v2.31.0/02-dmg-multivolume-list-install.png)
+
+*多卷 DMG：面包屑可在映像分区卷之间切换，列表内选中应用后可直接安装。*
+
+![rrzip 打开旧式 GBK 编码 ZIP](https://raw.githubusercontent.com/easonwong2026-del/rrzip/v2.31.0/Docs/images/v2.31.0/03-gbk-zip-chinese-names.png)
+
+*旧式 GBK 编码 ZIP：中文目录与中文文件名正常显示，预览内容与解压结果一致。*
+
+![rrzip 简化模式浮层预览](https://raw.githubusercontent.com/easonwong2026-del/rrzip/v2.31.0/Docs/images/v2.31.0/04-compact-archive-view.png)
+
+*简化模式浮层：需要时在单栏小窗上弹出预览，收起后仍保持轻量。*
+
+截图使用合成样例，不含个人信息。
+
+**本地浏览与预览**
+
+- 打开归档即可查看层级目录、条目列表与右侧详情；文本、代码、图片、PDF、音频和视频在面板内预览，访达快速查看扩展继续提供条目列表，浏览过程不用先解压整包
+- 三栏工作台的目录树、内容区和详情栏可分别收起；简化模式保留 720×520 的单栏小窗，展开 / 收起时目录层级、选中项和预览状态都不丢
+- 双引擎仍全部在本机运行：常规 ZIP / TAR / RAR / ISO 读取走系统 libarchive，7Z、加密与分卷走内置 7-Zip 26.05
+
+**多卷 DMG 与列表安装（#82）**
+
+- 多分区 DMG 可以在面包屑里切换卷；每个卷分别记住「安装卡片」或「文件列表」的浏览方式，切卷时重建当前卷的目录帧并保留外层映像
+- 在卷内浏览到任意深度的 `.app` / `.pkg` 时，预览、选中操作条和右键菜单都会给出安装入口；点击后重新核对来源文件、当前卷和应用身份，再走与安装卡片相同的审计、确认、授权与取消流程，完成后保留源 DMG
+- 安装卷过滤根目录的 `.background/` 布局背景，数据卷保留同名用户目录；全量解压逐卷跳过卷根精确指向 `/Applications` 的快捷方式，包内元数据不受影响
+- CLI 同步支持 DMG 的列表、校验、解压与缩略图；多卷解压按卷名前缀组织，挂载使用私有只读目录，操作结束即推出
+
+**旧式 GBK ZIP 中文文件名（#83）**
+
+- 修复旧式 ZIP 的 GBK 文件名：列表、预览、双击进入、拖出和解压共用同一套条目名称与定位规则，优先保留有效的 UTF-8 / Unicode Path，再按严格 GBK 兼容解释
+- 适用于单卷、未加密、只含常规文件或目录的 Store / Deflate ZIP；CSV 等文件按原始字节解压，不改写内容
+- 目录与同名文件冲突时，覆盖模式明确报错并保留已有文件，跳过模式报告跳过数量；Quick Look 最多展示 300 条，但仍统计全部条目
+
+**工程与测试**
+
+- 同一 PR 的 CI 使用独立并发组，新提交取消旧运行；纯文档 PR 跳过重型 Swift / DMG 流程，但仍校验当前版本发布说明；7-Zip 引擎按固定版本与 SHA256 精确缓存
+- 完整套件 3179 项断言通过；三目标继续以 Swift 5 语言模式、`-strict-concurrency=complete -warnings-as-errors` 编译，零警告
+
+**已知范围限制**
+
+- 旧式 ZIP 文件名兼容仅覆盖上述单卷、未加密、Store / Deflate、常规文件与目录；走兼容路径的归档只读，暂不支持原地增删
+- 使用兼容文件名的应用 ZIP 可以先浏览和解压，但安装应用需要先解压，再从解压目录安装
+- 为加快打开速度，挂载 DMG 默认跳过 UDIF 全盘校验和检查；需要完整校验时请执行「检查完整性」。带许可协议的映像交给系统挂载器，已由 rrzip 打开的映像需先关闭窗口，外部已挂载的映像需先在访达推出
+- 目前只构建 Apple Silicon（arm64），需要 macOS 14 或更新版本；RAR 只读、加密 RAR 尚不支持，SIT / SITX / LZ4 / LZX 只能识别不能打开，原地编辑仅支持带后缀的 ZIP 与 7Z；更多限制见仓库 [README 的「已知限制」](https://github.com/easonwong2026-del/rrzip/blob/v2.31.0/README.md#已知限制)
+
 ### 2.30.0 纯算法提速，行为不变
 
 这一版把归档解析、索引与批处理里的几处二次复杂度热点收敛到线性：五组改动都是零跨调用缓存、单线程的纯数据结构与算法重构，语义与旧实现严格等价，界面和既有的压缩 / 解压 / 浏览行为不变；同时新增一套单线程 Release 级基准，用来单独量化这些算法路径。
